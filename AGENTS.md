@@ -14,12 +14,7 @@ uv run basedpyright     # type check
 
 Run these before you commit. Do not assume a failure was already there; `main` is kept green.
 
-## Invariants
-
-- **Dependencies point one way:** `adapters/mcp` → `app` → `domain` ← `ports` ← `infra`. `domain` imports only the standard library, never a third-party package or `app`, `infra` or `adapters`. `app` imports only `ports` and `domain`. Implementations are bound to ports in one place, the entry point (and test fixtures).
-- **Identity comes from the request token only.** The user, team and role are looked up on the server from the token. Ignore any identity or scope in tool arguments, and never widen a scope beyond the server configuration.
-- **Scope checks stay where they are.** Access is checked in two places only: the scope check in the app layer and the filter that runs just before results are returned. Do not bypass or weaken either.
-- **Do not commit database files** (`*.db`), secrets, or raw tokens.
+Do not commit database files (`*.db`), secrets, or raw tokens.
 
 ## Issues and pull requests
 

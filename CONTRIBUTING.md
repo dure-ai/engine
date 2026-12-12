@@ -32,10 +32,6 @@ uv run basedpyright     # type check
 
 Run these before you push.
 
-## Design rules
-
-The invariants in [AGENTS.md](AGENTS.md#invariants) apply to every change, whoever writes it: the dependency direction between layers, where a caller's identity comes from, and where scope is checked. Open an issue before you change one of them.
-
 ## Use of AI
 
 AI tools are welcome here, including agents that open issues and pull requests and write their descriptions.
