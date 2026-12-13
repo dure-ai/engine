@@ -71,6 +71,7 @@ Look at how the parts work together before looking at each part.
 - **Responsibility** is what one object or function knows and does in that flow. The side that holds the state makes the decision (tell, don't ask): code that pulls `revoked_at` and `expires_at` out of a row to compare them may belong with the row, where the layer rules allow it.
 - **A role** is a slot where implementations can be swapped. It is a concept, and every implementation of a role keeps the same contract. Give it the lightest form that fits:
   - **One operation**: a `Callable` type, such as a clock `Callable[[], datetime]`, a transport function or a ledger sink. Any function can fill it.
+  - **One operation whose arguments need names**: a `Protocol` with only `__call__` (a callback protocol), which is still a named `Callable`. For example, `Transport.__call__(self, url, headers, body, timeout)`.
   - **Several methods and two or more implementations**: a `Protocol`. The ports at outside boundaries are this kind.
   - **An abstract base class** only to share implementation, to check with `isinstance` at runtime, or to refuse instances with missing methods.
   - **One implementation**: no separate type; take the concrete class, and extract a `Protocol` when a second implementation appears.
@@ -112,7 +113,7 @@ When an abstraction stays:
 - **Name it after the domain, not the vendor**: `LlmPort`, not `SolarPort`.
 - **Keep the interface small.** Remove methods nobody calls.
 - **Abstractions live in `domain/` or `ports/`, implementations in `infra/` or `adapters/`.**
-- **Prove that fakes match the port**: `_: LlmPort = FakeLlm()` in a test lets basedpyright check it.
+- **Let the type checker prove that fakes match the port.** Passing the fake where the port type is expected, such as `TokenVerifier(store=MemoryTokenStore())` with `store: TokenStore`, is enough. Only when no such place exists, add `_: LlmPort = FakeLlm()` to a test.
 - **Do not let two abstractions do the same job.** Merge them.
 
 ## Control flow
