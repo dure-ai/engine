@@ -12,15 +12,28 @@ The package `dure_mem` has five layers. Imports point one way:
 adapters → app → domain ← ports ← infra
 ```
 
-- **`domain/`** holds values and pure rules. It imports only the standard library.
-- **`ports/`** holds the roles (`Protocol`s, or `Callable` types for a single operation) for everything outside the process: the database, the LLM, the embedder, the clock. It imports only `domain/`.
-- **`app/`** holds the use cases. It imports only `domain/` and `ports/`. One service does not call another; shared steps go behind a port.
-- **`infra/`** implements the ports. It may import `domain/` and `ports/`, never `app/` or `adapters/`.
+- **`domain/`** holds values and pure rules.
+- **`ports/`** holds the roles (`Protocol`s, or `Callable` types for a single operation) for everything outside the process: the database, the LLM, the embedder, the clock.
+- **`app/`** holds the use cases. One service does not call another. Pure logic that two services share goes in `domain/`; a shared step that touches the store goes behind a port. For example, automatic approval does not call the decision service; it calls the store's release-publishing port.
+- **`infra/`** implements the ports.
 - **`adapters/`** (the MCP server, the CLI) parse input, check access and call `app/`.
-- **Wiring happens in one place**: the entry point builds the concrete objects and injects them. Tests use fixtures for the same job.
+- **Wiring happens in one place**: the entry points build the concrete objects and inject them. Tests use fixtures for the same job.
 - **SQL runs only inside `infra/postgres/`.**
 
-These rules are meant to be checked by a test. When one gets in the way, change the rule in its own PR; do not work around it.
+Allowed imports inside `dure_mem`:
+
+| Module | May import |
+|---|---|
+| `domain/` | `errors` |
+| `ports/` | `domain/`, `errors` |
+| `app/` | `domain/`, `ports/`, `errors` |
+| `infra/` | `domain/`, `ports/`, `errors`, `config` |
+| `adapters/` | `app/`, `ports/`, `domain/`, `errors` |
+| Entry points (`adapters/mcp/server.py`, `adapters/cli.py`) | every layer, `config`; they wire `infra/` into the rest |
+| `config.py` | `domain/`, `errors` |
+| `errors.py` | nothing; it uses only the standard library, so every layer may import it |
+
+`domain/`, `ports/` and `app/` use no third-party packages. The layer test enforces this table as written; when a rule gets in the way, change the table and the test together in their own PR.
 
 ## Identity and access
 
@@ -196,4 +209,5 @@ This repository is public.
 - **A comment must match the code.** Update or remove it in the same change.
 - **A reader with only this repository must be able to follow it.** When a rule comes from a design document outside the repository, state the rule rather than citing a section number.
 - **Write comments, docstrings, names and messages in English.**
+- **Migration SQL (`sql/*.sql`) follows the same rules**: English comments, rules instead of outside section numbers, no names or dates. SQL taken from a design document has its comments translated when it is added.
 - **Leave out people's names, dates, costs, internal links, secrets, raw tokens and database files**, in code, comments, tests, fixtures and commit messages.
