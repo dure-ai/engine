@@ -17,8 +17,7 @@ CREATE TABLE IF NOT EXISTS principals (
   principal_id       text NOT NULL CHECK (principal_id <> ''),
   team_id            text NOT NULL CHECK (team_id <> ''),
   role               text NOT NULL CHECK (role IN ('member', 'reviewer', 'admin')),
-  is_external_author boolean NOT NULL DEFAULT false,
-  canon_accounts     jsonb NOT NULL DEFAULT '[]'::jsonb,
+  -- 정본 계정 연결(canon_accounts)과 조직 밖 작성자(is_external_author)는 E14 마이그레이션(002 이후)에서 추가한다(6.2).
   created_at         timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (org_id, principal_id)
 );
@@ -29,7 +28,7 @@ CREATE TABLE IF NOT EXISTS api_tokens (
   token_hash         bytea NOT NULL UNIQUE,
   org_id             text NOT NULL CHECK (org_id <> ''),
   principal_id       text NOT NULL CHECK (principal_id <> ''),
-  kind               text NOT NULL CHECK (kind IN ('agent', 'human', 'ci')),
+  kind               text NOT NULL CHECK (kind IN ('agent', 'human')),
   scopes             text[] NOT NULL CHECK (cardinality(scopes) > 0),
   expires_at         timestamptz,
   revoked_at         timestamptz,
@@ -94,7 +93,8 @@ CREATE TABLE IF NOT EXISTS raw_records (
   org_id              text NOT NULL CHECK (org_id <> ''),
   scope_type          text NOT NULL CHECK (scope_type IN ('personal', 'team', 'org')),
   owner_id            text NOT NULL CHECK (owner_id <> ''),
-  source_kind         text NOT NULL CHECK (source_kind IN ('mcp_record', 'canon_doc', 'pr_body', 'feedback')),
+  -- 'pr_body'(병합된 PR 본문)는 0.2 후보라 넣지 않는다(4장).
+  source_kind         text NOT NULL CHECK (source_kind IN ('mcp_record', 'canon_doc', 'feedback')),
   external_doc_id     text,
   canon_doc_path      text,
   canon_rev_id        text,
@@ -201,9 +201,9 @@ CREATE TABLE IF NOT EXISTS change_sets (
   confidence_formula_version text NOT NULL CHECK (confidence_formula_version <> ''),
   judge_version              text NOT NULL CHECK (judge_version <> ''),
   diff_hmac                  bytea NOT NULL,
-  author_unverified          boolean NOT NULL DEFAULT false,
+  -- 작성자 미확인(author_unverified 칸과 사유 값)은 E14 마이그레이션(002 이후)에서 추가한다(6.2).
   pending_reason             text CHECK (pending_reason IS NULL OR pending_reason IN (
-                               'author_unverified', 'gate_failed', 'reconfirm_superseded', 'core_requires_human',
+                               'gate_failed', 'reconfirm_superseded', 'core_requires_human',
                                'contradict', 'deleted_verdict', 'value_change_gate', 'auto_mode_off', 'shared_scope',
                                'below_threshold', 'judge_inconsistent'
                              )),
@@ -265,10 +265,9 @@ CREATE TABLE IF NOT EXISTS decision_records (
                                   'require_human_on_value_change', 'allow_self_approve', 'policy_version']),
   CHECK (judgment ?& ARRAY['verdicts', 'effective_confidence', 'confidence_formula_version',
                            'model_id', 'prompt_id']),
-  CHECK (gates ?& ARRAY['quote_match', 'conditions_preserved', 'scope_write_allowed', 'author_verified',
-                        'values_unchanged']),
-  -- 인용 불일치와 작성자 미확인은 사람도 확정하지 못한다(6.1, 6.2 닫힌 실패).
-  CHECK (gates->>'quote_match' = 'true' AND gates->>'author_verified' = 'true'),
+  CHECK (gates ?& ARRAY['quote_match', 'conditions_preserved', 'scope_write_allowed', 'values_unchanged']),
+  -- 인용 불일치는 사람도 확정하지 못한다(6.1). 작성자 확인(author_verified)은 E14 마이그레이션에서 더한다(6.2).
+  CHECK (gates->>'quote_match' = 'true'),
   -- 자동 확정은 기본 관문 넷과, 켜져 있으면 값 보존 관문을 통과해야 한다(6.2 조건 2).
   CHECK (decision_mode <> 'auto' OR gates @> '{"conditions_preserved": true, "scope_write_allowed": true}'::jsonb),
   -- 공유 범위·값 변경 토글이 켜져 있으면 자동 확정하지 않는다(6.2 조건 1·2).
@@ -309,8 +308,9 @@ CREATE TABLE IF NOT EXISTS decision_audit_log (
   tool               text NOT NULL CHECK (tool IN ('memory_record', 'memory_pending', 'memory_decide', 'memory_recall', 'memory_check_current', 'memory_retract', 'memory_delete', 'memory_policy', 'propose', 'report_feedback')),
   target_kind        text NOT NULL CHECK (target_kind IN ('change_set', 'revision', 'record', 'policy', 'query')),
   target_id          text NOT NULL,
+  -- rejected_author_unverified는 E14 마이그레이션(002 이후)에서 추가한다.
   result             text NOT NULL CHECK (result IN (
-                       'rejected_role', 'rejected_self', 'rejected_author_unverified', 'rejected_judge_inconsistent', 'rejected_diff_hash',
+                       'rejected_role', 'rejected_self', 'rejected_judge_inconsistent', 'rejected_diff_hash',
                        'rejected_stale', 'rejected_not_pending', 'rejected_hidden', 'rejected_confirmation',
                        'rejected_policy_invalid', 'rejected_scope', 'admin_review_used'
                      )),
