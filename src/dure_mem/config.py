@@ -77,3 +77,10 @@ class TokenSettings:
     def expires_at(self, kind: TokenKind, issued_at: datetime) -> datetime | None:
         ttl = {"agent": self.agent_ttl, "human": self.human_ttl}[kind]
         return None if ttl is None else issued_at + ttl
+
+
+@dataclass(frozen=True)
+class ServerSettings:
+    """Where the HTTP server listens. Loopback by default; team deployment (#25) sets the host explicitly."""
+
+    host: str = "127.0.0.1"
