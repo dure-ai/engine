@@ -2,7 +2,8 @@
 
 It checks effective privileges through has_*_privilege, so a column-level grant counts the same as a
 table grant. has_*_privilege does not see privileges a NOINHERIT role (dure_app is one) can reach with
-SET ROLE, so any role membership is reported as a problem on its own.
+SET ROLE, so any role membership is reported as a problem on its own. For the same reason the login role
+must be the checked role: SET ROLE NONE returns to the role that logged in, which nothing else here looks at.
 """
 
 from __future__ import annotations
@@ -46,6 +47,7 @@ def verify_db_role(conn: psycopg.Connection[Any]) -> None:
     missing = _missing_tables(conn)
     problems = [
         *_role_attribute_problems(conn),
+        *_login_role_problems(conn),
         *_membership_problems(conn),
         *missing,
         # Privileges cannot be checked on a table that does not exist.
@@ -63,6 +65,11 @@ def _role_attribute_problems(conn: psycopg.Connection[Any]) -> list[str]:
     if row is None:
         return ["current role not found in pg_roles"]
     return [name.removeprefix("rol") for name, enabled in row.items() if enabled]
+
+
+def _login_role_problems(conn: psycopg.Connection[Any]) -> list[str]:
+    row = conn.execute("SELECT session_user::text WHERE session_user <> current_user").fetchone()
+    return [] if row is None else [f"logged in as {row[0]}, not as the checked role"]
 
 
 def _membership_problems(conn: psycopg.Connection[Any]) -> list[str]:

@@ -174,3 +174,16 @@ def test_verify_db_role_reports_a_membership_once(fresh_db: DbUnderTest, role_na
         with pytest.raises(DbRoleError) as caught:
             verify_db_role(conn)
     assert caught.value.problems.count(f"member of {names[0]}") == 1
+
+
+def test_verify_db_role_stops_a_login_as_another_role(fresh_db: DbUnderTest) -> None:
+    # Logging in as the table owner and only switching to dure_app looks clean to every current_user check,
+    # yet SET ROLE NONE returns to the owner.
+    with psycopg.connect(fresh_db.migrator_url, options="-c role=dure_app") as conn:
+        users = conn.execute("SELECT session_user::text, current_user::text").fetchone()
+        assert users is not None
+        assert users[1] == "dure_app"
+        assert users[0] != "dure_app"
+        with pytest.raises(DbRoleError) as caught:
+            verify_db_role(conn)
+    assert caught.value.problems == [f"logged in as {users[0]}, not as the checked role"]
