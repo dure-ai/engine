@@ -27,7 +27,7 @@ from dure_mem.ports.tokens import TokenStore
 # Reasons go to this logger only; the caller always gets the same generic 401 (13.2).
 security_log = logging.getLogger("dure_mem.security")
 
-AuthReason = Literal["TOKEN_MISSING", "TOKEN_INVALID", "TOKEN_REVOKED", "PRINCIPAL_NOT_REGISTERED"]
+AuthReason = Literal["TOKEN_MISSING", "TOKEN_INVALID", "TOKEN_REVOKED"]
 
 MAX_TOKEN_LENGTH = 512  # far above an issued token; stops hashing arbitrarily large header values
 
@@ -77,7 +77,7 @@ class TokenVerifier:
 
         principal = self.store.find_principal(row.org_id, row.principal_id)
         if principal is None:  # the api_tokens -> principals foreign key should make this impossible
-            raise AuthFailure("PRINCIPAL_NOT_REGISTERED", row.token_id)
+            raise AuthFailure("TOKEN_INVALID", row.token_id)
         return CallerPrincipal(
             org_id=row.org_id,
             principal_id=row.principal_id,

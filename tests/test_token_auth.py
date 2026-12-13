@@ -113,14 +113,13 @@ def test_expiry_is_token_invalid_and_a_null_expiry_never_expires(world: World):
 
 def test_token_whose_principal_is_not_registered_is_rejected(world: World):
     token = world.issue(principal_id="ghost")
-    assert reason_of(world, [f"Bearer {token}"]) == "PRINCIPAL_NOT_REGISTERED"
+    assert reason_of(world, [f"Bearer {token}"]) == "TOKEN_INVALID"
 
 
 def test_token_settings_give_expiry_by_kind():
     settings = TokenSettings()
     assert settings.expires_at("agent", NOW) == NOW + timedelta(days=30)
     assert settings.expires_at("human", NOW) == NOW + timedelta(days=90)
-    assert settings.expires_at("ci", NOW) is None
     assert TokenSettings(agent_ttl=None).expires_at("agent", NOW) is None
 
 

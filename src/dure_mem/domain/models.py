@@ -7,7 +7,7 @@ from typing import Literal
 
 ScopeType = Literal["personal", "team", "org"]
 Role = Literal["member", "reviewer", "admin"]
-TokenKind = Literal["agent", "human", "ci"]
+TokenKind = Literal["agent", "human"]
 
 
 @dataclass(frozen=True)

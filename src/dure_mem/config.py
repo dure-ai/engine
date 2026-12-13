@@ -73,8 +73,7 @@ class TokenSettings:
 
     agent_ttl: timedelta | None = timedelta(days=30)
     human_ttl: timedelta | None = timedelta(days=90)
-    ci_ttl: timedelta | None = None
 
     def expires_at(self, kind: TokenKind, issued_at: datetime) -> datetime | None:
-        ttl = {"agent": self.agent_ttl, "human": self.human_ttl, "ci": self.ci_ttl}[kind]
+        ttl = {"agent": self.agent_ttl, "human": self.human_ttl}[kind]
         return None if ttl is None else issued_at + ttl
