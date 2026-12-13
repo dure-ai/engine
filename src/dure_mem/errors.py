@@ -18,3 +18,15 @@ class DbRoleError(Exception):
     def __init__(self, problems: list[str]) -> None:
         super().__init__("unsafe database role: " + "; ".join(problems))
         self.problems: list[str] = problems
+
+
+class LlmUnavailableError(Exception):
+    """The LLM call gave no usable answer. Not a tool error (13.2): the record is already stored, the
+    pipeline puts it in judging_pending and memory_record answers queued_for_judging(<reason>).
+
+    reason: budget_exceeded, llm_rate_limited, llm_error or invalid_response.
+    """
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
