@@ -4,19 +4,17 @@ HTTP server: in 0.1 they are the only way to change principals and tokens."""
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from collections.abc import Sequence
 from typing import cast
 
 import psycopg
 
+from dure_mem.config import MIGRATOR_URL_ENV, OperatorSettings
 from dure_mem.domain.tokens import ROLES, TOKEN_KINDS, Role, ScopeError, TokenKind
 from dure_mem.errors import DbConnectError
 from dure_mem.infra.postgres import operator
 from dure_mem.infra.postgres.connection import connect
-
-MIGRATOR_URL_ENV = "DURE_MIGRATOR_DB_URL"
 
 
 def _member(text: str) -> operator.Member:
@@ -89,12 +87,13 @@ def _run(args: argparse.Namespace, conn: psycopg.Connection[tuple[object, ...]])
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    url = os.environ.get(MIGRATOR_URL_ENV)
-    if not url:
-        print(f"dure: {MIGRATOR_URL_ENV} is not set", file=sys.stderr)
+    try:
+        settings = OperatorSettings.from_env()
+    except ValueError as e:
+        print(f"dure: {e}", file=sys.stderr)
         return 2
     try:
-        with connect(url, autocommit=True) as conn:
+        with connect(settings.migrator_url, autocommit=True) as conn:
             _run(args, conn)
     except (operator.OperatorError, ScopeError) as e:
         print(f"dure: {e}", file=sys.stderr)

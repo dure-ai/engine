@@ -9,7 +9,7 @@ import pytest
 
 from dure_mem.adapters.cli import main
 from dure_mem.domain.tokens import DEFAULT_ADMIN_SCOPES
-from tests.conftest import DbUnderTest
+from tests.db import DbUnderTest
 
 
 @pytest.fixture
@@ -170,8 +170,14 @@ def test_principal_set_role(db: DbUnderTest, capsys) -> None:
     assert (code, "not registered" in err) == (1, True)
 
 
-def test_commands_need_the_migrator_url(fresh_db: DbUnderTest, capsys, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("DURE_MIGRATOR_DB_URL", raising=False)
+@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+def test_commands_need_the_migrator_url(
+    fresh_db: DbUnderTest, capsys, monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    if value is None:
+        monkeypatch.delenv("DURE_MIGRATOR_DB_URL", raising=False)
+    else:
+        monkeypatch.setenv("DURE_MIGRATOR_DB_URL", value)
     monkeypatch.setenv("DURE_DB_URL", fresh_db.migrator_url)  # the app URL is never read
     code, _, err = run(capsys, *SEED)
     assert (code, "DURE_MIGRATOR_DB_URL is not set" in err) == (2, True)
