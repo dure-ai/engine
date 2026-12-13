@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import traceback
 
+import psycopg
 import pytest
 from psycopg import conninfo
 
@@ -50,6 +51,18 @@ def test_wrong_password_does_not_leak(fresh_db: DbUnderTest, caplog: pytest.LogC
 def test_unreachable_or_malformed_url_does_not_leak(url: str) -> None:
     with pytest.raises(DbConnectError) as caught:
         connect(url, connect_timeout=2)
+    _assert_hidden(str(caught.value))
+    _assert_hidden("".join(traceback.format_exception(caught.value)))
+
+
+def test_url_the_driver_echoes_does_not_leak() -> None:
+    # A malformed IPv6 host makes libpq quote the whole URL, password included. Checking that first keeps
+    # this test meaningful if a later psycopg stops echoing it.
+    url = f"postgresql://dure_app:{SECRET}@[bad"
+    with pytest.raises(psycopg.ProgrammingError, match=SECRET):
+        psycopg.connect(url)
+    with pytest.raises(DbConnectError) as caught:
+        connect(url)
     _assert_hidden(str(caught.value))
     _assert_hidden("".join(traceback.format_exception(caught.value)))
 

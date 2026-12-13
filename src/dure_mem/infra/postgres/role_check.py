@@ -1,7 +1,8 @@
 """verify_db_role: the startup check that the runtime role is the restricted dure_app role (12.5, contract test 7).
 
-It checks effective privileges through has_*_privilege, so a grant reached through role membership or a
-column-level grant counts the same as a direct table grant.
+It checks effective privileges through has_*_privilege, so a column-level grant counts the same as a
+table grant. has_*_privilege does not see privileges a NOINHERIT role (dure_app is one) can reach with
+SET ROLE, so any role membership is reported as a problem on its own.
 """
 
 from __future__ import annotations
@@ -29,6 +30,12 @@ def verify_db_role(conn: psycopg.Connection[Any]) -> None:
         raise DbRoleError(["current role not found in pg_roles"])
     problems += [name.removeprefix("rol") for name, value in zip(_ROLE_ATTRIBUTES, row, strict=True) if value]
 
+    members = conn.execute(
+        "SELECT r.rolname FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid"
+        " WHERE m.member = (SELECT oid FROM pg_roles WHERE rolname = current_user) ORDER BY r.rolname"
+    ).fetchall()
+    problems += [f"member of {name}" for (name,) in members]
+
     missing = [
         f"table {table} is missing"
         for table in (*APPEND_ONLY_TABLES, "api_tokens", "principals")
@@ -38,13 +45,13 @@ def verify_db_role(conn: psycopg.Connection[Any]) -> None:
         raise DbRoleError(problems + missing)
 
     for table in APPEND_ONLY_TABLES:
-        problems += _table_privileges(conn, table, ("DELETE",))
+        problems += _table_privileges(conn, table, ("DELETE", "TRUNCATE"))
         problems += _updatable_columns(conn, table, allowed=())
 
-    problems += _table_privileges(conn, "api_tokens", ("INSERT", "DELETE"))
+    problems += _table_privileges(conn, "api_tokens", ("INSERT", "DELETE", "TRUNCATE"))
     problems += _updatable_columns(conn, "api_tokens", allowed=("last_used_at",))
 
-    problems += _table_privileges(conn, "principals", ("INSERT", "DELETE"))
+    problems += _table_privileges(conn, "principals", ("INSERT", "DELETE", "TRUNCATE"))
     problems += _updatable_columns(conn, "principals", allowed=())
 
     if problems:

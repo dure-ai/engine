@@ -98,6 +98,9 @@ def test_verify_db_role_stops_a_superuser(fresh_db: DbUnderTest) -> None:
         ("GRANT INSERT ON principals TO dure_app", "INSERT on principals"),
         ("GRANT UPDATE (role) ON principals TO dure_app", "UPDATE (role) on principals"),
         ("GRANT DELETE ON principals TO dure_app", "DELETE on principals"),
+        *[(f"GRANT TRUNCATE ON {t} TO dure_app", f"TRUNCATE on {t}") for t in APPEND_ONLY_TABLES],
+        ("GRANT TRUNCATE ON api_tokens TO dure_app", "TRUNCATE on api_tokens"),
+        ("GRANT TRUNCATE ON principals TO dure_app", "TRUNCATE on principals"),
     ],
 )
 def test_verify_db_role_stops_an_extra_privilege(fresh_db: DbUnderTest, grant: str, problem: str) -> None:
@@ -123,3 +126,24 @@ def test_verify_db_role_stops_a_missing_schema(empty_db: DbUnderTest) -> None:
         finally:
             conn.execute(sql.SQL("DROP ROLE {}").format(role))
     assert "table releases is missing" in caught.value.problems
+
+
+def test_verify_db_role_stops_a_role_membership(fresh_db: DbUnderTest) -> None:
+    # A NOINHERIT member gets nothing through has_*_privilege, yet can SET ROLE to the table owner and
+    # delete from an append-only table. Roles are cluster-wide, so this one is unique and dropped afterwards.
+    name = f"dure_check_{uuid.uuid4().hex[:8]}"
+    role = sql.Identifier(name)
+    with psycopg.connect(fresh_db.migrator_url, autocommit=True) as conn:
+        owner = conn.execute("SELECT current_user").fetchone()
+        assert owner is not None
+        conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT").format(role))
+        try:
+            conn.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(owner[0]), role))
+            conn.execute(sql.SQL("SET ROLE {}").format(role))
+            assert conn.execute("SELECT has_table_privilege('public.releases', 'DELETE')").fetchone() == (False,)
+            with pytest.raises(DbRoleError) as caught:
+                verify_db_role(conn)
+        finally:
+            conn.execute("RESET ROLE")
+            conn.execute(sql.SQL("DROP ROLE {}").format(role))
+    assert f"member of {owner[0]}" in caught.value.problems
