@@ -20,16 +20,11 @@ def redact_url(url: str) -> str:
 
 
 def connect(url: str, **kwargs: Any) -> psycopg.Connection[Any]:
-    try:
-        password = conninfo.conninfo_to_dict(url).get("password")
-    except psycopg.Error:
-        # libpq echoes the part it could not parse, which may hold the password.
-        raise DbConnectError("cannot connect: invalid database url") from None
+    # from None: the driver exception and its chain stay out of tracebacks and logs.
     try:
         return psycopg.connect(url, **kwargs)
+    except psycopg.ProgrammingError:
+        # libpq quotes the conninfo it could not parse, and that can include the password.
+        raise DbConnectError("cannot connect: invalid database url") from None
     except psycopg.Error as e:
-        detail = str(e)
-        if password:
-            detail = detail.replace(str(password), "***")
-        # from None: the driver exception and its chain stay out of tracebacks and logs.
-        raise DbConnectError(f"cannot connect to {redact_url(url)}: {detail}") from None
+        raise DbConnectError(f"cannot connect to {redact_url(url)}: {e}", sqlstate=e.sqlstate) from None

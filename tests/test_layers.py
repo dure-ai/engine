@@ -1,6 +1,6 @@
-"""Import rules between the layers of src/dure_mem (11.3). CI runs this, so a breaking import fails the build.
+"""Import rules between the layers of src/dure_mem. CI runs this, so a breaking import fails the build.
 
-Rules enforced so far:
+Rules enforced:
 - domain imports only the standard library and dure_mem.domain.
 - app does not import infra or adapters.
 """

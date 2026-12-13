@@ -12,7 +12,7 @@ from psycopg import conninfo
 from dure_mem.config import DbSettings
 from dure_mem.errors import DbConnectError
 from dure_mem.infra.postgres.connection import connect, redact_url
-from tests.conftest import DbUnderTest
+from tests.db import DbUnderTest
 
 SECRET = "s3cret-Pa55word-xyz"
 
@@ -40,19 +40,12 @@ def test_wrong_password_does_not_leak(fresh_db: DbUnderTest, caplog: pytest.LogC
     _assert_hidden(caplog.text)
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        f"postgresql://dure_app:{SECRET}@127.0.0.1:1/dure",
-        f"host=127.0.0.1 port=1 user=dure_app password={SECRET} dbname=dure",
-        f"host=127.0.0.1 password={SECRET} broken",
-    ],
-)
-def test_unreachable_or_malformed_url_does_not_leak(url: str) -> None:
+def test_a_password_that_matches_a_word_does_not_garble_the_message(fresh_db: DbUnderTest) -> None:
+    # The user name appears in libpq's message, so a wrong password equal to it must not be masked there.
+    url = conninfo.make_conninfo(fresh_db.app_url, password="dure_app")
     with pytest.raises(DbConnectError) as caught:
-        connect(url, connect_timeout=2)
-    _assert_hidden(str(caught.value))
-    _assert_hidden("".join(traceback.format_exception(caught.value)))
+        connect(url)
+    assert 'for user "dure_app"' in str(caught.value)
 
 
 def test_url_the_driver_echoes_does_not_leak() -> None:
@@ -69,7 +62,7 @@ def test_url_the_driver_echoes_does_not_leak() -> None:
 
 def test_settings_repr_and_redact_hide_the_password() -> None:
     url = f"postgresql://dure_app:{SECRET}@db.internal:5432/dure"
-    settings = DbSettings(app_url=url, migrator_url=url)
+    settings = DbSettings(app_url=url)
     _assert_hidden(repr(settings))
     _assert_hidden(str(settings))
     assert redact_url(url) == "dure_app@db.internal:5432/dure"

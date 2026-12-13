@@ -1,8 +1,8 @@
 """Applies the SQL files in sql/ in name order. Each file is written to be safe to run again (IF NOT EXISTS,
 CREATE OR REPLACE), so there is no applied-versions table: running all of them is the upgrade.
 
-A file named NNN_*_candidate.sql is a draft for a later release (design 11.3 keeps 002_rls_v0_2_candidate.sql
-here) and is never applied."""
+A file named NNN_*_candidate.sql is a draft for a later release, kept next to the others (for example
+002_rls_v0_2_candidate.sql), and is never applied."""
 
 from __future__ import annotations
 

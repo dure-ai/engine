@@ -1,5 +1,5 @@
-"""What migration 001 must and must not contain (12.2). The Git canon path (E14, #22) adds its author columns
-and values in a later migration, so 001 has none of them."""
+"""What migration 001 must and must not contain. The Git canon path (#22) adds its own author columns and
+values in a migration of its own, so 001 has none of them."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import psycopg
 import pytest
 from psycopg import errors
 
-from tests.conftest import DbUnderTest
+from tests.db import DbUnderTest
 
 GIT_AUTHOR_COLUMNS = [
     ("principals", "canon_accounts"),

@@ -1,6 +1,6 @@
 """Database fixtures.
 
-Isolation (open decision 29): each test gets its own database, cloned from a template that already has
+Isolation: each test gets its own database, cloned from a template that already has
 sql/ applied. The grants in 001 name SCHEMA public, so a per-test schema would give dure_app no privileges;
 a per-test database keeps 001 unchanged. Tests only see the fresh_db and empty_db fixtures, so switching
 to another method changes this file alone.
@@ -15,24 +15,15 @@ import fcntl
 import os
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass
-from pathlib import Path
 
 import psycopg
 import pytest
 from psycopg import conninfo, sql
 
 from dure_mem.infra.postgres.migrate import apply_migrations
+from tests.db import SQL_DIR, DbUnderTest
 
-SQL_DIR = Path(__file__).resolve().parents[1] / "sql"
 APP_PASSWORD = "dure-app-test-password"
-
-
-@dataclass(frozen=True)
-class DbUnderTest:
-    name: str
-    migrator_url: str
-    app_url: str
 
 
 def _admin_url() -> str:

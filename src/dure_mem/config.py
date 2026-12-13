@@ -1,4 +1,4 @@
-"""Engine settings. Only the database URLs exist so far."""
+"""Engine settings, read from the environment."""
 
 from __future__ import annotations
 
@@ -10,16 +10,18 @@ from dure_mem.infra.postgres.connection import redact_url
 
 @dataclass(frozen=True)
 class DbSettings:
-    """app_url connects as dure_app at runtime. migrator_url is the table owner, used only by migrations and
-    operator commands; it is None in a process that serves requests."""
+    """app_url connects as dure_app, the restricted role that serves requests."""
 
     app_url: str
-    migrator_url: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.app_url:
+            raise ValueError("the app database URL is empty: set DURE_DB_URL")
 
     @classmethod
     def from_env(cls) -> DbSettings:
-        return cls(app_url=os.environ["DURE_DB_URL"], migrator_url=os.environ.get("DURE_MIGRATOR_DB_URL"))
+        # Unset and empty both mean "not set": libpq reads "" as "use the defaults".
+        return cls(app_url=os.environ.get("DURE_DB_URL", ""))
 
     def __repr__(self) -> str:
-        migrator = None if self.migrator_url is None else redact_url(self.migrator_url)
-        return f"DbSettings(app_url={redact_url(self.app_url)!r}, migrator_url={migrator!r})"
+        return f"DbSettings(app_url={redact_url(self.app_url)!r})"

@@ -1,8 +1,9 @@
-"""Migration 001, the dure_app grants and verify_db_role (12.2, 12.5 contract test 7)."""
+"""Migration 001, the dure_app grants and verify_db_role."""
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable, Iterator
 
 import psycopg
 import pytest
@@ -10,8 +11,28 @@ from psycopg import errors, sql
 
 from dure_mem.errors import DbRoleError
 from dure_mem.infra.postgres.migrate import apply_migrations
-from dure_mem.infra.postgres.role_check import APPEND_ONLY_TABLES, verify_db_role
-from tests.conftest import SQL_DIR, DbUnderTest
+from dure_mem.infra.postgres.role_check import verify_db_role
+from tests.db import SQL_DIR, DbUnderTest
+
+# The ledgers dure_app may insert into but never change or remove rows from.
+APPEND_ONLY_TABLES = ("releases", "decision_records", "decision_audit_log", "deletion_receipts")
+CHECKED_TABLES = (*APPEND_ONLY_TABLES, "api_tokens", "principals")
+
+
+@pytest.fixture
+def role_name(fresh_db: DbUnderTest) -> Iterator[Callable[[], str]]:
+    """Gives unique names for roles a test creates. Roles are cluster-wide, so they are dropped afterwards,
+    newest first so that a member goes before the role it belongs to."""
+    names: list[str] = []
+
+    def new() -> str:
+        names.append(f"dure_check_{uuid.uuid4().hex[:8]}")
+        return names[-1]
+
+    yield new
+    with psycopg.connect(fresh_db.migrator_url, autocommit=True) as conn:
+        for name in reversed(names):
+            conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(name)))
 
 
 def test_001_applies_twice_to_an_empty_database(empty_db: DbUnderTest) -> None:
@@ -101,6 +122,8 @@ def test_verify_db_role_stops_a_superuser(fresh_db: DbUnderTest) -> None:
         *[(f"GRANT TRUNCATE ON {t} TO dure_app", f"TRUNCATE on {t}") for t in APPEND_ONLY_TABLES],
         ("GRANT TRUNCATE ON api_tokens TO dure_app", "TRUNCATE on api_tokens"),
         ("GRANT TRUNCATE ON principals TO dure_app", "TRUNCATE on principals"),
+        *[(f"GRANT REFERENCES ON {t} TO dure_app", f"REFERENCES on {t}") for t in CHECKED_TABLES],
+        *[(f"GRANT TRIGGER ON {t} TO dure_app", f"TRIGGER on {t}") for t in CHECKED_TABLES],
     ],
 )
 def test_verify_db_role_stops_an_extra_privilege(fresh_db: DbUnderTest, grant: str, problem: str) -> None:
@@ -113,37 +136,41 @@ def test_verify_db_role_stops_an_extra_privilege(fresh_db: DbUnderTest, grant: s
     assert problem in caught.value.problems
 
 
-def test_verify_db_role_stops_a_missing_schema(empty_db: DbUnderTest) -> None:
-    # Roles are cluster-wide, so this one gets a unique name and is dropped afterwards.
-    role = sql.Identifier(f"dure_check_{uuid.uuid4().hex[:8]}")
-    with psycopg.connect(empty_db.migrator_url, autocommit=True) as conn:
-        conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(role))
-        try:
-            conn.execute(sql.SQL("SET ROLE {}").format(role))
-            with pytest.raises(DbRoleError) as caught:
-                verify_db_role(conn)
-            conn.execute("RESET ROLE")
-        finally:
-            conn.execute(sql.SQL("DROP ROLE {}").format(role))
+def test_verify_db_role_stops_missing_tables(empty_db: DbUnderTest) -> None:
+    with psycopg.connect(empty_db.app_url) as conn, pytest.raises(DbRoleError) as caught:
+        verify_db_role(conn)
     assert "table releases is missing" in caught.value.problems
 
 
-def test_verify_db_role_stops_a_role_membership(fresh_db: DbUnderTest) -> None:
+def test_verify_db_role_stops_a_role_membership(fresh_db: DbUnderTest, role_name: Callable[[], str]) -> None:
     # A NOINHERIT member gets nothing through has_*_privilege, yet can SET ROLE to the table owner and
-    # delete from an append-only table. Roles are cluster-wide, so this one is unique and dropped afterwards.
-    name = f"dure_check_{uuid.uuid4().hex[:8]}"
-    role = sql.Identifier(name)
+    # delete from an append-only table.
+    member = sql.Identifier(role_name())
     with psycopg.connect(fresh_db.migrator_url, autocommit=True) as conn:
         owner = conn.execute("SELECT current_user").fetchone()
         assert owner is not None
-        conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT").format(role))
-        try:
-            conn.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(owner[0]), role))
-            conn.execute(sql.SQL("SET ROLE {}").format(role))
-            assert conn.execute("SELECT has_table_privilege('public.releases', 'DELETE')").fetchone() == (False,)
-            with pytest.raises(DbRoleError) as caught:
-                verify_db_role(conn)
-        finally:
-            conn.execute("RESET ROLE")
-            conn.execute(sql.SQL("DROP ROLE {}").format(role))
+        conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT").format(member))
+        conn.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(owner[0]), member))
+        conn.execute(sql.SQL("SET ROLE {}").format(member))
+        assert conn.execute("SELECT has_table_privilege('public.releases', 'DELETE')").fetchone() == (False,)
+        with pytest.raises(DbRoleError) as caught:
+            verify_db_role(conn)
     assert f"member of {owner[0]}" in caught.value.problems
+
+
+def test_verify_db_role_reports_a_membership_once(fresh_db: DbUnderTest, role_name: Callable[[], str]) -> None:
+    # From PostgreSQL 16 on, the same membership granted by two grantors is two rows in pg_auth_members.
+    names = [role_name() for _ in range(4)]
+    group, grantor_a, grantor_b, member = (sql.Identifier(name) for name in names)
+    with psycopg.connect(fresh_db.migrator_url, autocommit=True) as conn:
+        for role in (group, grantor_a, grantor_b, member):
+            conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT").format(role))
+        for grantor in (grantor_a, grantor_b):
+            conn.execute(sql.SQL("GRANT {} TO {} WITH ADMIN OPTION").format(group, grantor))
+            conn.execute(sql.SQL("GRANT {} TO {} GRANTED BY {}").format(group, member, grantor))
+        rows = conn.execute("SELECT count(*) FROM pg_auth_members WHERE member = %s::regrole", (names[3],)).fetchone()
+        assert rows == (2,)
+        conn.execute(sql.SQL("SET ROLE {}").format(member))
+        with pytest.raises(DbRoleError) as caught:
+            verify_db_role(conn)
+    assert caught.value.problems.count(f"member of {names[0]}") == 1
