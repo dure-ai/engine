@@ -63,6 +63,28 @@ Keep values immutable: frozen dataclasses, tuples, `frozenset`, `MappingProxyTyp
 
 When unsure, ask: if one of these values changed without the other, what would break? If something would, keep them together.
 
+## Collaboration, responsibility and roles
+
+Look at how the parts work together before looking at each part.
+
+- **Collaboration** is the flow of calls that reaches one goal. Write it in one line, such as `BearerAuthMiddleware → TokenVerifier.verify → TokenStore`. If it does not fit in one line, responsibilities are mixed.
+- **Responsibility** is what one object or function knows and does in that flow. The side that holds the state makes the decision (tell, don't ask): code that pulls `revoked_at` and `expires_at` out of a row to compare them may belong with the row, where the layer rules allow it.
+- **A role** is a slot where implementations can be swapped. In Python it is a `Protocol`, a port. Every implementation of a role keeps the same contract.
+
+SOLID refines these choices. Apply it the Python way, and in a review say what breaks and why rather than naming the principle.
+
+- **Single responsibility**: one reason to change. Split when there are two; a function or private method is often enough.
+- **Open-closed**: a new case is a new row in a data table. Build inheritance or plugins only when there are three or more real cases.
+- **Liskov substitution**: a fake or replacement keeps the real contract, or the tests lie. Check it with a static assignment and a contract test run against each implementation.
+- **Interface segregation**: size a `Protocol` by what its callers use. Split read and write paths when their callers differ.
+- **Dependency inversion**: only at outside boundaries. `app/` depends on `ports/`; pure internal functions stay concrete.
+
+In Python, that means:
+
+- `Protocol` and duck typing before abstract base classes and inheritance.
+- A responsibility without state is a function.
+- When a principle and simplicity disagree, choose the simpler code.
+
 ## Abstractions
 
 Every layer of indirection costs the reader a step, and a wrong abstraction is harder to undo than duplication. Keep an abstraction when:
