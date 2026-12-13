@@ -13,7 +13,7 @@ adapters → app → domain ← ports ← infra
 ```
 
 - **`domain/`** holds values and pure rules. It imports only the standard library.
-- **`ports/`** holds `Protocol`s for everything outside the process: the database, the LLM, the embedder, the clock. It imports only `domain/`.
+- **`ports/`** holds the roles (`Protocol`s, or `Callable` types for a single operation) for everything outside the process: the database, the LLM, the embedder, the clock. It imports only `domain/`.
 - **`app/`** holds the use cases. It imports only `domain/` and `ports/`. One service does not call another; shared steps go behind a port.
 - **`infra/`** implements the ports. It may import `domain/` and `ports/`, never `app/` or `adapters/`.
 - **`adapters/`** (the MCP server, the CLI) parse input, check access and call `app/`.
@@ -43,7 +43,7 @@ A module is already a namespace, so the default is a function. Use a class, usua
 - **A value must be hidden** from reprs and logs.
 - **An invariant must hold from construction.** Check it in `__post_init__` or a named constructor such as `ScopeRef.team(...)`, so an invalid value cannot exist.
 - **Data decides behavior.** Rows as frozen dataclasses in a `Mapping` read better than an `if`/`elif` chain, and a test can compare the table with the spec.
-- **Implementations are swapped.** Define a `Protocol` (see [Abstractions](#abstractions)).
+- **Implementations with several methods are swapped.** Define a `Protocol` (see [roles](#collaboration-responsibility-and-roles)).
 
 A class is too much when:
 
@@ -69,19 +69,22 @@ Look at how the parts work together before looking at each part.
 
 - **Collaboration** is the flow of calls that reaches one goal. Write it in one line, such as `BearerAuthMiddleware → TokenVerifier.verify → TokenStore`. If it does not fit in one line, responsibilities are mixed.
 - **Responsibility** is what one object or function knows and does in that flow. The side that holds the state makes the decision (tell, don't ask): code that pulls `revoked_at` and `expires_at` out of a row to compare them may belong with the row, where the layer rules allow it.
-- **A role** is a slot where implementations can be swapped. In Python it is a `Protocol`, a port. Every implementation of a role keeps the same contract.
+- **A role** is a slot where implementations can be swapped. It is a concept, and every implementation of a role keeps the same contract. Give it the lightest form that fits:
+  - **One operation**: a `Callable` type, such as a clock `Callable[[], datetime]`, a transport function or a ledger sink. Any function can fill it.
+  - **Several methods and two or more implementations**: a `Protocol`. The ports at outside boundaries are this kind.
+  - **An abstract base class** only to share implementation, to check with `isinstance` at runtime, or to refuse instances with missing methods.
+  - **One implementation**: no separate type; take the concrete class, and extract a `Protocol` when a second implementation appears.
 
 SOLID refines these choices. Apply it the Python way, and in a review say what breaks and why rather than naming the principle.
 
 - **Single responsibility**: one reason to change. Split when there are two; a function or private method is often enough.
 - **Open-closed**: a new case is a new row in a data table. Build inheritance or plugins only when there are three or more real cases.
 - **Liskov substitution**: a fake or replacement keeps the real contract, or the tests lie. Check it with a static assignment and a contract test run against each implementation.
-- **Interface segregation**: size a `Protocol` by what its callers use. Split read and write paths when their callers differ.
+- **Interface segregation**: size a role (`Protocol` or `Callable`) by what its callers use; a single operation is a `Callable`. Split read and write paths when their callers differ.
 - **Dependency inversion**: only at outside boundaries. `app/` depends on `ports/`; pure internal functions stay concrete.
 
 In Python, that means:
 
-- `Protocol` and duck typing before abstract base classes and inheritance.
 - A responsibility without state is a function.
 - When a principle and simplicity disagree, choose the simpler code.
 
