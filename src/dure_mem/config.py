@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 import psycopg
 from psycopg import conninfo
+
+from dure_mem.domain.models import TokenKind
 
 
 def redact_url(url: str) -> str:
@@ -58,3 +61,20 @@ class OperatorSettings:
 
     def __repr__(self) -> str:
         return f"OperatorSettings(migrator_url={redact_url(self.migrator_url)!r})"
+
+
+@dataclass(frozen=True)
+class TokenSettings:
+    """Lifetimes for newly issued tokens, by kind. None issues a token with no expiry.
+
+    The values are proposals, not design: v1.4 leaves expiry and rotation open (decision 27) and allows a null
+    expires_at. Verification does not read these; it checks the expires_at stored on each token.
+    """
+
+    agent_ttl: timedelta | None = timedelta(days=30)
+    human_ttl: timedelta | None = timedelta(days=90)
+    ci_ttl: timedelta | None = None
+
+    def expires_at(self, kind: TokenKind, issued_at: datetime) -> datetime | None:
+        ttl = {"agent": self.agent_ttl, "human": self.human_ttl, "ci": self.ci_ttl}[kind]
+        return None if ttl is None else issued_at + ttl
