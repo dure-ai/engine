@@ -8,8 +8,11 @@ import pytest
 from fastapi.testclient import TestClient
 from mcp.server.mcpserver import Context
 
-from dure_mem.adapters.mcp.server import MCP_PATH, create_app, create_mcp, tool_caller
+from dure_mem.adapters.mcp.entry import READ, tool_caller
+from dure_mem.adapters.mcp.errors import DureToolError
+from dure_mem.adapters.mcp.server import MCP_PATH, create_app, create_mcp
 from dure_mem.config import ServerSettings
+from dure_mem.infra.memory.audit import AuditRow, MemoryAudit
 from tests.test_token_auth import NOW, World
 
 HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
@@ -31,14 +34,38 @@ def world() -> World:
 
 
 @pytest.fixture
-def client(world: World):
-    mcp = create_mcp()
+def audit() -> MemoryAudit:
+    return MemoryAudit()
 
-    # Test-only tool until the first memory tool exists.
+
+@pytest.fixture
+def client(world: World, audit: MemoryAudit):
+    mcp = create_mcp(audit)
+
+    # Test-only tools until the first memory tools exist. memory_policy keeps its real entry rule.
     @mcp.tool()
     def whoami(ctx: Context) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
         caller = tool_caller(ctx)
         return {"principal": caller.principal_id, "team": caller.team_id, "role": caller.role}
+
+    @mcp.tool()
+    def echo_count(count: int, ctx: Context) -> dict[str, int]:  # pyright: ignore[reportUnusedFunction]
+        return {"count": count}
+
+    @mcp.tool()
+    def stale(ctx: Context) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+        raise DureToolError("STALE_CHANGE_SET", "the proposal changed", new_change_set_id=42)
+
+    @mcp.tool()
+    def memory_policy(ctx: Context) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+        return {"policy": "ok"}
+
+    @mcp.tool()
+    def unruled(ctx: Context) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+        return {"ran": "yes"}
+
+    for name in ("whoami", "echo_count", "stale"):
+        mcp.add_entry_rule(name, READ)
 
     # The MCP app checks the Host header against the loopback bind address (DNS rebinding protection).
     with TestClient(create_app(world.verifier, mcp), base_url="http://127.0.0.1:8000") as c:
@@ -101,3 +128,67 @@ def test_default_bind_address_is_loopback() -> None:
 def test_a_foreign_host_header_is_refused(client: TestClient, world: World) -> None:
     response = post(client, INITIALIZE, world.issue(), Host="evil.example")
     assert response.status_code == 421
+
+
+def call(client: TestClient, token: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    response = post(client, rpc("tools/call", {"name": tool, "arguments": arguments}, 3), token)
+    assert response.status_code == 200
+    return response.json()["result"]
+
+
+def envelope(result: dict[str, Any]) -> dict[str, Any]:
+    assert result["isError"] is True
+    return result["structuredContent"]
+
+
+@pytest.mark.parametrize("field", ["user_id", "role", "team_id", "org_id"])
+def test_identity_fields_are_invalid_arguments_and_not_audited(
+    client: TestClient, world: World, audit: MemoryAudit, field: str
+) -> None:
+    result = call(client, world.issue(), "whoami", {field: "admin"})
+    assert envelope(result) == {
+        "error_code": "INVALID_ARGUMENT",
+        "message": f"unknown argument {field}",
+        "retryable": False,
+        "details": {"new_change_set_id": None, "retry_after_s": None, "field": field},
+    }
+    assert audit.rows == []
+
+
+def test_a_schema_violation_names_the_field(client: TestClient, world: World, audit: MemoryAudit) -> None:
+    body = envelope(call(client, world.issue(), "echo_count", {"count": "many"}))
+    assert (body["error_code"], body["details"]["field"]) == ("INVALID_ARGUMENT", "count")
+    assert audit.rows == []
+
+
+def test_missing_scope_is_insufficient_scope_and_audited(
+    client: TestClient, world: World, audit: MemoryAudit
+) -> None:
+    token = world.issue(scopes=frozenset({"memory:read"}))
+    body = envelope(call(client, token, "memory_policy", {}))
+    assert body["error_code"] == "INSUFFICIENT_SCOPE"
+    assert audit.rows == [
+        AuditRow("org-1", "alice", "reviewer", "memory_policy", "query", "-", "rejected_scope", "INSUFFICIENT_SCOPE")
+    ]
+
+
+def test_admin_tool_with_scope_but_without_role_is_permission_denied(
+    client: TestClient, world: World, audit: MemoryAudit
+) -> None:
+    token = world.issue(scopes=frozenset({"memory:policy"}))  # alice is a reviewer
+    body = envelope(call(client, token, "memory_policy", {}))
+    assert body["error_code"] == "PERMISSION_DENIED"
+    assert [r.result for r in audit.rows] == ["rejected_role"]
+
+
+def test_tool_errors_use_the_envelope(client: TestClient, world: World) -> None:
+    body = envelope(call(client, world.issue(), "stale", {}))
+    assert body["error_code"] == "STALE_CHANGE_SET"
+    assert body["retryable"] is True
+    assert body["details"]["new_change_set_id"] == 42
+
+
+def test_a_tool_without_an_entry_rule_does_not_run(client: TestClient, world: World) -> None:
+    result = call(client, world.issue(scopes=frozenset({"memory:read", "memory:admin"})), "unruled", {})
+    assert result["isError"] is True
+    assert "yes" not in str(result)

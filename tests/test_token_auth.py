@@ -16,9 +16,10 @@ from dure_mem.adapters.mcp.auth import (
     hash_token,
     new_token,
 )
-from dure_mem.adapters.mcp.server import create_app
+from dure_mem.adapters.mcp.server import create_app, create_mcp
 from dure_mem.config import TokenSettings
 from dure_mem.domain.models import CallerPrincipal, TokenKind
+from dure_mem.infra.memory.audit import MemoryAudit
 from dure_mem.infra.memory.tokens import MemoryTokenStore
 from dure_mem.ports.tokens import PrincipalRecord, TokenRecord
 
@@ -39,10 +40,11 @@ class World:
         kind: TokenKind = "agent",
         expires_at: datetime | None = None,
         token_id: str = "tok-1",
+        scopes: frozenset[str] = frozenset({"memory:read"}),
     ) -> str:
         token = new_token()
         self.store.add_token(
-            TokenRecord(token_id, hash_token(token), "org-1", principal_id, kind, frozenset({"memory:read"}), expires_at, None)
+            TokenRecord(token_id, hash_token(token), "org-1", principal_id, kind, scopes, expires_at, None)
         )
         return token
 
@@ -124,7 +126,7 @@ def test_token_settings_give_expiry_by_kind():
 
 
 def app_with_whoami(world: World) -> FastAPI:
-    app = create_app(world.verifier)
+    app = create_app(world.verifier, create_mcp(MemoryAudit()))
 
     @app.get("/whoami")
     def whoami(caller: Annotated[CallerPrincipal, Depends(current_caller)]) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
@@ -134,7 +136,7 @@ def app_with_whoami(world: World) -> FastAPI:
 
 
 def test_healthz_needs_no_token(world: World):
-    response = TestClient(create_app(world.verifier)).get("/healthz")
+    response = TestClient(create_app(world.verifier, create_mcp(MemoryAudit()))).get("/healthz")
     assert response.status_code == 200
 
 
@@ -174,6 +176,6 @@ def test_client_sent_team_and_role_are_ignored(world: World):
 
 
 def test_schema_pages_are_not_served_without_a_token(world: World):
-    client = TestClient(create_app(world.verifier))
+    client = TestClient(create_app(world.verifier, create_mcp(MemoryAudit())))
     assert client.get("/openapi.json").status_code == 401
     assert client.get("/docs").status_code == 401
