@@ -1,7 +1,4 @@
-"""Domain value objects (design v1.3 11.3 domain/models.py). Standard library only.
-
-E08 needs only ScopeRef; the rest of this module (CallerPrincipal, RawRecord, ...) comes with E01.
-"""
+"""Domain value objects. Standard library only."""
 
 from __future__ import annotations
 

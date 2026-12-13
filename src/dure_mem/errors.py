@@ -1,6 +1,11 @@
-"""Engine errors."""
+"""Engine errors. Standard library only, so every layer may import this module."""
 
 from __future__ import annotations
+
+from typing import Literal
+
+# What the pipeline does next depends on the reason, so it is a closed set.
+LlmFailureReason = Literal["budget_exceeded", "llm_rate_limited", "llm_error", "invalid_response"]
 
 
 class DbConnectError(Exception):
@@ -21,12 +26,12 @@ class DbRoleError(Exception):
 
 
 class LlmUnavailableError(Exception):
-    """The LLM call gave no usable answer. Not a tool error (13.2): the record is already stored, the
-    pipeline puts it in judging_pending and memory_record answers queued_for_judging(<reason>).
+    """The LLM call gave no usable answer.
 
-    reason: budget_exceeded, llm_rate_limited, llm_error or invalid_response.
+    This is not a tool error: the record is already stored, the pipeline puts it in judging_pending and
+    memory_record answers queued_for_judging(<reason>).
     """
 
-    def __init__(self, reason: str, detail: str = "") -> None:
+    def __init__(self, reason: LlmFailureReason, detail: str = "") -> None:
         super().__init__(f"{reason}: {detail}" if detail else reason)
-        self.reason = reason
+        self.reason: LlmFailureReason = reason
