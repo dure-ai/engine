@@ -203,3 +203,20 @@ def test_wrong_password_fails_without_leaking_it(fresh_db: DbUnderTest, capsys, 
     code, out, err = run(capsys, *SEED)
     assert code == 2
     assert secret not in out + err
+
+
+def test_member_token_gets_the_member_cap(db: DbUnderTest, capsys) -> None:
+    run(capsys, *SEED)
+    code, out, _ = run(capsys, "token", "issue", "--org", "acme", "--principal", "bob", "--kind", "human")
+    assert code == 0
+    token = printed_token(out)
+    [(scopes,)] = query(
+        db, "SELECT scopes FROM api_tokens WHERE token_hash = %s", hashlib.sha256(token.encode()).digest()
+    )
+    assert set(scopes) == {"memory:read", "memory:write:personal", "memory:write:team"}  # pyright: ignore[reportArgumentType]
+    before = counts(db)
+    code, _, err = run(
+        capsys, "token", "issue", "--org", "acme", "--principal", "bob", "--kind", "human", "--scope", "memory:decide"
+    )
+    assert (code, "over the human/member cap" in err) == (1, True)
+    assert counts(db) == before

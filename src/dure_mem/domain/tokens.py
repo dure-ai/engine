@@ -1,4 +1,4 @@
-"""Token kinds, scopes and the caps that decide which scopes a token may carry (13.1)."""
+"""Token kinds, scopes and the caps that decide which scopes a token may carry (13.1 item 4)."""
 
 from __future__ import annotations
 
@@ -36,10 +36,14 @@ KIND_CAPS: dict[TokenKind, frozenset[str]] = {
     "human": ALL_SCOPES,
 }
 
-# Only the admin cap is known from the issue text. The member and reviewer caps are in 13.1 item 4,
-# which this change could not read, so issuing for those roles fails until they are filled in.
+_MEMBER_CAP = frozenset({"memory:read", "memory:write:personal", "memory:write:team"})
+_REVIEWER_CAP = _MEMBER_CAP | {"memory:decide", "memory:retract"}
+
+# 13.1 item 4. memory:write:org is in the admin cap but is never a default: grant_scopes gives it only on request.
 ROLE_CAPS: dict[Role, frozenset[str]] = {
-    "admin": ALL_SCOPES,
+    "member": _MEMBER_CAP,
+    "reviewer": _REVIEWER_CAP,
+    "admin": _REVIEWER_CAP | {"memory:delete", "memory:policy", "memory:admin", WRITE_ORG},
 }
 
 
@@ -48,10 +52,7 @@ class ScopeError(ValueError):
 
 
 def allowed_scopes(kind: TokenKind, role: Role) -> frozenset[str]:
-    role_cap = ROLE_CAPS.get(role)
-    if role_cap is None:
-        raise ScopeError(f"the scope cap for role {role} is not defined yet")
-    return KIND_CAPS[kind] & role_cap
+    return KIND_CAPS[kind] & ROLE_CAPS[role]
 
 
 def grant_scopes(kind: TokenKind, role: Role, requested: frozenset[str] | None) -> frozenset[str]:
