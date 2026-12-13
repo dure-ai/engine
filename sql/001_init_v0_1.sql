@@ -1,9 +1,9 @@
--- sql/001_init_v0_1.sql 1부: 12.2 스키마
--- 마이그레이션 롤(테이블 소유자)로 실행한다. 두 번 실행해도 오류가 없다.
+-- sql/001_init_v0_1.sql: the 0.1 schema.
+-- Run as the migration role (the table owner). Running it twice raises no error.
 CREATE EXTENSION IF NOT EXISTS vector;
 
--- 1. 앱 전용 롤. 비밀번호는 이 파일에 두지 않는다.
---    배포 스크립트가 비밀 저장소 값으로 ALTER ROLE dure_app PASSWORD ... 를 따로 실행한다.
+-- 1. The app-only role. Its password is not kept in this file.
+--    The deploy script sets it separately: ALTER ROLE dure_app PASSWORD ..., with the value from the secret store.
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dure_app') THEN
@@ -11,18 +11,17 @@ BEGIN
   END IF;
 END $$;
 
--- 2. 주체 등록부 (6.2, 8.3). 첫 admin 행은 마이그레이션 롤이 시드로 넣는다.
+-- 2. Principal registry. The migration role seeds the first admin row.
 CREATE TABLE IF NOT EXISTS principals (
   org_id             text NOT NULL CHECK (org_id <> ''),
   principal_id       text NOT NULL CHECK (principal_id <> ''),
   team_id            text NOT NULL CHECK (team_id <> ''),
   role               text NOT NULL CHECK (role IN ('member', 'reviewer', 'admin')),
-  -- 정본 계정 연결(canon_accounts)과 조직 밖 작성자(is_external_author)는 E14 마이그레이션(002 이후)에서 추가한다(6.2).
   created_at         timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (org_id, principal_id)
 );
 
--- 2a. 정적 토큰. 평문은 저장하지 않고 SHA-256 해시만 둔다.
+-- 2a. Static tokens. Only the SHA-256 hash is stored, never the plaintext.
 CREATE TABLE IF NOT EXISTS api_tokens (
   token_id           text PRIMARY KEY,
   token_hash         bytea NOT NULL UNIQUE,
@@ -39,19 +38,19 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 );
 CREATE INDEX IF NOT EXISTS api_tokens_principal_idx ON api_tokens(org_id, principal_id);
 
--- 3. 범위 정책 (6.2). 조직 기본값 + 팀 덮어쓰기. personal은 조직 기본값을 따르므로 행을 두지 않는다.
---    코어 칸(is_core_default, core_doc_globs)은 0.1에서 마이그레이션 시드로만 바꾼다.
+-- 3. Scope policy: an org default plus team overrides. personal follows the org default, so it has no row.
+--    The core columns (is_core_default, core_doc_globs) change only through migration seeds in 0.1.
 CREATE TABLE IF NOT EXISTS scope_policies (
   org_id                       text NOT NULL CHECK (org_id <> ''),
   scope_type                   text NOT NULL CHECK (scope_type IN ('team', 'org')),
   owner_id                     text NOT NULL CHECK (owner_id <> ''),
   auto_approve_enabled         boolean NOT NULL DEFAULT false,
-  -- [선택] (12-10 진수님) 임계값은 admin이 고른다. 기본값이 없다(NULL = 정하지 않음).
+  -- The admin picks the threshold. There is no default: NULL means none has been chosen.
   confidence_threshold         numeric(4,3)
                                CHECK (confidence_threshold >= 0.000 AND confidence_threshold <= 1.000),
   require_human_on_contradict  boolean NOT NULL DEFAULT true,
-  require_human_on_shared_scope boolean NOT NULL DEFAULT true,  -- team·org 제안은 사람 결정(6.2)
-  require_human_on_value_change boolean NOT NULL DEFAULT true,  -- 숫자·날짜·부정·예외가 바뀐 갱신은 사람 결정(6.2)
+  require_human_on_shared_scope boolean NOT NULL DEFAULT true,  -- team and org proposals need a human decision
+  require_human_on_value_change boolean NOT NULL DEFAULT true,  -- an update that changes a number, date, negation or exception needs a human decision
   allow_self_approve           boolean NOT NULL DEFAULT false,
   is_core_default              boolean NOT NULL DEFAULT false,
   core_doc_globs               text[] NOT NULL DEFAULT '{}',
@@ -60,11 +59,11 @@ CREATE TABLE IF NOT EXISTS scope_policies (
   updated_at                   timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (org_id, scope_type, owner_id),
   CHECK ((scope_type = 'org' AND owner_id = '*') OR (scope_type = 'team' AND owner_id <> '*')),
-  -- 임계값 없이 자동 모드를 켤 수 없다(13.2 POLICY_THRESHOLD_REQUIRED).
+  -- Auto mode cannot be turned on without a threshold (POLICY_THRESHOLD_REQUIRED).
   CHECK (NOT auto_approve_enabled OR confidence_threshold IS NOT NULL)
 );
 
--- 바뀔 때마다 정책 버전을 올린다(6.2). 앱이 값을 넣지 않아도 DB가 올린다.
+-- Bump the policy version on every change, so it moves even when the app does not set it.
 CREATE OR REPLACE FUNCTION bump_policy_version() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -76,7 +75,7 @@ CREATE OR REPLACE TRIGGER scope_policies_bump_version
   BEFORE UPDATE ON scope_policies
   FOR EACH ROW EXECUTE FUNCTION bump_policy_version();
 
--- 4. 정본 포트 주기 대조용 불투명 커서 (5.6 P2). E14 [후순위]가 쓴다.
+-- 4. Opaque cursors for the periodic reconciliation through the canon port.
 CREATE TABLE IF NOT EXISTS canon_cursors (
   org_id        text NOT NULL CHECK (org_id <> ''),
   source_id     text NOT NULL CHECK (source_id <> ''),
@@ -87,13 +86,13 @@ CREATE TABLE IF NOT EXISTS canon_cursors (
   PRIMARY KEY (org_id, source_id)
 );
 
--- 5. 원본 로그 (5.1: 추가 전용 메타데이터, 본문 없음)
+-- 5. Raw log: append-only metadata, with no body.
 CREATE TABLE IF NOT EXISTS raw_records (
   record_id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   org_id              text NOT NULL CHECK (org_id <> ''),
   scope_type          text NOT NULL CHECK (scope_type IN ('personal', 'team', 'org')),
   owner_id            text NOT NULL CHECK (owner_id <> ''),
-  -- 'pr_body'(병합된 PR 본문)는 0.2 후보라 넣지 않는다(4장).
+  -- 'pr_body' (a merged PR body) is not a record source in 0.1, so it is not allowed here.
   source_kind         text NOT NULL CHECK (source_kind IN ('mcp_record', 'canon_doc', 'feedback')),
   external_doc_id     text,
   canon_doc_path      text,
@@ -118,7 +117,8 @@ CREATE TABLE IF NOT EXISTS raw_records (
 
 CREATE INDEX IF NOT EXISTS raw_records_scope_hmac_idx
   ON raw_records (org_id, scope_type, owner_id, content_hmac);
--- 같은 범위·원문 중복 기록은 앱 advisory lock(keyed org/scope/owner/HMAC) 안에서 확인·생성한다.
+-- A duplicate record (same scope, same text) is checked and created inside the app's advisory lock, keyed by org,
+-- scope, owner and HMAC.
 CREATE INDEX IF NOT EXISTS raw_records_retry_idx
   ON raw_records (org_id, next_retry_at)
   WHERE ingest_status = 'judging_pending';
@@ -126,7 +126,7 @@ CREATE INDEX IF NOT EXISTS raw_records_canon_doc_idx
   ON raw_records (org_id, canon_doc_path, created_at DESC)
   WHERE canon_doc_path IS NOT NULL;
 
--- 6. 원본 본문 (5.1: 삭제 때 물리 DELETE 대상)
+-- 6. Raw bodies: deleted physically when their record is deleted.
 CREATE TABLE IF NOT EXISTS record_blobs (
   record_id  bigint PRIMARY KEY REFERENCES raw_records(record_id) ON DELETE CASCADE,
   org_id     text NOT NULL CHECK (org_id <> ''),
@@ -135,7 +135,8 @@ CREATE TABLE IF NOT EXISTS record_blobs (
   raw_text   text NOT NULL
 );
 
--- 7. 후보 (6.1: 인용 글자 대조를 통과한 후보만 저장). 위치는 엔진이 원문에서 찾은 값이다.
+-- 7. Candidates: only those whose quotes matched the source text are stored. Positions are the ones the engine found in
+--    the source.
 CREATE TABLE IF NOT EXISTS candidate_claims (
   claim_id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   record_id         bigint NOT NULL REFERENCES raw_records(record_id) ON DELETE CASCADE,
@@ -156,8 +157,9 @@ CREATE TABLE IF NOT EXISTS candidate_claims (
 
 CREATE INDEX IF NOT EXISTS candidate_claims_record_idx ON candidate_claims (record_id);
 
--- 8. 버전 로그 (5.2). 순번은 조직마다 하나다. dure_app에 UPDATE·DELETE 권한이 없어 추가만 된다(12.2 15절).
---    change_set_id는 FK 없이 id만 둔다. 삭제로 제안 행이 지워져도 버전 로그는 남는다.
+-- 8. Release log. Sequence numbers are per org. dure_app has no UPDATE or DELETE here (section 15), so rows are only
+--    appended.
+--    change_set_id is an id without a FK, so the release log stays when a deletion removes the proposal row.
 CREATE TABLE IF NOT EXISTS releases (
   release_id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   org_id            text NOT NULL CHECK (org_id <> ''),
@@ -167,7 +169,7 @@ CREATE TABLE IF NOT EXISTS releases (
   release_action    text NOT NULL CHECK (release_action IN (
                       'init', 'confirm', 'retract', 'unhold', 'hold', 'delete'
                     )),
-  decided_by        text NOT NULL,          -- 사람 주체 id, 또는 엔진이면 'engine'
+  decided_by        text NOT NULL,          -- a human principal id, or 'engine'
   created_at        timestamptz NOT NULL DEFAULT now(),
   UNIQUE (org_id, release_seq),
   CHECK ((release_action = 'init') = (parent_release_id IS NULL)),
@@ -180,10 +182,11 @@ CREATE TABLE IF NOT EXISTS release_pointers (
   updated_at         timestamptz NOT NULL DEFAULT now()
 );
 
--- 9. 변경 제안 (6.0). items에는 다른 리비전의 본문을 복사하지 않는다. target_revision_id만 둔다.
---    대조표의 기존 인용은 응답을 만들 때 knowledge_revisions에서 읽는다(14.1 잔존 0을 지키기 위해).
---    items 원소(claim_id 오름차순): {claim_id, claim_text, quote_text, conditions, verdict, confidence,
---    inconsistency, target_revision_id}. conditions는 [{key, value, quote_text}]. target_quote_text는 저장하지 않는다(E03·E04 공통).
+-- 9. Change proposals. items never copies another revision's body; it keeps only target_revision_id.
+--    Existing quotes in the comparison are read from knowledge_revisions when the response is built, so a deletion
+--    leaves no copy here.
+--    Each element of items, ordered by claim_id: {claim_id, claim_text, quote_text, conditions, verdict, confidence,
+--    inconsistency, target_revision_id}. conditions is [{key, value, quote_text}]. target_quote_text is not stored.
 CREATE TABLE IF NOT EXISTS change_sets (
   change_set_id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   record_id                  bigint NOT NULL REFERENCES raw_records(record_id) ON DELETE CASCADE,
@@ -201,7 +204,6 @@ CREATE TABLE IF NOT EXISTS change_sets (
   confidence_formula_version text NOT NULL CHECK (confidence_formula_version <> ''),
   judge_version              text NOT NULL CHECK (judge_version <> ''),
   diff_hmac                  bytea NOT NULL,
-  -- 작성자 미확인(author_unverified 칸과 사유 값)은 E14 마이그레이션(002 이후)에서 추가한다(6.2).
   pending_reason             text CHECK (pending_reason IS NULL OR pending_reason IN (
                                'gate_failed', 'reconfirm_superseded', 'core_requires_human',
                                'contradict', 'deleted_verdict', 'value_change_gate', 'auto_mode_off', 'shared_scope',
@@ -221,40 +223,44 @@ CREATE TABLE IF NOT EXISTS change_sets (
 CREATE INDEX IF NOT EXISTS change_sets_pending_queue_idx
   ON change_sets (org_id, scope_type, owner_id, created_at ASC)
   WHERE status = 'pending';
--- 한 원본의 열린 pending 판정 제안(재확정 제안 제외)은 하나다. 종결 뒤 재판정은 previous_change_set_id로 잇는다.
+-- A source has at most one open pending judgment proposal, reconfirm proposals aside. A later re-judgment links back
+-- through previous_change_set_id.
 CREATE UNIQUE INDEX IF NOT EXISTS change_sets_one_open_judged_per_record
   ON change_sets (record_id) WHERE status = 'pending' AND judge_version <> 'reconfirm-v0';
--- 같은 원본의 종결 제안은 보존한다. 재확정 제안(judge_version = 'reconfirm-v0')은 원본당 여럿 열릴 수 있다.
--- change_sets에 대상 리비전 칸이 없으므로 재확정 제안끼리의 중복은 앱이 items의 target_revision_id로 막는다(13.3).
+-- Closed proposals for the same source are kept. Reconfirm proposals (judge_version = 'reconfirm-v0') can be open
+-- several per source.
+-- change_sets has no target revision column, so the app keeps reconfirm proposals from duplicating each other through
+-- target_revision_id in items.
 CREATE INDEX IF NOT EXISTS change_sets_touched_gin_idx
   ON change_sets USING gin (touched_revision_ids)
   WHERE status IN ('pending', 'stale', 'conflict');
 
--- 10. 확정 기록 (8.2). 감사 칸은 모두 NOT NULL이다. 비면 확정하지 않는다(AC-19).
---     decision_mode 값은 Part 1 8.2 그대로 auto / human. method는 auto / decide / import(6.7).
+-- 10. Decision records. Every audit column is NOT NULL except threshold_snapshot, which is NULL when the policy has no
+--     threshold (an auto decision still needs one). A decision is not recorded with an audit value missing.
+--     decision_mode is auto or human. method is auto, decide or import.
 CREATE TABLE IF NOT EXISTS decision_records (
   release_id                 bigint PRIMARY KEY REFERENCES releases(release_id),
   org_id                     text NOT NULL CHECK (org_id <> ''),
   scope_type                 text NOT NULL CHECK (scope_type IN ('personal', 'team', 'org')),
   owner_id                   text NOT NULL CHECK (owner_id <> ''),
-  change_set_id              bigint NOT NULL,           -- FK 없음: 제안 행이 삭제돼도 감사 id는 남는다
+  change_set_id              bigint NOT NULL,           -- no FK: the audit id stays when the proposal row is deleted
   decision_mode              text NOT NULL CHECK (decision_mode IN ('auto', 'human')),
   method                     text NOT NULL CHECK (method IN ('auto', 'decide', 'import')),
-  decided_by                 text NOT NULL,             -- human: 검증된 CallerPrincipal, auto: 'engine'
+  decided_by                 text NOT NULL,             -- human: the verified caller principal; auto: 'engine'
   policy_version             bigint NOT NULL CHECK (policy_version >= 1),
-  policy_updated_by          text NOT NULL,             -- 그 정책을 마지막으로 바꾼 admin
+  policy_updated_by          text NOT NULL,             -- the admin who last changed that policy
   policy_snapshot            jsonb NOT NULL,
   judgment                   jsonb NOT NULL,
   gates                      jsonb NOT NULL,
   confidence_snapshot        numeric(4,3) NOT NULL CHECK (confidence_snapshot BETWEEN 0 AND 1),
-  threshold_snapshot         numeric(4,3) CHECK (threshold_snapshot BETWEEN 0 AND 1),  -- 임계값을 정하지 않은 정책이면 NULL
+  threshold_snapshot         numeric(4,3) CHECK (threshold_snapshot BETWEEN 0 AND 1),  -- NULL when the policy has no threshold
   auto_mode_snapshot         boolean NOT NULL,
   confidence_formula_version text NOT NULL CHECK (confidence_formula_version <> ''),
   judge_version              text NOT NULL CHECK (judge_version <> ''),
   diff_hmac                  bytea NOT NULL,
   evidence                   jsonb NOT NULL DEFAULT '{}'::jsonb,
   provenance                 jsonb NOT NULL DEFAULT '{}'::jsonb,
-  quote_refs                 jsonb NOT NULL DEFAULT '[]'::jsonb,   -- 위치만. 인용 본문은 넣지 않는다
+  quote_refs                 jsonb NOT NULL DEFAULT '[]'::jsonb,   -- positions only; quote text is not stored
   created_at                 timestamptz NOT NULL DEFAULT now(),
   CHECK ((decision_mode = 'auto') = (method = 'auto')),
   CHECK (decision_mode <> 'auto' OR decided_by = 'engine'),
@@ -266,18 +272,18 @@ CREATE TABLE IF NOT EXISTS decision_records (
   CHECK (judgment ?& ARRAY['verdicts', 'effective_confidence', 'confidence_formula_version',
                            'model_id', 'prompt_id']),
   CHECK (gates ?& ARRAY['quote_match', 'conditions_preserved', 'scope_write_allowed', 'values_unchanged']),
-  -- 인용 불일치는 사람도 확정하지 못한다(6.1). 작성자 확인(author_verified)은 E14 마이그레이션에서 더한다(6.2).
+  -- A quote mismatch cannot be decided, not even by a human.
   CHECK (gates->>'quote_match' = 'true'),
-  -- 자동 확정은 기본 관문 넷과, 켜져 있으면 값 보존 관문을 통과해야 한다(6.2 조건 2).
+  -- An auto decision must pass the four base gates and, when it is turned on, the value-preservation gate.
   CHECK (decision_mode <> 'auto' OR gates @> '{"conditions_preserved": true, "scope_write_allowed": true}'::jsonb),
-  -- 공유 범위·값 변경 토글이 켜져 있으면 자동 확정하지 않는다(6.2 조건 1·2).
+  -- With the shared-scope or value-change toggle on, nothing is decided automatically.
   CHECK (decision_mode <> 'auto' OR scope_type = 'personal'
          OR (policy_snapshot->>'require_human_on_shared_scope') = 'false'),
   CHECK (decision_mode <> 'auto' OR (policy_snapshot->>'require_human_on_value_change') = 'false'
          OR gates->>'values_unchanged' = 'true')
 );
 
--- confirm release는 같은 트랜잭션 안에 확정 기록이 있어야 커밋된다.
+-- A confirm release commits only when its decision record is written in the same transaction.
 CREATE OR REPLACE FUNCTION require_decision_record() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -293,13 +299,15 @@ CREATE CONSTRAINT TRIGGER releases_confirm_needs_record
   FOR EACH ROW WHEN (NEW.release_action = 'confirm')
   EXECUTE FUNCTION require_decision_record();
 
--- 11. 거부된 결정 시도와 admin 검토 사용의 감사 로그 (8.2, 9장, AC-07). 거부된 트랜잭션은 롤백되므로
---     엔진이 롤백 직후 별도의 짧은 트랜잭션으로 쓴다(낡음은 stale 전환을 먼저 커밋한다, 13.3). 대상 본문은 넣지 않는다.
---     admin_review_used: admin 검토로 범위 밖을 연 호출(memory_pending 범위 밖 조회처럼 성공한 읽기 포함).
---     범위 밖으로 연 대상마다 한 행, error_code는 'NONE'이다.
---     actor_role 'unregistered'는 api_tokens→principals FK가 막으므로 방어용이다.
---     대상 id가 없는 호출(memory_recall·memory_pending, 입구에서 거부된 memory_record 등)은
---     target_kind = 'query', target_id = '-'로 적는다.
+-- 11. Audit log of rejected decision attempts and of admin review use. A rejected transaction is rolled back, so
+--     the engine writes the row right after the rollback in a separate short transaction (a proposal found stale is
+--     marked stale and committed first). No target body is stored.
+--     admin_review_used: a call that opened something outside the caller's scope through admin review, successful reads
+--     included (such as memory_pending outside the scope).
+--     One row per target opened outside the scope, with error_code 'NONE'.
+--     actor_role 'unregistered' is defensive: the FK from api_tokens to principals already rules it out.
+--     A call with no target id (memory_recall, memory_pending, a memory_record rejected at entry, and so on)
+--     is written with target_kind = 'query' and target_id = '-'.
 CREATE TABLE IF NOT EXISTS decision_audit_log (
   audit_id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   org_id             text NOT NULL CHECK (org_id <> ''),
@@ -308,7 +316,6 @@ CREATE TABLE IF NOT EXISTS decision_audit_log (
   tool               text NOT NULL CHECK (tool IN ('memory_record', 'memory_pending', 'memory_decide', 'memory_recall', 'memory_check_current', 'memory_retract', 'memory_delete', 'memory_policy', 'propose', 'report_feedback')),
   target_kind        text NOT NULL CHECK (target_kind IN ('change_set', 'revision', 'record', 'policy', 'query')),
   target_id          text NOT NULL,
-  -- rejected_author_unverified는 E14 마이그레이션(002 이후)에서 추가한다.
   result             text NOT NULL CHECK (result IN (
                        'rejected_role', 'rejected_self', 'rejected_judge_inconsistent', 'rejected_diff_hash',
                        'rejected_stale', 'rejected_not_pending', 'rejected_hidden', 'rejected_confirmation',
@@ -319,8 +326,9 @@ CREATE TABLE IF NOT EXISTS decision_audit_log (
   CHECK ((target_kind = 'query') = (target_id = '-'))
 );
 
--- 12. 지식 리비전 (5.2, 6.0). 버전 구간(from/to release)과 벡터·키워드 색인 입력.
--- knowledge_id는 new 판정 때 이 시퀀스에서 받고, 갱신·모순·같음·재확정은 대상의 값을 잇는다(13.3 ⑨).
+-- 12. Knowledge revisions: the release range (from/to release) and the inputs to the vector and keyword indexes.
+-- knowledge_id comes from this sequence for a new verdict; update, contradiction, same and reconfirm keep the target's
+-- value.
 CREATE SEQUENCE IF NOT EXISTS knowledge_id_seq;
 CREATE TABLE IF NOT EXISTS knowledge_revisions (
   revision_id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -350,7 +358,7 @@ CREATE TABLE IF NOT EXISTS knowledge_revisions (
   created_at             timestamptz NOT NULL DEFAULT now(),
   UNIQUE (org_id, knowledge_id, rev_no),
   CHECK ((status = 'held') = (hold_reason IS NOT NULL)),
-  -- 본문이 없는 상태는 둘뿐이다: 삭제됨, 근거 소실 보류(6.0, 6.5)
+  -- Only two states have no body: deleted, and held because its evidence is gone.
   CHECK (status <> 'deleted' OR (claim_text IS NULL AND quote_text IS NULL AND emb IS NULL)),
   CHECK (hold_reason IS DISTINCT FROM 'source_deleted'
          OR (claim_text IS NULL AND quote_text IS NULL AND emb IS NULL)),
@@ -366,7 +374,7 @@ CREATE INDEX IF NOT EXISTS knowledge_revisions_release_range_idx
 CREATE INDEX IF NOT EXISTS knowledge_revisions_canon_paths_gin_idx
   ON knowledge_revisions USING gin (canon_doc_paths)
   WHERE status = 'active';
--- 선택(시험 S1 재현율 통과 뒤 DURE_VECTOR_INDEX=hnsw일 때, E13):
+-- Optional, once the recall test passes with DURE_VECTOR_INDEX=hnsw:
 -- CREATE INDEX IF NOT EXISTS knowledge_revisions_emb_hnsw_idx
 --   ON knowledge_revisions USING hnsw ((emb::halfvec(1024)) halfvec_cosine_ops);
 
@@ -382,7 +390,8 @@ CREATE TABLE IF NOT EXISTS revision_terms (
 
 CREATE INDEX IF NOT EXISTS revision_terms_rev_idx ON revision_terms (revision_id);
 
--- 13. 파생 계보, 억제 기록, 삭제 요청·영수증, 임베딩 캐시, LLM 비용 원장 (5.1, 5.5, 6.5)
+-- 13. Derivation lineage, suppression records, deletion requests and receipts, the embedding cache, and the LLM cost
+--     ledger.
 CREATE TABLE IF NOT EXISTS lineage_edges (
   org_id        text NOT NULL CHECK (org_id <> ''),
   scope_type    text NOT NULL CHECK (scope_type IN ('personal', 'team', 'org')),
@@ -409,7 +418,7 @@ CREATE TABLE IF NOT EXISTS suppressed_hmacs (
   PRIMARY KEY (org_id, scope_type, owner_id, quote_norm_hmac)
 );
 
--- 삭제 요청은 행위자·사유 코드만 남긴다. 요청 본문은 저장하지 않는다.
+-- A deletion request keeps only the actor and a reason code. The request body is not stored.
 CREATE TABLE IF NOT EXISTS delete_requests (
   request_id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   org_id       text NOT NULL CHECK (org_id <> ''),
@@ -476,9 +485,10 @@ CREATE TABLE IF NOT EXISTS llm_usage_ledger (
 CREATE INDEX IF NOT EXISTS llm_usage_org_created_idx
   ON llm_usage_ledger (org_id, created_at DESC);
 
--- 14. 새 release 발행. 확정·철회·보류·삭제가 모두 이 함수 하나를 쓴다.
---     release_pointers 행을 FOR UPDATE로 잠그고, 현재 release의 순번 + 1로 넣고, 포인터를 옮긴다.
---     SECURITY INVOKER다. 0.1은 RLS 대신 앱 범위 검사를 쓴다. RLS 후보는 0.2 검토용이다.
+-- 14. Publishing a new release. Decide, retract, hold and delete all go through this one function.
+--     It locks the release_pointers row FOR UPDATE, inserts the current release's sequence number + 1, and moves the
+--     pointer.
+--     SECURITY INVOKER: 0.1 checks scope in the app, not with RLS.
 CREATE OR REPLACE FUNCTION publish_release(
   p_org_id text, p_action text, p_change_set_id bigint, p_decided_by text
 ) RETURNS bigint
@@ -505,19 +515,20 @@ BEGIN
   RETURN v_new;
 END $$;
 
--- 15. 권한. 테이블 소유자는 마이그레이션 롤, 런타임 접속은 dure_app이다.
---     DEFAULT PRIVILEGES는 이 파일을 실행한 롤이 이후에 만드는 테이블에 걸린다.
+-- 15. Grants. The migration role owns the tables; the runtime connects as dure_app.
+--     DEFAULT PRIVILEGES apply to the tables that the role running this file creates later.
 GRANT USAGE ON SCHEMA public TO dure_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO dure_app;
--- append-only 원장과 토큰의 해시 값은 수정하지 않는다. 토큰 행은 삭제하지 않고 revoked_at으로 폐기한다.
--- 폐기(revoked_at)는 운영자 명령 dure token revoke가 마이그레이션 롤로 한다. 앱 롤은 last_used_at만 UPDATE한다.
+-- Append-only ledgers and token hashes are never modified. Token rows are not deleted; they are revoked with
+-- revoked_at.
+-- Revocation (revoked_at) is the operator command dure token revoke, run as the migration role. The app role UPDATEs
+-- only last_used_at.
 REVOKE UPDATE, DELETE ON releases, decision_records, decision_audit_log, deletion_receipts FROM dure_app;
 REVOKE UPDATE, DELETE ON api_tokens FROM dure_app;
 REVOKE INSERT, DELETE ON api_tokens FROM dure_app;
 GRANT SELECT, UPDATE (last_used_at) ON api_tokens TO dure_app;
 REVOKE INSERT, UPDATE, DELETE ON principals FROM dure_app;
 GRANT SELECT ON principals TO dure_app;
--- api_tokens/principals 권한, pending UNIQUE, admin_review_used는 12-11 재실행에서 확인했다(14.1 머리의 검증 기록).
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO dure_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dure_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO dure_app;
