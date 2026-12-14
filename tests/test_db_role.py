@@ -186,4 +186,13 @@ def test_verify_db_role_stops_a_login_as_another_role(fresh_db: DbUnderTest) -> 
         assert users[0] != "dure_app"
         with pytest.raises(DbRoleError) as caught:
             verify_db_role(conn)
-    assert caught.value.problems == [f"logged in as {users[0]}, not as the checked role"]
+    assert caught.value.problems == (f"logged in as {users[0]}, not as the checked role",)
+
+
+def test_db_role_error_keeps_its_own_copy_of_the_problems() -> None:
+    problems = ["super"]
+    err = DbRoleError(problems)
+
+    problems.append("member of owner")
+
+    assert err.problems == ("super",)

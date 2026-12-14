@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import psycopg
@@ -10,12 +11,30 @@ from psycopg import conninfo
 
 
 def redact_url(url: str) -> str:
-    """user@host:port/dbname, with no password. Accepts a URL or a key=value conninfo string."""
+    """user@host:port/dbname, with no password. Accepts a URL or a key=value conninfo string.
+
+    A URL whose fields may hold part of the password is replaced by a fixed placeholder as a whole: once libpq
+    has split it in the wrong place, none of its fields mean what they say."""
     try:
         parts = conninfo.conninfo_to_dict(url)
     except psycopg.Error:
         return "<unparseable database url>"
-    return f"{parts.get('user', '')}@{parts.get('host', '')}:{parts.get('port', '')}/{parts.get('dbname', '')}"
+    fields = {key: str(value) for key, value in parts.items()}
+    if _looks_split(fields):
+        return "<ambiguous database url: percent-encode special characters in the user and password>"
+    return f"{fields.get('user', '')}@{fields.get('host', '')}:{fields.get('port', '')}/{fields.get('dbname', '')}"
+
+
+def _looks_split(fields: Mapping[str, str]) -> bool:
+    """Whether libpq may have split a URL inside its password, at an unescaped @ or /.
+
+    libpq ends the user info at the first @ and the host at the first /. An unescaped @ in the password moves its
+    tail into the host and the fields after it; an unescaped / ends the host before the user info, so the URL is read as host:port and
+    its tail becomes the dbname. Either way the @ that really ends the user info is left inside a field other
+    than the password, and checking every such field also covers a tail that reaches a query parameter. A user
+    name holding an escaped @ looks the same after decoding, so it is hidden too. IPv6 hosts and socket
+    directories hold no @, so they stay readable."""
+    return any("@" in value for key, value in fields.items() if key != "password")
 
 
 @dataclass(frozen=True)
