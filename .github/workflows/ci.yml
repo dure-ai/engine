@@ -41,3 +41,13 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
       - run: uv run pytest -n auto
+
+  # One stable check name for the branch rules, so the matrix can change without touching them. always() makes
+  # it run, and fail, when a needed job failed or was cancelled; a matrix job succeeds only if every leg did.
+  ci-passed:
+    name: CI passed
+    if: always()
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.lint.result }}" = success && test "${{ needs.test.result }}" = success
