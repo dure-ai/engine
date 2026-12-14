@@ -30,6 +30,8 @@ from dure_mem.infra.upstage.llm_client import (
     JUDGE_SCHEMA,
     PRICES,
     HttpResponse,
+    ModelIdWarnings,
+    OrgSlots,
     PriceBand,
     SolarLlm,
     Usage,
@@ -294,10 +296,29 @@ def test_a_returned_model_id_other_than_the_pinned_one_is_logged_once(caplog: py
     ) == 1
 
 
-def test_meta_falls_back_to_the_configured_pinned_id_when_the_response_has_no_model():
-    llm, _, _ = client(Script(ok(judge(), model=None)))
+@pytest.mark.parametrize("model", [None, ""], ids=["missing", "empty"])
+def test_meta_falls_back_to_the_configured_pinned_id_when_the_response_has_no_model(model: str | None):
+    llm, _, _ = client(Script(ok(judge(), model=model)))
     _, meta = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     assert meta.model_version == "solar-mini-4-5-261203@judge-v3"
+
+
+def test_model_id_warnings_log_each_unexpected_id_once(caplog: pytest.LogCaptureFixture):
+    warnings = ModelIdWarnings("solar-mini-4-5-261203")
+    with caplog.at_level(logging.WARNING):
+        for model_id in ["solar-mini-4-5-999999", "solar-mini-4-5-888888", "solar-mini-4-5-999999"]:
+            warnings.note(model_id)
+    assert [r.getMessage() for r in caplog.records] == [
+        "LLM answered with model solar-mini-4-5-999999, not the pinned solar-mini-4-5-261203",
+        "LLM answered with model solar-mini-4-5-888888, not the pinned solar-mini-4-5-261203",
+    ]
+
+
+def test_model_id_warnings_say_nothing_for_the_pinned_id(caplog: pytest.LogCaptureFixture):
+    warnings = ModelIdWarnings("solar-mini-4-5-261203")
+    with caplog.at_level(logging.WARNING):
+        warnings.note("solar-mini-4-5-261203")
+    assert caplog.records == []
 
 
 # Budget
@@ -980,6 +1001,26 @@ def start_calls(llm: SolarLlm, orgs: list[str]) -> list[Future[object]]:
     ]
     pool.shutdown(wait=False)
     return futures
+
+
+def test_org_slots_give_one_slot_per_org():
+    slots = OrgSlots(2)
+    assert slots.slot("org-a") is slots.slot("org-a")
+    assert slots.slot("org-a") is not slots.slot("org-b")
+
+
+def test_an_org_slot_admits_up_to_the_limit():
+    slot = OrgSlots(2).slot("org-a")
+    assert slot.acquire(blocking=False)
+    assert slot.acquire(blocking=False)
+    assert not slot.acquire(blocking=False)
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_an_org_limit_below_one_fails_at_construction(limit: int):
+    """A limit of 0 would make every call wait forever for a slot."""
+    with pytest.raises(ValueError, match="max_concurrent_per_org"):
+        SolarLlm("k", budget_usd=None, prompt_hmac=lambda b: b"", max_concurrent_per_org=limit)
 
 
 def test_calls_per_org_are_limited_and_other_orgs_are_not_held_up():

@@ -247,10 +247,10 @@ class BudgetGuard:
     """Keeps spent plus in-flight reservations within the cap. One instance per process; nothing is persisted."""
 
     def __init__(self, cap_usd: float | None) -> None:
-        if cap_usd is not None and not (math.isfinite(cap_usd) and cap_usd >= 0):
-            raise ValueError(f"budget cap must be a finite number >= 0, got {cap_usd!r}")
         if cap_usd is None:
             log.warning("No LLM budget cap is set: LLM calls have no cost cap (development only)")
+        elif not (math.isfinite(cap_usd) and cap_usd >= 0):
+            raise ValueError(f"budget cap must be a finite number >= 0, got {cap_usd!r}")
         self._cap_usd = cap_usd
         self._spent = 0.0
         self._reserved = 0.0
@@ -399,6 +399,51 @@ class _SentAndLost(Exception):
     """The request may have reached the provider, but no response came back."""
 
 
+class OrgSlots:
+    """The per-org concurrency limit: one bounded semaphore per org, made on the org's first call.
+
+    One org's burst cannot take the whole provider rate limit from the others.
+    """
+
+    def __init__(self, limit: int) -> None:
+        if limit < 1:
+            raise ValueError(f"max_concurrent_per_org must be at least 1, got {limit}")
+        self._limit = limit
+        self._lock = threading.Lock()
+        self._slots: dict[str, threading.BoundedSemaphore] = {}
+
+    def slot(self, org_id: str) -> threading.BoundedSemaphore:
+        with self._lock:
+            slot = self._slots.get(org_id)
+            if slot is None:
+                slot = self._slots[org_id] = threading.BoundedSemaphore(self._limit)
+            return slot
+
+
+class ModelIdWarnings:
+    """Logs once per model id when an answer comes from a model other than the pinned one."""
+
+    def __init__(self, pinned: str) -> None:
+        self._pinned = pinned
+        self._lock = threading.Lock()
+        self._seen: set[str] = set()
+
+    def note(self, model_id: str) -> None:
+        if model_id == self._pinned:
+            return
+        with self._lock:
+            first = model_id not in self._seen
+            self._seen.add(model_id)
+        if first:
+            log.warning("LLM answered with model %s, not the pinned %s", model_id, self._pinned)
+
+
+def _recorded_model_id(out: Mapping[str, Any]) -> str:
+    """The model id a response names, or the pinned id when it names none."""
+    model_id = out.get("model")
+    return model_id if isinstance(model_id, str) and model_id else PINNED_MODEL_ID
+
+
 class SolarLlm:
     """LlmPort on Upstage Solar mini 4.5 (OpenAI-compatible chat completions).
 
@@ -437,10 +482,8 @@ class SolarLlm:
         self._clock = clock
         self._sleep = sleep
         self._timeout = timeout
-        self._max_concurrent_per_org = max_concurrent_per_org
-        self._lock = threading.Lock()
-        self._org_slots: dict[str, threading.BoundedSemaphore] = {}
-        self._warned_model_ids: set[str] = set()
+        self._org_slots = OrgSlots(max_concurrent_per_org)
+        self._model_id_warnings = ModelIdWarnings(PINNED_MODEL_ID)
 
     @classmethod
     def from_env(
@@ -508,13 +551,10 @@ class SolarLlm:
         return _judge_result(data, {e.revision_id for e in existing}), meta
 
     def _org_slot(self, org_id: str) -> threading.BoundedSemaphore:
-        """One org's burst cannot take the whole provider rate limit from the others. The slot is held through
-        the 429 waits too, so a throttled org backs off instead of queueing more requests."""
-        with self._lock:
-            slot = self._org_slots.get(org_id)
-            if slot is None:
-                slot = self._org_slots[org_id] = threading.BoundedSemaphore(self._max_concurrent_per_org)
-            return slot
+        """The slot is held through the 429 waits too, so a throttled org backs off instead of queueing more
+        requests."""
+        # Kept as a delegate so the call line in _call stays as it is; #45 tracks folding it in.
+        return self._org_slots.slot(org_id)
 
     def _call(
         self, prompt: Prompt, user: str, scope: ScopeRef, record_id: int | None
@@ -604,15 +644,9 @@ class SolarLlm:
         return data
 
     def _returned_model_id(self, out: Mapping[str, Any]) -> str:
-        model_id = out.get("model")
-        if not isinstance(model_id, str) or not model_id:
-            return PINNED_MODEL_ID
-        if model_id != PINNED_MODEL_ID:
-            with self._lock:
-                first = model_id not in self._warned_model_ids
-                self._warned_model_ids.add(model_id)
-            if first:
-                log.warning("LLM answered with model %s, not the pinned %s", model_id, PINNED_MODEL_ID)
+        # Kept as a method so the call line in _call stays as it is; #45 tracks folding it in.
+        model_id = _recorded_model_id(out)
+        self._model_id_warnings.note(model_id)
         return model_id
 
     @staticmethod
