@@ -15,6 +15,7 @@ from typing import cast
 type JsonValue = None | bool | int | float | str | Sequence[JsonValue] | Mapping[str, JsonValue]
 
 _DIFF_HASH_PREFIX = "hmac-sha256:"
+_SHA256_BYTES = 32
 
 
 class SurrogateError(ValueError):
@@ -131,6 +132,9 @@ def diff_hmac(key: bytes, payload: JsonValue) -> bytes:
 
 def diff_hash_text(digest: bytes) -> str:
     """The diff_hash a tool shows: the digest in lowercase hex behind its algorithm prefix."""
+    if len(digest) != _SHA256_BYTES:
+        # The column that stores it does not fix its length, and the text of an empty digest is the bare prefix.
+        raise ValueError(f"a SHA-256 digest is {_SHA256_BYTES} bytes, got {len(digest)}")
     return _DIFF_HASH_PREFIX + digest.hex()
 
 
@@ -138,6 +142,7 @@ def diff_hash_matches(digest: bytes, presented: str) -> bool:
     """Whether the diff_hash a caller sent back names this digest.
 
     The comparison takes the same time wherever the two differ, so a wrong guess does not show how close it was.
+    A digest of the wrong length raises: it is damaged stored data, not a caller's mistake.
     """
     # compare_digest refuses non-ASCII str, and a value that cannot be encoded cannot match either.
     return hmac.compare_digest(diff_hash_text(digest).encode(), presented.encode(errors="replace"))

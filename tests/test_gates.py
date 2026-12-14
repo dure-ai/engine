@@ -76,3 +76,22 @@ def test_a_claim_without_conditions_passes() -> None:
 )
 def test_a_condition_quote_that_is_not_in_the_text_fails(quotes: list[str]) -> None:
     assert conditions_quoted(TEXT, quotes) is False
+
+
+PERMIT_TEXT = "배포 허용, 삭제 금지"
+# Not in PERMIT_TEXT as a quote, yet each of its characters is: read one character at a time it would pass.
+OPPOSITE_QUOTE = "배포금지"
+
+
+def test_the_opposite_quote_is_made_of_characters_from_the_text() -> None:
+    assert all(character in PERMIT_TEXT for character in OPPOSITE_QUOTE)
+
+
+def test_the_opposite_quote_fails_as_a_quote() -> None:
+    assert conditions_quoted(PERMIT_TEXT, [OPPOSITE_QUOTE]) is False
+
+
+@pytest.mark.parametrize("quotes", [OPPOSITE_QUOTE, ""], ids=["one-quote", "empty"])
+def test_one_string_in_place_of_the_quotes_is_refused(quotes: str) -> None:
+    with pytest.raises(TypeError, match="not one string"):
+        _ = conditions_quoted(PERMIT_TEXT, quotes)

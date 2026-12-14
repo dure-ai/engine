@@ -314,6 +314,22 @@ def test_diff_hash_matches_the_text_of_the_same_digest() -> None:
     assert diff_hash_matches(DIGEST, DIGEST_TEXT) is True
 
 
+@pytest.mark.parametrize("length", [0, 1, 31, 33], ids=["empty", "one-byte", "one-short", "one-long"])
+def test_diff_hash_text_refuses_a_digest_that_is_not_32_bytes(length: int) -> None:
+    with pytest.raises(ValueError, match=f"a SHA-256 digest is 32 bytes, got {length}"):
+        _ = diff_hash_text(bytes(length))
+
+
+@pytest.mark.parametrize(
+    ("digest", "presented"),
+    [(b"", "hmac-sha256:"), (bytes(1), "hmac-sha256:00"), (bytes(31), "hmac-sha256:" + "00" * 31)],
+    ids=["empty", "one-byte", "one-short"],
+)
+def test_a_short_digest_matches_nothing_even_its_own_text(digest: bytes, presented: str) -> None:
+    with pytest.raises(ValueError, match="a SHA-256 digest is 32 bytes"):
+        _ = diff_hash_matches(digest, presented)
+
+
 @pytest.mark.parametrize(
     "presented",
     [

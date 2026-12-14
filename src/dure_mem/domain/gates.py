@@ -29,4 +29,7 @@ def conditions_quoted(text: str, condition_quotes: Iterable[str]) -> bool:
 
     A claim whose own quote is found but whose condition is not goes to a person, since the condition may be invented.
     """
+    if isinstance(condition_quotes, str):
+        # A str is an iterable of its characters, and single characters are nearly always somewhere in the text.
+        raise TypeError("condition_quotes must be a collection of quotes, not one string")
     return all(quote_span(text, quote) is not None for quote in condition_quotes)
