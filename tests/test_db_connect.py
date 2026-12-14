@@ -8,7 +8,7 @@ import psycopg
 import pytest
 from psycopg import conninfo
 
-from dure_mem.config import DbSettings, redact_url
+from dure_mem.config import DbSettings, DbUrl
 from dure_mem.errors import DbConnectError
 from dure_mem.infra.postgres.connection import connect
 from tests.db import DbUnderTest
@@ -52,12 +52,12 @@ def test_url_the_driver_echoes_does_not_leak() -> None:
     _assert_hidden("".join(traceback.format_exception(caught.value)))
 
 
-def test_settings_repr_and_redact_hide_the_password() -> None:
-    url = f"postgresql://dure_app:{SECRET}@db.internal:5432/dure"
-    settings = DbSettings(app_url=url)
+def test_settings_repr_and_redacted_url_hide_the_password() -> None:
+    url = DbUrl(f"postgresql://dure_app:{SECRET}@db.internal:5432/dure")
+    settings = DbSettings(app=url)
     _assert_hidden(repr(settings))
     _assert_hidden(str(settings))
-    assert redact_url(url) == "dure_app@db.internal:5432/dure"
+    assert url.redacted() == "dure_app@db.internal:5432/dure"
 
 
 def test_connect_refuses_a_url_split_inside_the_password() -> None:

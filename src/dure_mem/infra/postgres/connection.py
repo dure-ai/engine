@@ -6,20 +6,21 @@ from typing import Any
 
 import psycopg
 
-from dure_mem.config import redact_url, url_may_split
+from dure_mem.config import DbUrl
 from dure_mem.errors import DbConnectError
 
 
 def connect(url: str, **kwargs: Any) -> psycopg.Connection[Any]:
-    # libpq's own message names the fields it read, so for a URI split inside its password it would repeat
-    # part of the password; such a URI is refused before connecting.
-    if url_may_split(url):
-        raise DbConnectError(f"cannot connect to {redact_url(url)}")
+    db_url = DbUrl(url)
+    # libpq's own message names the fields it read, so for a string it may have split inside the password it
+    # would repeat part of the password; such a string is refused before connecting.
+    if not db_url.is_unambiguous:
+        raise DbConnectError(f"cannot connect to {db_url.redacted()}")
     # from None: the driver exception and its chain stay out of tracebacks and logs.
     try:
         return psycopg.connect(url, **kwargs)
     except psycopg.ProgrammingError:
-        # libpq quotes the conninfo it could not parse, and that can include the password.
+        # libpq quotes the conninfo it could not use, and that can include the password.
         raise DbConnectError("cannot connect: invalid database url") from None
     except psycopg.Error as e:
-        raise DbConnectError(f"cannot connect to {redact_url(url)}: {e}", sqlstate=e.sqlstate) from None
+        raise DbConnectError(f"cannot connect to {db_url.redacted()}: {e}", sqlstate=e.sqlstate) from None

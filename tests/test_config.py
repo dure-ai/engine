@@ -1,16 +1,20 @@
-"""The settings objects refuse an empty database URL, however it was given, and hide its password."""
+"""DbUrl parses a connection string once and shows it without the password. The settings objects hold one,
+and refuse an empty URL, however it was given, and one libpq may read differently from how it is written."""
 
 from __future__ import annotations
 
 import pytest
 from psycopg import conninfo
 
-from dure_mem.config import DbSettings, OperatorSettings, redact_url
+from dure_mem.config import DbSettings, DbUrl, OperatorSettings
+
+CLEAN = "postgresql://dure_migrator:s3cret-9q8w@db.internal:5432/dure"
+SPLIT = "postgresql://app:pa@ss@db.internal:5432/dure"
 
 
 def test_settings_refuse_an_empty_url() -> None:
-    with pytest.raises(ValueError, match="DURE_DB_URL"):
-        DbSettings(app_url="")
+    with pytest.raises(ValueError, match="^DURE_DB_URL is not set$"):
+        DbSettings(app=DbUrl(""))
 
 
 @pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
@@ -19,13 +23,13 @@ def test_from_env_refuses_a_missing_url(monkeypatch: pytest.MonkeyPatch, value: 
         monkeypatch.delenv("DURE_DB_URL", raising=False)
     else:
         monkeypatch.setenv("DURE_DB_URL", value)
-    with pytest.raises(ValueError, match="DURE_DB_URL"):
+    with pytest.raises(ValueError, match="^DURE_DB_URL is not set$"):
         DbSettings.from_env()
 
 
 def test_operator_settings_refuse_an_empty_url() -> None:
-    with pytest.raises(ValueError, match="DURE_MIGRATOR_DB_URL"):
-        OperatorSettings(migrator_url="")
+    with pytest.raises(ValueError, match="^DURE_MIGRATOR_DB_URL is not set$"):
+        OperatorSettings(migrator=DbUrl(""))
 
 
 @pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
@@ -34,13 +38,41 @@ def test_operator_from_env_refuses_a_missing_url(monkeypatch: pytest.MonkeyPatch
         monkeypatch.delenv("DURE_MIGRATOR_DB_URL", raising=False)
     else:
         monkeypatch.setenv("DURE_MIGRATOR_DB_URL", value)
-    with pytest.raises(ValueError, match="DURE_MIGRATOR_DB_URL"):
+    with pytest.raises(ValueError, match="^DURE_MIGRATOR_DB_URL is not set$"):
         OperatorSettings.from_env()
 
 
+def test_settings_refuse_a_url_split_inside_the_password() -> None:
+    with pytest.raises(ValueError) as caught:
+        DbSettings(app=DbUrl(SPLIT))
+
+    assert str(caught.value) == f"DURE_DB_URL is not a usable database url: {AMBIGUOUS}"
+
+
+def test_operator_settings_refuse_a_url_split_inside_the_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DURE_MIGRATOR_DB_URL", SPLIT)
+
+    with pytest.raises(ValueError) as caught:
+        OperatorSettings.from_env()
+
+    assert str(caught.value) == f"DURE_MIGRATOR_DB_URL is not a usable database url: {AMBIGUOUS}"
+
+
+def test_settings_refuse_an_unparseable_url() -> None:
+    with pytest.raises(ValueError) as caught:
+        DbSettings(app=DbUrl("postgresql://app:s3cret@[bad"))
+
+    assert str(caught.value) == "DURE_DB_URL is not a usable database url: <unparseable database url>"
+
+
 def test_operator_settings_repr_hides_the_password() -> None:
-    settings = OperatorSettings(migrator_url="postgresql://dure_migrator:s3cret-9q8w@db.internal:5432/dure")
-    assert repr(settings) == "OperatorSettings(migrator_url='dure_migrator@db.internal:5432/dure')"
+    settings = OperatorSettings(migrator=DbUrl(CLEAN))
+
+    assert repr(settings) == "OperatorSettings(migrator=DbUrl('dure_migrator@db.internal:5432/dure'))"
+
+
+def test_operator_settings_give_connect_the_whole_url() -> None:
+    assert OperatorSettings(migrator=DbUrl(CLEAN)).migrator_url == CLEAN
 
 
 AMBIGUOUS = "<ambiguous database url: percent-encode special characters in the user and password>"
@@ -80,13 +112,16 @@ AMBIGUOUS = "<ambiguous database url: percent-encode special characters in the u
         "slash-port-and-dbname",
     ],
 )
-def test_redact_url_hides_a_url_split_inside_the_password(url: str, fragment: str) -> None:
+def test_db_url_hides_a_url_split_inside_the_password(url: str, fragment: str) -> None:
     # libpq puts part of the password in a field other than the password; checking that first keeps the case real.
     parts = conninfo.conninfo_to_dict(url)
     others = [str(value) for key, value in parts.items() if key != "password"]
     assert any(fragment in value for value in others)
 
-    assert redact_url(url) == AMBIGUOUS
+    db_url = DbUrl(url)
+
+    assert db_url.redacted() == AMBIGUOUS
+    assert db_url.is_unambiguous is False
 
 
 @pytest.mark.parametrize(
@@ -116,15 +151,23 @@ def test_redact_url_hides_a_url_split_inside_the_password(url: str, fragment: st
         "at-sign-in-keyword-user",
     ],
 )
-def test_redact_url_shows_a_clean_url_without_its_password(url: str, expected: str) -> None:
-    assert redact_url(url) == expected
+def test_db_url_shows_a_clean_url_without_its_password(url: str, expected: str) -> None:
+    db_url = DbUrl(url)
+
+    assert db_url.redacted() == expected
+    assert db_url.is_unambiguous is True
 
 
-def test_redact_url_hides_an_unparseable_url() -> None:
-    assert redact_url("postgresql://app:s3cret@[bad") == "<unparseable database url>"
+def test_db_url_hides_an_unparseable_url() -> None:
+    db_url = DbUrl("postgresql://app:s3cret@[bad")
+
+    assert db_url.redacted() == "<unparseable database url>"
+    assert db_url.is_unambiguous is False
 
 
-def test_settings_repr_hides_a_url_split_inside_the_password() -> None:
-    settings = DbSettings(app_url="postgresql://app:pa@ss@db.internal:5432/dure")
+def test_db_url_repr_hides_the_password() -> None:
+    assert repr(DbUrl(CLEAN)) == "DbUrl('dure_migrator@db.internal:5432/dure')"
 
-    assert repr(settings) == f"DbSettings(app_url={AMBIGUOUS!r})"
+
+def test_db_url_repr_hides_a_url_split_inside_the_password() -> None:
+    assert repr(DbUrl(SPLIT)) == f"DbUrl({AMBIGUOUS!r})"
