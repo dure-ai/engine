@@ -1,5 +1,6 @@
 """The Solar adapter's guards, with a scripted transport (no network, no waiting)."""
 
+import errno
 import hmac
 import http.client
 import http.server
@@ -7,6 +8,7 @@ import json
 import logging
 import math
 import socket
+import ssl
 import threading
 import urllib.error
 from collections.abc import Iterator, Mapping
@@ -19,6 +21,7 @@ import pytest
 
 from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import LlmUnavailableError
+from dure_mem.infra.upstage import llm_client
 from dure_mem.infra.upstage.fake import FakeLlm
 from dure_mem.infra.upstage.llm_client import (
     EXTRACT_SCHEMA,
@@ -26,6 +29,7 @@ from dure_mem.infra.upstage.llm_client import (
     PRICES,
     HttpResponse,
     LedgerRow,
+    PriceBand,
     SolarLlm,
     Usage,
     cost_usd,
@@ -45,6 +49,7 @@ NOW = datetime(2026, 12, 12, 3, 0, tzinfo=UTC)
 CANDIDATE = ExtractedClaimDraft("Deploys freeze on Fridays", "Deploys freeze on Fridays", ())
 EXISTING = [ExistingKnowledgeBrief(7, "Deploys freeze on Thursdays", "Deploys freeze on Thursdays", ())]
 DEFAULT_USAGE: Mapping[str, Any] = {"prompt_tokens": 1000, "completion_tokens": 200}
+NO_CAP_WARNING = "No LLM budget cap is set (DURE_LLM_BUDGET_USD): LLM calls have no cost cap (development only)"
 HMAC_KEY = b"test-hmac-key"
 
 
@@ -196,7 +201,7 @@ def test_extract_request_sends_the_extract_prompt_and_the_text():
     system, user = body["messages"]
     assert system["content"].startswith("Extract every decision")
     assert user["content"] == "We freeze deploys on Fridays."
-    assert body["response_format"]["json_schema"]["name"] == "extract_v2"
+    assert body["response_format"]["json_schema"]["name"] == "extract_v3"
     assert body["temperature"] == 0
 
 
@@ -206,6 +211,16 @@ def test_extract_request_carries_the_previous_text_when_given():
     llm.extract_claims("Deploys freeze on Fridays.", previous_text="Deploys freeze on Thursdays.", scope=SCOPE)
     user = script.sent[0].body["messages"][1]["content"]
     assert json.loads(user) == {"previous_text": "Deploys freeze on Thursdays.", "text": "Deploys freeze on Fridays."}
+
+
+def test_extract_prompt_asks_for_the_claims_the_new_text_removed():
+    """The gate can judge a claim deleted only if extraction returns it, quoted from previous_text."""
+    script = Script(ok({"claims": [], "unclaimed_sentences": []}))
+    llm, _, _ = client(script)
+    llm.extract_claims("Deploys freeze on Fridays.", previous_text="Deploys freeze on Thursdays.", scope=SCOPE)
+    system = script.sent[0].body["messages"][0]["content"]
+    assert "also extract each claim that previous_text states and the text no longer states" in system
+    assert "copy quote_text and every condition's quote_text from previous_text" in system
 
 
 @pytest.mark.parametrize("schema", [EXTRACT_SCHEMA, JUDGE_SCHEMA], ids=["extract", "judge"])
@@ -318,7 +333,20 @@ def test_from_env_without_a_budget_has_no_cap_and_says_so(
     with caplog.at_level(logging.WARNING):
         llm = SolarLlm.from_env(prompt_hmac=lambda b: b"")
     assert llm.budget_usd is None
-    assert any("DURE_LLM_BUDGET_USD is not set" in r.getMessage() for r in caplog.records)
+    assert [r.getMessage() for r in caplog.records].count(NO_CAP_WARNING) == 1
+
+
+def test_a_client_built_without_a_cap_says_so(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.WARNING):
+        SolarLlm("k", budget_usd=None, prompt_hmac=lambda b: b"")
+    assert [r.getMessage() for r in caplog.records] == [NO_CAP_WARNING]
+
+
+@pytest.mark.parametrize("budget", [0.0, 2.5], ids=["zero", "positive"])
+def test_a_client_built_with_a_cap_does_not_warn(caplog: pytest.LogCaptureFixture, budget: float):
+    with caplog.at_level(logging.WARNING):
+        SolarLlm("k", budget_usd=budget, prompt_hmac=lambda b: b"")
+    assert caplog.records == []
 
 
 def test_from_env_reads_the_budget(monkeypatch: pytest.MonkeyPatch):
@@ -355,6 +383,13 @@ def test_a_key_that_cannot_go_in_a_header_fails_at_construction_without_showing_
 def test_a_naive_clock_fails_at_construction():
     with pytest.raises(ValueError, match="timezone"):
         SolarLlm("k", budget_usd=None, prompt_hmac=lambda b: b"", clock=lambda: datetime(2026, 12, 12))
+
+
+def test_a_price_table_that_does_not_cover_the_start_time_fails_at_construction(monkeypatch: pytest.MonkeyPatch):
+    ended = PriceBand("ended", None, datetime(2026, 1, 1, tzinfo=UTC), 0.01, 0.04, 0.001)
+    monkeypatch.setattr(llm_client, "PRICES", (ended,))
+    with pytest.raises(LookupError, match="no price band"):
+        SolarLlm("k", budget_usd=None, prompt_hmac=lambda b: b"", clock=lambda: NOW)
 
 
 @pytest.mark.parametrize("budget", [math.nan, math.inf, -1.0])
@@ -492,10 +527,18 @@ def test_a_request_lost_after_sending_records_an_estimate(failure: Exception):
 
 @pytest.mark.parametrize(
     "failure",
-    [ConnectionRefusedError(), urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))],
-    ids=["refused", "dns"],
+    [
+        ConnectionRefusedError(),
+        urllib.error.URLError(socket.gaierror(-2, "Name or service not known")),
+        urllib.error.URLError(TimeoutError()),
+        urllib.error.URLError(ssl.SSLError(1, "handshake failure")),
+        urllib.error.URLError(OSError(errno.ENETUNREACH, "Network is unreachable")),
+        urllib.error.URLError(BrokenPipeError(errno.EPIPE, "Broken pipe")),
+        urllib.error.URLError("unknown url type"),
+    ],
+    ids=["refused", "dns", "connect-timeout", "tls", "unreachable", "body-write", "text-reason"],
 )
-def test_a_request_that_never_left_costs_nothing(failure: Exception):
+def test_a_request_that_never_arrived_whole_costs_nothing(failure: Exception):
     llm, rows, _ = client(Script(failure))
     with pytest.raises(LlmUnavailableError):
         llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
@@ -708,7 +751,7 @@ def test_extract_parses_claims_conditions_and_unclaimed_sentences():
         )
     ]
     assert unclaimed == ["Thanks all."]
-    assert meta.model_version == "solar-mini-4-5-261203@extract-v2"
+    assert meta.model_version == "solar-mini-4-5-261203@extract-v3"
 
 
 @pytest.mark.parametrize(
@@ -848,6 +891,21 @@ class Gate:
         return ok(judge())
 
 
+def reservation_of_one_call() -> float:
+    """What one judge call with a five-letter org as its candidate reserves while it is in flight."""
+    reserved: list[float] = []
+    probe: SolarLlm
+
+    def measuring(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        reserved.append(probe.reserved_usd)
+        return ok(judge())
+
+    probe = SolarLlm("k", budget_usd=None, prompt_hmac=lambda b: b"", transport=measuring, clock=lambda: NOW)
+    _ = probe.compare_claim(ExtractedClaimDraft("org-1", "org-1", ()), EXISTING, scope=SCOPE)
+    (one_call,) = reserved
+    return one_call
+
+
 def start_calls(llm: SolarLlm, orgs: list[str]) -> list[Future[object]]:
     pool = ThreadPoolExecutor(max_workers=len(orgs))
     futures: list[Future[object]] = [
@@ -871,19 +929,32 @@ def test_calls_per_org_are_limited_and_other_orgs_are_not_held_up():
     assert gate.peak == {"org-a": 2, "org-b": 2}
 
 
+def test_a_call_waiting_for_its_org_slot_holds_no_reservation():
+    """Room for two reservations: org-a's queued call must not take the second one from org-b."""
+    one_call = reservation_of_one_call()
+    gate = Gate()
+    llm = SolarLlm(
+        "k",
+        budget_usd=one_call * 2.5,
+        prompt_hmac=lambda b: b"",
+        transport=gate,
+        clock=lambda: NOW,
+        max_concurrent_per_org=1,
+    )
+    futures = start_calls(llm, ["org-a"])
+    assert gate.arrived.acquire(timeout=5)
+    futures += start_calls(llm, ["org-a"])
+    assert not gate.arrived.acquire(timeout=0.2)  # the second org-a call waits for the slot
+    assert llm.reserved_usd == pytest.approx(one_call)
+    futures += start_calls(llm, ["org-b"])
+    assert gate.arrived.acquire(timeout=5)
+    gate.release.set()
+    assert [f.exception(timeout=10) for f in futures] == [None] * 3
+
+
 def test_budget_counts_calls_still_in_flight():
     """Two concurrent calls that fit the budget one at a time but not together: the second is refused unsent."""
-    reserved_during_call: list[float] = []
-    probe: SolarLlm
-
-    def measuring(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
-        reserved_during_call.append(probe.reserved_usd)
-        return ok(judge())
-
-    probe = SolarLlm("k", budget_usd=None, prompt_hmac=lambda b: b"", transport=measuring, clock=lambda: NOW)
-    _ = probe.compare_claim(ExtractedClaimDraft("org-1", "org-1", ()), EXISTING, scope=SCOPE)
-    (one_call,) = reserved_during_call
-
+    one_call = reservation_of_one_call()
     gate = Gate()
     llm = SolarLlm("k", budget_usd=one_call * 1.5, prompt_hmac=lambda b: b"", transport=gate, clock=lambda: NOW)
     futures = start_calls(llm, ["org-1", "org-2"])
