@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, NoReturn, override
 
+import anyio.to_thread
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.shared.exceptions import MCPError
@@ -108,7 +109,16 @@ class DureMCPServer(MCPServer):
         tool_name = name or fn.__name__
         if tool_name not in self._rules:
             raise RuntimeError(f"tool {tool_name} has no entry rule")
-        super().add_tool(fn, tool_name, title, description, annotations, icons, meta, structured_output)
+        super().add_tool(
+            fn,
+            name=tool_name,
+            title=title,
+            description=description,
+            annotations=annotations,
+            icons=icons,
+            meta=meta,
+            structured_output=structured_output,
+        )
 
     @override
     async def call_tool(
@@ -118,7 +128,7 @@ class DureMCPServer(MCPServer):
         if tool is None:
             return await super().call_tool(name, arguments, context)  # unknown tool: the SDK's own error
         try:
-            self._check_entry(tool, arguments, context)
+            await self._check_entry(tool, arguments, context)
             return await super().call_tool(name, arguments, context)
         except DureError as e:
             return _error_result(e)
@@ -140,7 +150,7 @@ class DureMCPServer(MCPServer):
             # Raised by the entry check itself (audit store down, no caller): keep its text on the server.
             raise UnexpectedToolError(f"Error executing tool {name}") from e
 
-    def _check_entry(self, tool: Tool, arguments: Mapping[str, Any], context: Context[Any, Any] | None) -> None:
+    async def _check_entry(self, tool: Tool, arguments: Mapping[str, Any], context: Context[Any, Any] | None) -> None:
         if context is None:
             raise TypeError(f"tool {tool.name} called without a request context")  # no caller: fail closed
         caller = tool_caller(context)
@@ -153,13 +163,14 @@ class DureMCPServer(MCPServer):
         if isinstance(action, str):
             rule = ACTION_RULES.get((tool.name, action), rule)
         if not (rule.any_of & caller.scopes):
-            self._reject(caller, tool.name, "rejected_scope")
+            await self._reject(caller, tool.name, "rejected_scope")
         if rule.admin_only and caller.role != "admin":
-            self._reject(caller, tool.name, "rejected_role")
+            await self._reject(caller, tool.name, "rejected_role")
 
-    def _reject(self, caller: CallerPrincipal, tool: str, result: EntryRejection) -> NoReturn:
+    async def _reject(self, caller: CallerPrincipal, tool: str, result: EntryRejection) -> NoReturn:
         code, message = REJECTIONS[result]
-        self._audit.record_entry_rejection(caller, tool, result, code)
+        # The audit port is sync and its writer may block, so it runs in a worker thread, off the event loop.
+        await anyio.to_thread.run_sync(self._audit.record_entry_rejection, caller, tool, result, code)
         raise DureError(code, message)
 
 

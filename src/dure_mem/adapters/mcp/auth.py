@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Literal
 
+import anyio.to_thread
 from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -107,14 +108,18 @@ class BearerAuthMiddleware:
             await send({"type": "websocket.close", "code": 1008})
             return
         if scope["type"] == "http" and scope["path"] not in self.public_paths:
+            authorization = Headers(scope=scope).getlist("authorization")
             try:
-                caller = self.verifier.verify(Headers(scope=scope).getlist("authorization"))
+                # The store port is sync and may block (a database driver), so it runs in a worker thread and
+                # never stalls the event loop for other requests.
+                caller = await anyio.to_thread.run_sync(self.verifier.verify, authorization)
             except AuthFailure as e:
                 await self._reject(e, scope, receive, send)
                 return
             except Exception:  # noqa: BLE001 - the store port names no failure class; any failure refuses the request
                 # The token store failed. The request is refused, and the traceback stays in the server log.
-                security_log.exception("auth check failed: path=%s", scope["path"])
+                # The path is decoded client input, so %r keeps a newline in it from forging a log line.
+                security_log.exception("auth check failed: path=%r", scope["path"])
                 await JSONResponse({"error": "internal"}, status_code=500)(scope, receive, send)
                 return
             scope.setdefault("state", {})["caller"] = caller
@@ -122,9 +127,10 @@ class BearerAuthMiddleware:
 
     @staticmethod
     async def _reject(failure: AuthFailure, scope: Scope, receive: Receive, send: Send) -> None:
-        # The reason is in the message text, so the default log format keeps it.
+        # The reason is in the message text, so the default log format keeps it. The path is decoded client
+        # input, so %r keeps a newline in it from forging a second line.
         security_log.warning(
-            "auth rejected: %s token_id=%s path=%s", failure.reason, failure.token_id, scope["path"]
+            "auth rejected: %s token_id=%s path=%r", failure.reason, failure.token_id, scope["path"]
         )
         response = JSONResponse({"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
         await response(scope, receive, send)

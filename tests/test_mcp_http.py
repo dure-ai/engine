@@ -3,15 +3,23 @@ entry checks."""
 
 from __future__ import annotations
 
+import re
+import threading
+import time
 from collections.abc import Iterator
-from typing import Any, get_args
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from typing import Any, cast, get_args, override
 
 import anyio
 import pytest
 from fastapi.testclient import TestClient
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.shared.exceptions import MCPError
 from pydantic import BaseModel
+from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
 
 from dure_mem.adapters.mcp.entry import (
     ACTION_RULES,
@@ -28,6 +36,7 @@ from dure_mem.domain.tokens import ALL_SCOPES
 from dure_mem.errors import DureError, ErrorCode
 from dure_mem.ports.audit import EntryRejection
 from tests.auth_world import NOW, AuditRow, MemoryAudit, World
+from tests.db import SQL_DIR
 
 HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 WRITE_SCOPES = frozenset({"memory:write:personal", "memory:write:team", "memory:write:org"})
@@ -54,7 +63,7 @@ class Strict(BaseModel):
 
 def build_mcp(audit: Any) -> DureMCPServer:
     # Test-only tools next to the real rules. memory_policy and memory_delete keep their real entry rules.
-    rules = {**TOOL_RULES, **dict.fromkeys(("whoami", "echo_count", "stale", "crash", "expected_failure"), READ)}
+    rules = {**TOOL_RULES, **dict.fromkeys(("whoami", "echo_count", "stale", "crash", "expected_failure", "protocol_error"), READ)}
     mcp = DureMCPServer(audit, rules)
 
     @mcp.tool()
@@ -78,6 +87,10 @@ def build_mcp(audit: Any) -> DureMCPServer:
     @mcp.tool()
     def expected_failure(ctx: Context) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
         raise ToolError("the tool chose to fail")
+
+    @mcp.tool()
+    def protocol_error(ctx: Context) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+        raise MCPError(-32042, "the tool raised a protocol error")
 
     @mcp.tool()
     def memory_policy(ctx: Context) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
@@ -164,6 +177,25 @@ def test_default_host_is_loopback() -> None:
 def test_a_foreign_host_header_is_refused_on_loopback(client: TestClient, world: World) -> None:
     response = post(client, INITIALIZE, world.issue(), Host="evil.example")
     assert response.status_code == 421
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
+def test_each_allowed_loopback_host_keeps_the_host_check(world: World, audit: MemoryAudit, host: str) -> None:
+    app = create_app(world.verifier, build_mcp(audit), ServerSettings(host=host))
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        assert post(client, INITIALIZE, world.issue(), Host="evil.example:8000").status_code == 421
+
+
+# Each would make the SDK skip its Host check while looking like a loopback address, or like no setting at all.
+@pytest.mark.parametrize("host", ["", " ", "LOCALHOST", "localhost.", "[::1]", "127.0.0.2", " 127.0.0.1", "0:0:0:0:0:0:0:1"])
+def test_a_host_that_would_turn_the_host_check_off_unnoticed_is_refused(host: str) -> None:
+    with pytest.raises(ValueError, match="ServerSettings.host"):
+        _ = ServerSettings(host=host)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1", "0.0.0.0", "mem.example.com"])
+def test_an_exact_loopback_or_a_non_loopback_host_is_accepted(host: str) -> None:
+    assert ServerSettings(host=host).host == host
 
 
 def test_the_host_setting_reaches_the_mcp_app(world: World, audit: MemoryAudit) -> None:
@@ -308,7 +340,87 @@ def test_a_tool_error_from_a_tool_passes_through_without_the_envelope(client: Te
 def test_an_unknown_tool_gets_the_sdk_answer(client: TestClient, world: World) -> None:
     result = call(client, world.issue(), "nope", {})
     assert result["isError"] is True
-    assert "nope" in result["content"][0]["text"]
+    assert result.get("structuredContent") is None
+    assert result["content"][0]["text"] == "Unknown tool: nope"
+
+
+def test_a_protocol_error_from_a_tool_reaches_the_client_as_a_protocol_error(client: TestClient, world: World) -> None:
+    response = post(client, rpc("tools/call", {"name": "protocol_error", "arguments": {}}, 3), world.issue())
+    assert response.json()["error"] == {"code": -32042, "message": "the tool raised a protocol error"}
+
+
+def test_tool_caller_refuses_a_request_that_is_not_an_http_request() -> None:
+    caller = CallerPrincipal("org-1", "alice", "team-a", "admin", "human", frozenset({"memory:read"}))
+    # Not a Starlette Request, though it carries a caller where the middleware would put one.
+    ctx = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(state=SimpleNamespace(caller=caller))))
+    with pytest.raises(TypeError, match="outside an HTTP request"):
+        _ = tool_caller(cast(Context, cast(object, ctx)))
+
+
+def test_an_mcp_app_with_middleware_of_its_own_is_refused(
+    world: World, audit: MemoryAudit, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mcp = build_mcp(audit)
+    build_app = mcp.streamable_http_app
+
+    def with_middleware(**kwargs: Any) -> Any:
+        app = build_app(**kwargs)
+        app.user_middleware.append(Middleware(GZipMiddleware))
+        return app
+
+    monkeypatch.setattr(mcp, "streamable_http_app", with_middleware)
+    with pytest.raises(RuntimeError, match="middleware of its own"):
+        _ = create_app(world.verifier, mcp)
+
+
+class SlowAudit(MemoryAudit):
+    """Blocks in record_entry_rejection until released, like a database write that hangs."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered: threading.Event = threading.Event()
+        self.release: threading.Event = threading.Event()
+
+    @override
+    def record_entry_rejection(
+        self, caller: CallerPrincipal, tool: str, result: EntryRejection, error_code: ErrorCode
+    ) -> None:
+        self.entered.set()
+        _ = self.release.wait(3)
+        super().record_entry_rejection(caller, tool, result, error_code)
+
+
+def test_a_slow_audit_write_does_not_hold_up_other_requests(world: World) -> None:
+    audit = SlowAudit()
+    token = world.issue(scopes=frozenset({"memory:read"}))
+    # One client, so both requests share one event loop, as they do in a server.
+    app = create_app(world.verifier, build_mcp(audit))
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client, ThreadPoolExecutor(1) as pool:
+        refused = pool.submit(call, client, token, "memory_policy", {})
+        assert audit.entered.wait(3)
+        started = time.monotonic()
+        assert client.get("/healthz").status_code == 200
+        assert time.monotonic() - started < 1
+        audit.release.set()
+        assert envelope(refused.result())["error_code"] == "INSUFFICIENT_SCOPE"
+    assert [row.result for row in audit.rows] == ["rejected_scope"]
+
+
+def sql_check_values(column: str) -> set[str]:
+    """The values a CHECK (column IN (...)) on decision_audit_log allows, read from migration 001."""
+    sql = (SQL_DIR / "001_init_v0_1.sql").read_text(encoding="utf-8")
+    table = sql[sql.index("CREATE TABLE IF NOT EXISTS decision_audit_log") :]
+    match = re.search(rf"\b{column}\s+text NOT NULL CHECK \({column} IN \((.*?)\)\)", table, re.DOTALL)
+    assert match is not None, f"no CHECK on decision_audit_log.{column}"
+    return set(re.findall(r"'([^']+)'", match.group(1)))
+
+
+def test_the_tool_table_matches_the_audit_log_tool_check() -> None:
+    assert set(TOOL_RULES) == sql_check_values("tool")
+
+
+def test_every_entry_rejection_is_an_audit_log_result() -> None:
+    assert set(get_args(EntryRejection)) <= sql_check_values("result")
 
 
 class FailingAudit:

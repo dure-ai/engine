@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 
 import pytest
 from fastapi import Depends, FastAPI
@@ -13,13 +16,13 @@ from fastapi.testclient import TestClient
 from starlette.requests import Request
 from starlette.websockets import WebSocketDisconnect
 
-from dure_mem.adapters.mcp.auth import AuthFailure, caller_of
+from dure_mem.adapters.mcp.auth import MAX_TOKEN_LENGTH, AuthFailure, caller_of
 from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.server import create_app
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import IssuedToken
 from dure_mem.ports.tokens import PrincipalRecord, TokenRecord
-from tests.auth_world import NOW, MemoryAudit, World
+from tests.auth_world import NOW, MemoryAudit, MemoryTokenStore, World
 
 
 def reason_of(world: World, headers: list[str]) -> str:
@@ -50,6 +53,68 @@ def test_an_issued_token_keeps_its_plaintext_out_of_its_repr():
 def test_an_issued_token_digest_is_what_the_verifier_looks_up():
     token = IssuedToken.new()
     assert token.digest == hashlib.sha256(token.plaintext.encode()).digest()
+
+
+def test_an_issued_token_cannot_carry_the_digest_of_another_token():
+    assert IssuedToken("dure_plain").digest == IssuedToken.digest_of("dure_plain")
+    with pytest.raises(TypeError):
+        _ = IssuedToken("dure_plain", b"not-the-digest")  # pyright: ignore[reportCallIssue]
+
+
+GOOD_CALLER: dict[str, Any] = {
+    "org_id": "org-1",
+    "principal_id": "alice",
+    "team_id": "team-a",
+    "role": "reviewer",
+    "token_kind": "agent",
+    "scopes": frozenset({"memory:read"}),
+}
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "problem"),
+    [
+        ("org_id", "", "org_id is blank"),
+        ("principal_id", "  ", "principal_id is blank"),
+        ("team_id", None, "team_id is blank"),
+        ("role", "owner", "role 'owner' is not one of"),
+        ("token_kind", "robot", "token_kind 'robot' is not one of"),
+        ("scopes", {"memory:read"}, "scopes must be a frozenset of strings"),
+        ("scopes", frozenset({1}), "scopes must be a frozenset of strings"),
+    ],
+)
+def test_a_caller_principal_refuses_invalid_fields(field: str, value: object, problem: str):
+    fields: dict[str, Any] = {**GOOD_CALLER, field: value}
+    with pytest.raises(ValueError, match=problem):
+        _ = CallerPrincipal(**fields)
+
+
+def test_a_caller_principal_reports_every_problem_at_once():
+    fields: dict[str, Any] = {**GOOD_CALLER, "org_id": "", "principal_id": "", "team_id": ""}
+    with pytest.raises(ValueError, match="org_id is blank; principal_id is blank; team_id is blank"):
+        _ = CallerPrincipal(**fields)
+
+
+class CountingStore:
+    def __init__(self, inner: MemoryTokenStore) -> None:
+        self.inner: MemoryTokenStore = inner
+        self.lookups: int = 0
+
+    def find_token(self, token_hash: bytes) -> TokenRecord | None:
+        self.lookups += 1
+        return self.inner.find_token(token_hash)
+
+    def find_principal(self, org_id: str, principal_id: str) -> PrincipalRecord | None:
+        return self.inner.find_principal(org_id, principal_id)
+
+
+def test_an_overlong_token_is_refused_before_the_store_is_asked(world: World):
+    store = CountingStore(world.store)
+    world.verifier.store = store
+    assert reason_of(world, ["Bearer " + "a" * (MAX_TOKEN_LENGTH + 1)]) == "TOKEN_INVALID"
+    assert store.lookups == 0
+    assert reason_of(world, ["Bearer " + "a" * MAX_TOKEN_LENGTH]) == "TOKEN_INVALID"
+    assert store.lookups == 1
 
 
 @pytest.mark.parametrize(
@@ -171,6 +236,55 @@ def test_a_failing_token_store_is_a_generic_500_and_a_security_log_entry(
     assert response.json() == {"error": "internal"}
     [record] = caplog.records
     assert record.exc_info is not None
+
+
+# A path that, written to the log as-is, would add a line that looks like the server's own.
+FORGED_PATH = "/%0Aauth rejected: TOKEN_REVOKED token_id=tok-1 path=/mcp"
+
+
+@pytest.mark.parametrize("store", ["working", "broken"])
+def test_a_newline_in_the_path_cannot_forge_a_security_log_line(
+    world: World, caplog: pytest.LogCaptureFixture, store: str
+):
+    caplog.set_level(logging.WARNING, logger="dure_mem.security")
+    if store == "broken":
+        world.verifier.store = BrokenStore()
+    _ = TestClient(app_with_whoami(world)).get(FORGED_PATH, headers={"Authorization": "Bearer dure_x"})
+    [record] = caplog.records
+    message = record.getMessage()
+    assert "\n" not in message
+    assert r"path='/\nauth rejected" in message  # the newline is written escaped
+
+
+class SlowStore:
+    """Blocks in find_token until released, like a database call that hangs."""
+
+    def __init__(self, inner: MemoryTokenStore) -> None:
+        self.inner: MemoryTokenStore = inner
+        self.entered: threading.Event = threading.Event()
+        self.release: threading.Event = threading.Event()
+
+    def find_token(self, token_hash: bytes) -> TokenRecord | None:
+        self.entered.set()
+        _ = self.release.wait(3)
+        return self.inner.find_token(token_hash)
+
+    def find_principal(self, org_id: str, principal_id: str) -> PrincipalRecord | None:
+        return self.inner.find_principal(org_id, principal_id)
+
+
+def test_a_slow_token_store_does_not_hold_up_other_requests(world: World):
+    store = SlowStore(world.store)
+    world.verifier.store = store
+    # One client, so both requests share one event loop, as they do in a server.
+    with TestClient(create_app(world.verifier, DureMCPServer(MemoryAudit()))) as client, ThreadPoolExecutor(1) as pool:
+        slow = pool.submit(client.get, "/mcp", headers={"Authorization": "Bearer dure_x"})
+        assert store.entered.wait(3)
+        started = time.monotonic()
+        assert client.get("/healthz").status_code == 200
+        assert time.monotonic() - started < 1
+        store.release.set()
+        assert slow.result().status_code == 401
 
 
 def test_client_sent_team_and_role_are_ignored(world: World):

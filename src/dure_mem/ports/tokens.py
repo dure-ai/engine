@@ -3,9 +3,9 @@
 Read-only on purpose: the app role may read api_tokens and principals, and of api_tokens it may change only
 last_used_at. Issuing and revoking tokens is the operator CLI's job, with the migration role.
 
-The bearer middleware calls this from async code. A store that blocks (a database driver) must run off the
-event loop, either behind anyio.to_thread or by making this port async; the in-memory test store does neither
-because it never blocks.
+The port is sync, and its implementations may block (a database driver). The bearer middleware calls it in a
+worker thread with anyio.to_thread.run_sync, never on the event loop, so an implementation must be safe to call
+from several threads at once.
 """
 
 from __future__ import annotations

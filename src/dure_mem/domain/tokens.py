@@ -75,17 +75,20 @@ def grant_scopes(kind: TokenKind, role: Role, requested: frozenset[str] | None) 
 
 @dataclass(frozen=True)
 class IssuedToken:
-    """A new API token: the plaintext, shown once, and the digest that is stored. Both come from one
-    constructor, so the issuing side and the verifying side cannot hash a token differently."""
+    """A new API token: the plaintext, shown once, and the digest that is stored. The digest is always computed
+    from the plaintext, so the issuing side and the verifying side cannot hash a token differently and no
+    mismatched pair can exist."""
 
     PREFIX: ClassVar[str] = "dure_"
     plaintext: str = field(repr=False)  # never in reprs, so never in logs or tracebacks that print one
-    digest: bytes
 
     @classmethod
     def new(cls) -> IssuedToken:
-        plaintext = cls.PREFIX + secrets.token_urlsafe(32)
-        return cls(plaintext, cls.digest_of(plaintext))
+        return cls(cls.PREFIX + secrets.token_urlsafe(32))
+
+    @property
+    def digest(self) -> bytes:
+        return self.digest_of(self.plaintext)
 
     @staticmethod
     def digest_of(token: str) -> bytes:

@@ -1,8 +1,9 @@
 """Audit port for tool calls refused at the entry check (the decision_audit_log table).
 
 The database writer records the row in a short transaction of its own after the refusal, so the row stays
-even though the call itself changes nothing. Like the token store, it is called from async code; a writer
-that blocks must run off the event loop.
+even though the call itself changes nothing. Like the token store, the port is sync and may block: the entry
+check calls it in a worker thread with anyio.to_thread.run_sync, never on the event loop, so a writer must be safe
+to call from several threads at once.
 """
 
 from __future__ import annotations

@@ -60,7 +60,9 @@ ErrorCode = Literal[
     "LOCK_TIMEOUT",
 ]
 
-# A caller may send the same call again for these; every other code needs a different call.
+# A caller may try again for these. STALE_CHANGE_SET is retried against details.new_change_set_id, which makes it
+# a different call; for the others the same call may be sent again. Every other code needs the caller to change
+# the call.
 RETRYABLE: frozenset[ErrorCode] = frozenset(
     {"STALE_CHANGE_SET", "RATE_LIMIT_EXCEEDED", "DELETE_RESIDUAL_FOUND", "DELETE_FAILED", "LOCK_TIMEOUT"}
 )
