@@ -28,11 +28,12 @@ jobs:
         python: ["3.12", "3.13", "3.14"]
         pg: ["0.8.7-pg16", "0.8.7-pg17"]
     env:
-      # conftest fails instead of skipping the database tests when CI is set and this is missing.
-      DURE_TEST_DB_URL: postgresql://dure_migrator:dure_migrator@localhost:5432/dure
+      # conftest fails instead of skipping the database tests when CI is set and this is missing. The user,
+      # password and database repeat compose.yaml's; 127.0.0.1 is the address compose binds the port to.
+      DURE_TEST_DB_URL: postgresql://dure_migrator:dure_migrator@127.0.0.1:5432/dure
     steps:
       - uses: actions/checkout@v4
-      # The same service definition as local runs, so the two cannot drift.
+      # compose.yaml's service, so CI runs the same image and healthcheck as local runs.
       - run: docker compose up -d --wait
         env:
           DURE_PG_TAG: ${{ matrix.pg }}

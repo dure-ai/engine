@@ -22,9 +22,9 @@ class DbRoleError(Exception):
     """The runtime database role holds more power than the app may have, so startup stops."""
 
     def __init__(self, problems: Sequence[str]) -> None:
-        super().__init__("unsafe database role: " + "; ".join(problems))
         # A copy, so the caller changing its list later does not change this error.
         self.problems: tuple[str, ...] = tuple(problems)
+        super().__init__("unsafe database role: " + "; ".join(self.problems))
 
 
 class LlmUnavailableError(Exception):

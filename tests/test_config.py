@@ -49,19 +49,42 @@ AMBIGUOUS = "<ambiguous database url: percent-encode special characters in the u
 @pytest.mark.parametrize(
     ("url", "fragment"),
     [
+        # More than one @.
         ("postgresql://app:pa@ss@db.internal:5432/dure", "ss"),
-        ("postgresql://app:pa/ss@db.internal:5432/dure", "pa"),
+        ("postgresql://app:pa@s3cret:9876@db.internal/dure?port=5432", "s3cret"),
+        # A / before the @.
         ("postgresql://app:12/ss@db.internal:5432/dure", "12"),
-        ("postgresql://app:pa@ss@/dure", "ss"),
-        ("postgresql://app:pa@ss?options=x@db.internal/dure", "ss"),
+        ("postgresql://app:9876/s3cret@db.internal:5432/?dbname=dure", "9876"),
+        ("postgresql://app:8080/s3cret?password=x@db.internal:5432/dure", "s3cret"),
+        # A ? before the @.
+        ("postgresql://db.internal?user=app&password=s3cret@123", "s3cret"),
+        # A port that is not digits.
+        ("postgresql://app:secret", "secret"),
+        ("postgresql://app:s3cret/dure", "s3cret"),
+        ("postgresql://app:pa/ss?host=db.internal", "pa"),
+        # More than one of the above.
+        ("postgresql://app:pa/ss@db.internal:5432/dure", "pa"),
+        ("postgresql://app:pa/s3cret@db.internal:5432/?dbname=dure", "pa"),
     ],
-    ids=["at-sign", "slash", "slash-after-digits", "at-sign-no-host", "at-sign-then-query"],
+    ids=[
+        "two-at-signs",
+        "two-at-signs-port-overwritten",
+        "slash-after-digits",
+        "slash-dbname-overwritten",
+        "slash-password-parameter",
+        "query-before-at-sign",
+        "no-at-sign",
+        "no-at-sign-with-dbname",
+        "no-at-sign-host-parameter",
+        "slash",
+        "slash-port-and-dbname",
+    ],
 )
 def test_redact_url_hides_a_url_split_inside_the_password(url: str, fragment: str) -> None:
-    # libpq puts part of the password in a field that would be shown; checking that first keeps the case real.
+    # libpq puts part of the password in a field other than the password; checking that first keeps the case real.
     parts = conninfo.conninfo_to_dict(url)
-    shown = [str(value) for key, value in parts.items() if key in ("user", "host", "port", "dbname")]
-    assert any(fragment in value for value in shown)
+    others = [str(value) for key, value in parts.items() if key != "password"]
+    assert any(fragment in value for value in others)
 
     assert redact_url(url) == AMBIGUOUS
 
@@ -71,19 +94,30 @@ def test_redact_url_hides_a_url_split_inside_the_password(url: str, fragment: st
     [
         ("postgresql://app:pa:ss@db.internal:5432/dure", "app@db.internal:5432/dure"),
         ("postgresql://app:pa%40s%2Fs@db.internal:5432/dure", "app@db.internal:5432/dure"),
+        ("postgresql://app%40corp:s3cret@db.internal/dure", "app@corp@db.internal:/dure"),
+        ("postgres://app:s3cret@db.internal/dure", "app@db.internal:/dure"),
         ("postgresql://app:s3cret@[2001:db8::1]:5432/dure", "app@2001:db8::1:5432/dure"),
+        ("postgresql://app:s3cret@db1:5432,db2:/dure", "app@db1,db2:5432,/dure"),
         ("postgresql://app:s3cret@%2Fvar%2Frun%2Fpostgresql/dure", "app@/var/run/postgresql:/dure"),
+        ("postgresql:///dure?host=/var/run/postgresql&user=app&password=s3cret", "app@/var/run/postgresql:/dure"),
         ("host=/var/run/postgresql user=app password=s3cret dbname=dure", "app@/var/run/postgresql:/dure"),
+        ("host=db.internal user=app@corp password=s3cret dbname=dure", "app@corp@db.internal:/dure"),
     ],
-    ids=["colon-in-password", "escaped-password", "ipv6-host", "socket-dir-url", "socket-dir-keywords"],
+    ids=[
+        "colon-in-password",
+        "escaped-password",
+        "escaped-at-sign-in-user",
+        "short-prefix",
+        "ipv6-host",
+        "two-hosts",
+        "socket-dir-url",
+        "socket-dir-parameter",
+        "socket-dir-keywords",
+        "at-sign-in-keyword-user",
+    ],
 )
 def test_redact_url_shows_a_clean_url_without_its_password(url: str, expected: str) -> None:
     assert redact_url(url) == expected
-
-
-def test_redact_url_hides_an_escaped_at_sign_in_the_user() -> None:
-    # After decoding it looks the same as a split URL, so it is hidden too.
-    assert redact_url("postgresql://app%40corp:s3cret@db.internal/dure") == AMBIGUOUS
 
 
 def test_redact_url_hides_an_unparseable_url() -> None:

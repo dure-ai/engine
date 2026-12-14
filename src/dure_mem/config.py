@@ -3,38 +3,53 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+import re
 from dataclasses import dataclass
 
 import psycopg
 from psycopg import conninfo
 
+# libpq reads a connection string as a URI only after one of these prefixes, matched case-sensitively.
+_URI_PREFIXES = ("postgresql://", "postgres://")
+# One port, or one per host; an empty entry means the default.
+_PORT_LIST = re.compile(r"[0-9]*(?:,[0-9]*)*")
+
 
 def redact_url(url: str) -> str:
-    """user@host:port/dbname, with no password. Accepts a URL or a key=value conninfo string.
+    """user@host:port/dbname, without the password. Accepts a URI or a key=value conninfo string.
 
-    A URL whose fields may hold part of the password is replaced by a fixed placeholder as a whole: once libpq
-    has split it in the wrong place, none of its fields mean what they say."""
+    A URI that libpq may have split inside its password is shown as a fixed placeholder (see url_may_split)."""
     try:
         parts = conninfo.conninfo_to_dict(url)
     except psycopg.Error:
         return "<unparseable database url>"
-    fields = {key: str(value) for key, value in parts.items()}
-    if _looks_split(fields):
+    if url_may_split(url):
         return "<ambiguous database url: percent-encode special characters in the user and password>"
-    return f"{fields.get('user', '')}@{fields.get('host', '')}:{fields.get('port', '')}/{fields.get('dbname', '')}"
+    return f"{parts.get('user', '')}@{parts.get('host', '')}:{parts.get('port', '')}/{parts.get('dbname', '')}"
 
 
-def _looks_split(fields: Mapping[str, str]) -> bool:
-    """Whether libpq may have split a URL inside its password, at an unescaped @ or /.
+def url_may_split(url: str) -> bool:
+    """Whether libpq may read part of this URI's password as another field, which an error or repr would show.
 
-    libpq ends the user info at the first @ and the host at the first /. An unescaped @ in the password moves its
-    tail into the host and the fields after it; an unescaped / ends the host before the user info, so the URL is read as host:port and
-    its tail becomes the dbname. Either way the @ that really ends the user info is left inside a field other
-    than the password, and checking every such field also covers a tail that reaches a query parameter. A user
-    name holding an escaped @ looks the same after decoding, so it is hidden too. IPv6 hosts and socket
-    directories hold no @, so they stay readable."""
-    return any("@" in value for key, value in fields.items() if key != "password")
+    libpq takes the user info up to the first @ unless a / comes first, and applies query parameters after the
+    URI parts, so a later parameter can overwrite a field that held part of the password. The parsed fields
+    cannot show that; the raw shape can. A URI passes only with at most one @, no / or ? before it, and a port
+    of digits. One case stays out of reach: a URI with no @ whose password is all digits reads as a valid
+    host:port, such as postgresql://app:12345/dure. A key=value string cannot split: each value ends at a space
+    unless quoted. Neither can a string libpq fails to parse, which never connects."""
+    if not url.startswith(_URI_PREFIXES):
+        return False
+    try:
+        port = conninfo.conninfo_to_dict(url).get("port", "")
+    except psycopg.Error:
+        return False
+    after_prefix = url.split("://", 1)[1]
+    user_info, at, _ = after_prefix.partition("@")
+    return (
+        after_prefix.count("@") > 1
+        or (at != "" and any(sep in user_info for sep in "/?"))
+        or _PORT_LIST.fullmatch(str(port)) is None
+    )
 
 
 @dataclass(frozen=True)
