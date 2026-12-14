@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
+import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import psycopg
 from psycopg import conninfo
+
+log = logging.getLogger(__name__)
 
 
 def redact_url(url: str) -> str:
@@ -94,3 +98,34 @@ class ServerSettings:
                 f"ServerSettings.host {self.host!r} is a loopback address but not one of {LOOPBACK_HOSTS}, "
                 "so the MCP app would not check the Host header"
             )
+
+
+LLM_KEY_ENV = "UPSTAGE_API_KEY"
+LLM_BUDGET_ENV = "DURE_LLM_BUDGET_USD"
+
+
+@dataclass(frozen=True)
+class LlmSettings:
+    """The Upstage API key and the cost cap in USD. No cap (None) is for development only."""
+
+    api_key: str = field(repr=False)
+    budget_usd: float | None
+
+    def __post_init__(self) -> None:
+        if not self.api_key:
+            raise ValueError(f"the LLM API key is empty: set {LLM_KEY_ENV}")
+        if self.budget_usd is not None and not (math.isfinite(self.budget_usd) and self.budget_usd >= 0):
+            raise ValueError(f"{LLM_BUDGET_ENV} must be a finite number >= 0, got {self.budget_usd!r}")
+
+    @classmethod
+    def from_env(cls) -> LlmSettings:
+        key = os.environ.get(LLM_KEY_ENV, "").strip()  # secret files often end with a newline
+        raw = os.environ.get(LLM_BUDGET_ENV) or None  # unset and empty both mean "no cap"
+        try:
+            budget = None if raw is None else float(raw)
+        except ValueError:
+            raise ValueError(f"{LLM_BUDGET_ENV} must be a finite number >= 0, got {raw!r}") from None
+        settings = cls(api_key=key, budget_usd=budget)
+        if budget is None:
+            log.warning("%s is not set: LLM calls have no cost cap (development only)", LLM_BUDGET_ENV)
+        return settings

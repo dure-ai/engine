@@ -1,8 +1,8 @@
 """Solar mini 4.5 behind LlmPort.
 
-Guards owned here: the pre-call budget check, the 429 wait, the per-org concurrency limit, the cost row per call.
-The limit and the budget are per SolarLlm instance and live in process memory: a second process has its own, and a
-restart counts the budget from zero again.
+Guards owned here: the pre-call budget check, the 429 wait, the concurrency limits (per org and per API key), the cost
+row per call. The limits and the budget are per SolarLlm instance and live in process memory: a second process has its
+own, and a restart counts the budget from zero again.
 Not owned here: writing llm_usage_ledger to Postgres (the injected `ledger` sink does that)
 and moving a record to judging_pending (the pipeline does that on LlmUnavailableError).
 """
@@ -13,7 +13,6 @@ import http.client
 import json
 import logging
 import math
-import os
 import socket
 import threading
 import time
@@ -21,7 +20,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from email.message import Message
 from typing import Any, Literal, Protocol, Self, cast, get_args, override
@@ -392,16 +391,6 @@ def _check_api_key(api_key: str) -> None:
         raise ValueError("API key is empty or has whitespace, control or non-ASCII characters")
 
 
-def _budget_from_env(name: str) -> float | None:
-    raw = os.environ.get(name) or None
-    if raw is None:
-        return None
-    value = _finite_float(raw)
-    if value is None or value < 0:
-        raise ValueError(f"{name} must be a finite number >= 0, got {raw!r}")
-    return value
-
-
 class _SentAndLost(Exception):
     """The request may have reached the provider, but no response came back."""
 
@@ -427,8 +416,11 @@ class SolarLlm:
         sleep: Callable[[float], None] = time.sleep,
         timeout: float = 60.0,
         max_concurrent_per_org: int = 4,
+        max_concurrent: int = 8,
     ) -> None:
         _check_api_key(api_key)
+        if max_concurrent < 1:
+            raise ValueError(f"max_concurrent must be at least 1, got {max_concurrent}")
         now = clock()
         if now.tzinfo is None:
             raise ValueError("clock must return a timezone-aware datetime")
@@ -447,24 +439,9 @@ class SolarLlm:
         self._max_concurrent_per_org = max_concurrent_per_org
         self._lock = threading.Lock()
         self._org_slots: dict[str, threading.BoundedSemaphore] = {}
+        # The provider's rate limit is per API key, so this caps all orgs together; the org slot keeps it fair.
+        self._key_slots = threading.BoundedSemaphore(max_concurrent)
         self._warned_model_ids: set[str] = set()
-
-    @classmethod
-    def from_env(
-        cls,
-        *,
-        prompt_hmac: Callable[[bytes], bytes],
-        ledger: Callable[[LedgerRow], None] = lambda row: None,
-        transport: Transport = urllib_transport,
-    ) -> SolarLlm:
-        """Key from UPSTAGE_API_KEY; cap from DURE_LLM_BUDGET_USD. No cap is for development only."""
-        key = (os.environ.get("UPSTAGE_API_KEY") or "").strip()  # secret files often end with a newline
-        if not key:
-            raise RuntimeError("UPSTAGE_API_KEY is not set")
-        budget = _budget_from_env("DURE_LLM_BUDGET_USD")
-        if budget is None:
-            log.warning("DURE_LLM_BUDGET_USD is not set: LLM calls have no cost cap (development only)")
-        return cls(key, budget_usd=budget, prompt_hmac=prompt_hmac, ledger=ledger, transport=transport)
 
     @property
     def model(self) -> str:
@@ -545,30 +522,34 @@ class SolarLlm:
             usd = cost_usd(band, usage)
             # Settle before the sink runs: while the ledger row is written, the call counts once, not twice.
             self._budget.settle(held, usd)
-            self._ledger(
-                LedgerRow(
-                    org_id=scope.org_id,
-                    scope_type=scope.scope_type,
-                    owner_id=scope.owner_id,
-                    record_id=record_id,
-                    model=model_id,
-                    purpose=prompt.purpose,
-                    input_tokens=usage.input_tokens,
-                    output_tokens=usage.output_tokens,
-                    cached_tokens=usage.cached_tokens,
-                    estimated_usd=usd,
-                    usd_is_estimate=usage.is_estimate,
-                    price_table_id=band.id,
-                    prompt_hmac=self._prompt_hmac(payload_bytes),
-                )
+            row = LedgerRow(
+                org_id=scope.org_id,
+                scope_type=scope.scope_type,
+                owner_id=scope.owner_id,
+                record_id=record_id,
+                model=model_id,
+                purpose=prompt.purpose,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cached_tokens=usage.cached_tokens,
+                estimated_usd=usd,
+                usd_is_estimate=usage.is_estimate,
+                price_table_id=band.id,
+                prompt_hmac=self._prompt_hmac(payload_bytes),
             )
+            try:
+                self._ledger(row)
+            except Exception:
+                # The call is paid and already counted in the budget. Raising would drop a paid answer, invite a
+                # second paid retry, and replace LlmUnavailableError, the one failure the port promises.
+                log.exception("LLM ledger write failed: %s", replace(row, prompt_hmac=b""))
             return LlmCallMeta(
                 f"{model_id}@{prompt.id}", usage.input_tokens, usage.output_tokens, usage.cached_tokens, usd
             )
 
-        # The org slot comes first: a call queued behind its own org's 429s holds no reservation that could push
-        # another org over the cap.
-        with self._org_slot(scope.org_id), self._budget.reserve(cost_usd(band, worst)) as held:
+        # The slots come before the reservation: a call queued behind its own org's 429s, or waiting for a free key
+        # slot, holds no reservation that could push another call over the cap.
+        with self._org_slot(scope.org_id), self._key_slots, self._budget.reserve(cost_usd(band, worst)) as held:
             try:
                 resp = self._send(payload_bytes)
             except _SentAndLost as e:
