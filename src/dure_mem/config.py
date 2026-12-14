@@ -5,7 +5,17 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-from dure_mem.infra.postgres.connection import redact_url
+import psycopg
+from psycopg import conninfo
+
+
+def redact_url(url: str) -> str:
+    """user@host:port/dbname, with no password. Accepts a URL or a key=value conninfo string."""
+    try:
+        parts = conninfo.conninfo_to_dict(url)
+    except psycopg.Error:
+        return "<unparseable database url>"
+    return f"{parts.get('user', '')}@{parts.get('host', '')}:{parts.get('port', '')}/{parts.get('dbname', '')}"
 
 
 @dataclass(frozen=True)

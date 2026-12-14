@@ -9,9 +9,9 @@ import psycopg
 import pytest
 from psycopg import conninfo
 
-from dure_mem.config import DbSettings
+from dure_mem.config import DbSettings, redact_url
 from dure_mem.errors import DbConnectError
-from dure_mem.infra.postgres.connection import connect, redact_url
+from dure_mem.infra.postgres.connection import connect
 from tests.db import DbUnderTest
 
 SECRET = "s3cret-Pa55word-xyz"

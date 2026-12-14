@@ -5,18 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 import psycopg
-from psycopg import conninfo
 
+from dure_mem.config import redact_url
 from dure_mem.errors import DbConnectError
-
-
-def redact_url(url: str) -> str:
-    """user@host:port/dbname, with no password. Accepts a URL or a key=value conninfo string."""
-    try:
-        parts = conninfo.conninfo_to_dict(url)
-    except psycopg.Error:
-        return "<unparseable database url>"
-    return f"{parts.get('user', '')}@{parts.get('host', '')}:{parts.get('port', '')}/{parts.get('dbname', '')}"
 
 
 def connect(url: str, **kwargs: Any) -> psycopg.Connection[Any]:
