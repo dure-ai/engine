@@ -1,118 +1,170 @@
-"""Checks every tool call passes before its handler runs (13.2): unknown arguments, then the token's scopes,
-then roles the tool table requires. The transport has already checked the token itself.
+"""Checks every tool call passes before its handler runs: unknown arguments, then the token's scopes, then the
+role the tool needs. The transport has already checked the token itself.
 
-Row visibility and owner rules (a forged scope or owner_id) need the storage layer's scope rule (#5) and are
-checked inside each tool, not here.
+Row visibility and owner rules (a forged scope or owner_id) need the storage layer's scope rule and are checked
+inside each tool, not here.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from types import MappingProxyType
+from typing import Any, NoReturn, override
 
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.shared.exceptions import MCPError
+from mcp.types import (
+    CallToolResult,
+    Icon,
+    InputRequiredResult,
+    TextContent,
+    Tool,
+    ToolAnnotations,
+)
 from pydantic import ValidationError
+from starlette.requests import Request
 
-from dure_mem.adapters.mcp.errors import DureToolError
+from dure_mem.adapters.mcp.auth import caller_of
 from dure_mem.domain.models import CallerPrincipal
-from dure_mem.ports.audit import AuditPort
-
-WRITE_SCOPES = frozenset({"memory:write:personal", "memory:write:team", "memory:write:org"})
-Args = Mapping[str, Any]
-
-
-def _always(scopes: frozenset[str]) -> Callable[[Args], frozenset[str]]:
-    return lambda _args: scopes
-
-
-def _never_admin(_args: Args) -> bool:
-    return False
+from dure_mem.errors import DureError, ErrorCode
+from dure_mem.ports.audit import AuditPort, EntryRejection
 
 
 @dataclass(frozen=True)
 class EntryRule:
-    """any_of: the call needs at least one of these scopes. admin_only: the call also needs the admin role."""
+    """any_of: the call needs at least one of these scopes. admin_only: the call also needs the admin role.
 
-    any_of: Callable[[Args], frozenset[str]]
-    admin_only: Callable[[Args], bool] = _never_admin
+    Write tools check one of the write scopes here; the exact scope for the target range is checked after the
+    target is resolved.
+    """
+
+    any_of: frozenset[str]
+    admin_only: bool = False
 
 
-READ = EntryRule(_always(frozenset({"memory:read"})))
+READ = EntryRule(frozenset({"memory:read"}))
+WRITE = EntryRule(frozenset({"memory:write:personal", "memory:write:team", "memory:write:org"}))
 
-# 13.2 per-tool scope table. Write tools check one of the write scopes here; the exact scope for the target
-# range is checked after the target is resolved (12.5).
-TOOL_RULES: dict[str, EntryRule] = {
-    "memory_record": EntryRule(_always(WRITE_SCOPES)),
-    "propose": EntryRule(_always(WRITE_SCOPES)),
-    "memory_recall": READ,
-    "memory_check_current": READ,
-    "memory_pending": READ,
-    "report_feedback": READ,
-    "memory_decide": EntryRule(_always(frozenset({"memory:decide"}))),
-    "memory_retract": EntryRule(_always(frozenset({"memory:retract"}))),
-    "memory_delete": EntryRule(
-        lambda args: frozenset({"memory:delete"}) if args.get("action") == "delete" else WRITE_SCOPES,
-        lambda args: args.get("action") == "delete",
-    ),
-    "memory_policy": EntryRule(_always(frozenset({"memory:policy"})), lambda _args: True),
-}
+# The scope and role each tool needs.
+TOOL_RULES: Mapping[str, EntryRule] = MappingProxyType(
+    {
+        "memory_record": WRITE,
+        "propose": WRITE,
+        "memory_recall": READ,
+        "memory_check_current": READ,
+        "memory_pending": READ,
+        "report_feedback": READ,
+        "memory_decide": EntryRule(frozenset({"memory:decide"})),
+        "memory_retract": EntryRule(frozenset({"memory:retract"})),
+        "memory_delete": EntryRule(frozenset({"memory:delete"}), admin_only=True),
+        "memory_policy": EntryRule(frozenset({"memory:policy"}), admin_only=True),
+    }
+)
+
+# Rows that depend on the action argument. Only an exact match selects one; any other value, a missing action
+# or one of another type gets the tool's own row, which is the stricter one.
+ACTION_RULES: Mapping[tuple[str, str], EntryRule] = MappingProxyType({("memory_delete", "request_delete"): WRITE})
+
+REJECTIONS: Mapping[EntryRejection, tuple[ErrorCode, str]] = MappingProxyType(
+    {
+        "rejected_scope": ("INSUFFICIENT_SCOPE", "the token does not carry the scope this tool needs"),
+        "rejected_role": ("PERMISSION_DENIED", "this tool needs the admin role"),
+    }
+)
 
 
 def tool_caller(ctx: Context) -> CallerPrincipal:
     """The authenticated caller, as the bearer middleware resolved it. Tools take identity from here only, never
-    from their arguments or from clientInfo."""
+    from their arguments or from clientInfo. Raises when the call did not come through an HTTP request."""
     request = ctx.request_context.request
-    caller = getattr(getattr(request, "state", None), "caller", None)
-    if not isinstance(caller, CallerPrincipal):
-        raise TypeError("tool called without an authenticated caller; is BearerAuthMiddleware installed?")
-    return caller
+    if not isinstance(request, Request):
+        raise TypeError("tool called outside an HTTP request")
+    return caller_of(request)
 
 
 class DureMCPServer(MCPServer):
-    def __init__(self, audit: AuditPort, rules: Mapping[str, EntryRule] | None = None) -> None:
+    def __init__(self, audit: AuditPort, rules: Mapping[str, EntryRule] = TOOL_RULES) -> None:
         super().__init__(name="dure-mem")
         self._audit = audit
-        self._rules = dict(TOOL_RULES if rules is None else rules)
+        self._rules: Mapping[str, EntryRule] = rules
 
-    def add_entry_rule(self, tool: str, rule: EntryRule) -> None:
-        self._rules[tool] = rule
+    @override
+    def add_tool(
+        self,
+        fn: Callable[..., Any],
+        name: str | None = None,
+        title: str | None = None,
+        description: str | None = None,
+        annotations: ToolAnnotations | None = None,
+        icons: list[Icon] | None = None,
+        meta: dict[str, Any] | None = None,
+        structured_output: bool | None = None,
+    ) -> None:
+        """The @tool() decorator registers through here, so a tool without an entry rule fails at registration
+        and can never be called."""
+        tool_name = name or fn.__name__
+        if tool_name not in self._rules:
+            raise RuntimeError(f"tool {tool_name} has no entry rule")
+        super().add_tool(fn, tool_name, title, description, annotations, icons, meta, structured_output)
 
+    @override
     async def call_tool(
         self, name: str, arguments: dict[str, Any], context: Context[Any, Any] | None = None
-    ) -> Any:
-        schema = next((t.input_schema for t in await self.list_tools() if t.name == name), None)
-        if schema is None or context is None:
+    ) -> CallToolResult | InputRequiredResult:
+        tool = next((t for t in await self.list_tools() if t.name == name), None)
+        if tool is None:
             return await super().call_tool(name, arguments, context)  # unknown tool: the SDK's own error
-        rule = self._rules.get(name)
-        if rule is None:
-            # Fail closed: a tool registered without an entry rule is a server bug, not a free pass.
-            raise RuntimeError(f"tool {name} has no entry rule")
         try:
-            self._check_entry(name, schema, arguments, tool_caller(context), rule)
+            self._check_entry(tool, arguments, context)
             return await super().call_tool(name, arguments, context)
-        except DureToolError as e:
-            return e.result()
-        except ToolError as e:
-            if isinstance(e.__cause__, DureToolError):
-                return e.__cause__.result()
-            if isinstance(e.__cause__, ValidationError):
-                errors = e.__cause__.errors()
-                field = ".".join(str(p) for p in errors[0]["loc"]) if errors else None
-                return DureToolError("INVALID_ARGUMENT", "the arguments do not match the tool schema", field=field).result()
+        except DureError as e:
+            return _error_result(e)
+        except UnexpectedToolError as e:
+            # The tool crashed. A DureError it raised on purpose still gets the envelope; anything else stays a
+            # server error, logged by the SDK, and the caller sees only that the tool failed.
+            if isinstance(e.__cause__, DureError):
+                return _error_result(e.__cause__)
             raise
+        except ToolError as e:
+            # Only the SDK's own argument validation is the caller's fault.
+            if isinstance(e.__cause__, ValidationError):
+                field = ".".join(str(p) for p in e.__cause__.errors()[0]["loc"])
+                return _error_result(DureError("INVALID_ARGUMENT", "the arguments do not match the tool schema", field=field))
+            raise
+        except MCPError:
+            raise
+        except Exception as e:
+            # Raised by the entry check itself (audit store down, no caller): keep its text on the server.
+            raise UnexpectedToolError(f"Error executing tool {name}") from e
 
-    def _check_entry(
-        self, name: str, schema: Mapping[str, Any], arguments: Args, caller: CallerPrincipal, rule: EntryRule
-    ) -> None:
-        # Unknown fields (user_id, role, team, ...) are refused, not ignored, and not audited (13.2).
-        unknown = sorted(set(arguments) - set(schema.get("properties", {})))
+    def _check_entry(self, tool: Tool, arguments: Mapping[str, Any], context: Context[Any, Any] | None) -> None:
+        if context is None:
+            raise TypeError(f"tool {tool.name} called without a request context")  # no caller: fail closed
+        caller = tool_caller(context)
+        # Unknown fields (user_id, role, team, ...) are refused, not ignored, and not audited.
+        unknown = sorted(set(arguments) - set(tool.input_schema.get("properties", {})))
         if unknown:
-            raise DureToolError("INVALID_ARGUMENT", f"unknown argument {unknown[0]}", field=unknown[0])
-        if not (rule.any_of(arguments) & caller.scopes):
-            self._audit.record_entry_rejection(caller, name, "rejected_scope", "INSUFFICIENT_SCOPE")
-            raise DureToolError("INSUFFICIENT_SCOPE", "the token does not carry the scope this tool needs")
-        if rule.admin_only(arguments) and caller.role != "admin":
-            self._audit.record_entry_rejection(caller, name, "rejected_role", "PERMISSION_DENIED")
-            raise DureToolError("PERMISSION_DENIED", "this tool needs the admin role")
+            raise DureError("INVALID_ARGUMENT", f"unknown argument {unknown[0]}", field=unknown[0])
+        rule = self._rules[tool.name]
+        action = arguments.get("action")
+        if isinstance(action, str):
+            rule = ACTION_RULES.get((tool.name, action), rule)
+        if not (rule.any_of & caller.scopes):
+            self._reject(caller, tool.name, "rejected_scope")
+        if rule.admin_only and caller.role != "admin":
+            self._reject(caller, tool.name, "rejected_role")
+
+    def _reject(self, caller: CallerPrincipal, tool: str, result: EntryRejection) -> NoReturn:
+        code, message = REJECTIONS[result]
+        self._audit.record_entry_rejection(caller, tool, result, code)
+        raise DureError(code, message)
+
+
+def _error_result(error: DureError) -> CallToolResult:
+    envelope = error.envelope()
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(envelope))], structured_content=envelope, is_error=True
+    )

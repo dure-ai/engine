@@ -1,8 +1,11 @@
-"""Token and principal lookup port (E02a).
+"""Token and principal lookup port.
 
-Read-only on purpose: the app role may only SELECT api_tokens and principals (12.2). Issuing and revoking
-tokens is the operator CLI's job (dure token issue/revoke, #4). Until the Postgres layer lands (E01), the
-in-memory store in infra/memory/tokens.py stands behind this port.
+Read-only on purpose: the app role may read api_tokens and principals, and of api_tokens it may change only
+last_used_at. Issuing and revoking tokens is the operator CLI's job, with the migration role.
+
+The bearer middleware calls this from async code. A store that blocks (a database driver) must run off the
+event loop, either behind anyio.to_thread or by making this port async; the in-memory test store does neither
+because it never blocks.
 """
 
 from __future__ import annotations
@@ -11,12 +14,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
-from dure_mem.domain.models import Role, TokenKind
+from dure_mem.domain.tokens import Role, TokenKind
 
 
 @dataclass(frozen=True)
 class TokenRecord:
-    """One api_tokens row. The plaintext token is never stored, only its SHA-256 hash (8.4)."""
+    """One api_tokens row. The plaintext token is never stored, only its SHA-256 digest."""
 
     token_id: str
     token_hash: bytes
@@ -24,7 +27,7 @@ class TokenRecord:
     principal_id: str
     kind: TokenKind
     scopes: frozenset[str]
-    expires_at: datetime | None  # None: the token does not expire (expiry policy is open decision 27)
+    expires_at: datetime | None  # None: the token does not expire
     revoked_at: datetime | None
 
 

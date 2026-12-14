@@ -12,7 +12,7 @@ classifiers = [
 ]
 dependencies = [
     "fastapi>=0.115",
-    "mcp>=2.3",
+    "mcp>=2.3,<3",
     "psycopg[binary]>=3.2",
 ]
 

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-from typing import Literal
+from dataclasses import dataclass, field
+from typing import ClassVar, Literal
 
 TokenKind = Literal["agent", "human"]
 Role = Literal["member", "reviewer", "admin"]
@@ -72,9 +73,21 @@ def grant_scopes(kind: TokenKind, role: Role, requested: frozenset[str] | None) 
     return requested
 
 
-def new_token() -> str:
-    return "dure_" + secrets.token_urlsafe(32)
+@dataclass(frozen=True)
+class IssuedToken:
+    """A new API token: the plaintext, shown once, and the digest that is stored. Both come from one
+    constructor, so the issuing side and the verifying side cannot hash a token differently."""
 
+    PREFIX: ClassVar[str] = "dure_"
+    plaintext: str = field(repr=False)  # never in reprs, so never in logs or tracebacks that print one
+    digest: bytes
 
-def hash_token(token: str) -> bytes:
-    return hashlib.sha256(token.encode()).digest()
+    @classmethod
+    def new(cls) -> IssuedToken:
+        plaintext = cls.PREFIX + secrets.token_urlsafe(32)
+        return cls(plaintext, cls.digest_of(plaintext))
+
+    @staticmethod
+    def digest_of(token: str) -> bytes:
+        """The key a bearer token is looked up by. The token holds 32 random bytes, so a bare SHA-256 is enough."""
+        return hashlib.sha256(token.encode()).digest()

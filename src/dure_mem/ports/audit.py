@@ -1,19 +1,27 @@
-"""Audit port for rejected tool calls (decision_audit_log). The Postgres writer runs as a short write_tx of its
-own after the rejection (12.2 section 11, 12.5) and comes with the storage layer (#5)."""
+"""Audit port for tool calls refused at the entry check (the decision_audit_log table).
+
+The database writer records the row in a short transaction of its own after the refusal, so the row stays
+even though the call itself changes nothing. Like the token store, it is called from async code; a writer
+that blocks must run off the event loop.
+"""
 
 from __future__ import annotations
 
 from typing import Literal, Protocol
 
 from dure_mem.domain.models import CallerPrincipal
+from dure_mem.errors import ErrorCode
 
 EntryRejection = Literal["rejected_scope", "rejected_role"]
+
+# A call refused at the entry has no target yet, so its row names no record.
+ENTRY_TARGET_KIND = "query"
+ENTRY_TARGET_ID = "-"
 
 
 class AuditPort(Protocol):
     def record_entry_rejection(
-        self, caller: CallerPrincipal, tool: str, result: EntryRejection, error_code: str
+        self, caller: CallerPrincipal, tool: str, result: EntryRejection, error_code: ErrorCode
     ) -> None:
-        """Record a call refused at the tool entry. It has no target id, so the row is target_kind='query',
-        target_id='-'."""
+        """Record a call refused at the tool entry, with target ENTRY_TARGET_KIND and ENTRY_TARGET_ID."""
         ...

@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 
 import psycopg
 from psycopg import conninfo
-
-from dure_mem.domain.models import TokenKind
 
 
 def redact_url(url: str) -> str:
@@ -64,23 +61,10 @@ class OperatorSettings:
 
 
 @dataclass(frozen=True)
-class TokenSettings:
-    """Lifetimes for newly issued tokens, by kind. None issues a token with no expiry.
-
-    The values are proposals, not design: v1.4 leaves expiry and rotation open (decision 27) and allows a null
-    expires_at. Verification does not read these; it checks the expires_at stored on each token.
-    """
-
-    agent_ttl: timedelta | None = timedelta(days=30)
-    human_ttl: timedelta | None = timedelta(days=90)
-
-    def expires_at(self, kind: TokenKind, issued_at: datetime) -> datetime | None:
-        ttl = {"agent": self.agent_ttl, "human": self.human_ttl}[kind]
-        return None if ttl is None else issued_at + ttl
-
-
-@dataclass(frozen=True)
 class ServerSettings:
-    """Where the HTTP server listens. Loopback by default; team deployment (#25) sets the host explicitly."""
+    """host: the address the server is meant to be reached at. The MCP app uses it for its Host header check:
+    for a loopback address it accepts only loopback Host headers (DNS rebinding protection), and for any other
+    address it does no Host check. This package has no command that starts a server; whatever starts one
+    binds to the same host."""
 
     host: str = "127.0.0.1"

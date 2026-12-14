@@ -1,6 +1,6 @@
-"""FastAPI host app with the MCP Streamable HTTP app mounted under it (11.1).
+"""FastAPI host app that serves the MCP Streamable HTTP route next to its own routes.
 
-The bearer middleware wraps the whole host, so MCP routes and REST routes pass the same token verifier.
+The bearer middleware wraps the whole host, so the MCP route and REST routes pass the same token verifier.
 Only /healthz is public.
 """
 
@@ -10,23 +10,19 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from mcp.server.mcpserver import MCPServer
 
 from dure_mem.adapters.mcp.auth import BearerAuthMiddleware, TokenVerifier
 from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.config import ServerSettings
-from dure_mem.ports.audit import AuditPort
 
 PUBLIC_PATHS = frozenset({"/healthz"})
 MCP_PATH = "/mcp"
 
 
-def create_mcp(audit: AuditPort) -> DureMCPServer:
-    return DureMCPServer(audit)
-
-
-def create_app(verifier: TokenVerifier, mcp: MCPServer, settings: ServerSettings | None = None) -> FastAPI:
-    settings = settings or ServerSettings()
+def create_app(verifier: TokenVerifier, mcp: DureMCPServer, settings: ServerSettings | None = None) -> FastAPI:
+    """mcp is a DureMCPServer, not any MCPServer: the scope, role and argument checks live in its call_tool."""
+    if settings is None:
+        settings = ServerSettings()
     mcp_app = mcp.streamable_http_app(
         streamable_http_path=MCP_PATH, stateless_http=True, json_response=True, host=settings.host
     )
@@ -36,7 +32,7 @@ def create_app(verifier: TokenVerifier, mcp: MCPServer, settings: ServerSettings
         async with mcp.session_manager.run():
             yield
 
-    # No docs or schema pages: they would be unauthenticated.
+    # No docs or schema pages: the service is called through MCP, and these pages would only list the routes.
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
     @app.get("/healthz")
@@ -44,8 +40,10 @@ def create_app(verifier: TokenVerifier, mcp: MCPServer, settings: ServerSettings
         return {"status": "ok"}
 
     # Take the MCP route itself rather than mounting the MCP app: a root mount would shadow REST routes added
-    # later, and a /mcp prefix mount answers POST /mcp with a redirect. The MCP app has no middleware of its own.
-    assert not mcp_app.user_middleware
+    # later, and a /mcp prefix mount answers POST /mcp with a redirect. Copying only the routes drops any
+    # middleware the SDK app carries, so refuse to start if it has some.
+    if mcp_app.user_middleware:
+        raise RuntimeError("the MCP app has middleware of its own, which copying its routes would drop")
     app.router.routes.extend(mcp_app.routes)
     app.add_middleware(BearerAuthMiddleware, verifier=verifier, public_paths=PUBLIC_PATHS)
     return app

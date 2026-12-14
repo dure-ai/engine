@@ -5,9 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from dure_mem.domain.tokens import Role, TokenKind
+
 ScopeType = Literal["personal", "team", "org"]
-Role = Literal["member", "reviewer", "admin"]
-TokenKind = Literal["agent", "human"]
 
 
 @dataclass(frozen=True)
@@ -19,10 +19,10 @@ class ScopeRef:
 
 @dataclass(frozen=True)
 class CallerPrincipal:
-    """Built only by token verification (adapters/mcp/auth.py), never from tool input (11.4).
+    """Built only by token verification (adapters/mcp/auth.py), never from tool input.
 
     org_id and principal_id come from the token row; team_id and role from the server's principals registry.
-    Scope checks finish at the adapters/mcp entry; the storage layer looks only at org, team, principal and role.
+    Scope checks finish at the tool entry check; the storage layer looks only at org, team, principal and role.
     """
 
     org_id: str
