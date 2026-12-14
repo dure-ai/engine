@@ -4,6 +4,7 @@ import errno
 import hmac
 import http.client
 import http.server
+import io
 import json
 import logging
 import math
@@ -15,6 +16,7 @@ from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from email.message import Message
 from typing import Any
 
 import pytest
@@ -28,14 +30,15 @@ from dure_mem.infra.upstage.llm_client import (
     JUDGE_SCHEMA,
     PRICES,
     HttpResponse,
-    LedgerRow,
     PriceBand,
     SolarLlm,
     Usage,
     cost_usd,
     price_at,
     retry_wait_seconds,
+    urllib_transport,
 )
+from dure_mem.ports.ledger import LedgerRow
 from dure_mem.ports.llm import (
     Condition,
     ExistingKnowledgeBrief,
@@ -49,7 +52,7 @@ NOW = datetime(2026, 12, 12, 3, 0, tzinfo=UTC)
 CANDIDATE = ExtractedClaimDraft("Deploys freeze on Fridays", "Deploys freeze on Fridays", ())
 EXISTING = [ExistingKnowledgeBrief(7, "Deploys freeze on Thursdays", "Deploys freeze on Thursdays", ())]
 DEFAULT_USAGE: Mapping[str, Any] = {"prompt_tokens": 1000, "completion_tokens": 200}
-NO_CAP_WARNING = "No LLM budget cap is set (DURE_LLM_BUDGET_USD): LLM calls have no cost cap (development only)"
+NO_CAP_WARNING = "No LLM budget cap is set: LLM calls have no cost cap (development only)"
 HMAC_KEY = b"test-hmac-key"
 
 
@@ -213,14 +216,26 @@ def test_extract_request_carries_the_previous_text_when_given():
     assert json.loads(user) == {"previous_text": "Deploys freeze on Thursdays.", "text": "Deploys freeze on Fridays."}
 
 
-def test_extract_prompt_asks_for_the_claims_the_new_text_removed():
-    """The gate can judge a claim deleted only if extraction returns it, quoted from previous_text."""
+def extract_system_prompt() -> str:
     script = Script(ok({"claims": [], "unclaimed_sentences": []}))
     llm, _, _ = client(script)
     llm.extract_claims("Deploys freeze on Fridays.", previous_text="Deploys freeze on Thursdays.", scope=SCOPE)
-    system = script.sent[0].body["messages"][0]["content"]
-    assert "also extract each claim that previous_text states and the text no longer states" in system
-    assert "copy quote_text and every condition's quote_text from previous_text" in system
+    return script.sent[0].body["messages"][0]["content"]
+
+
+def test_extract_prompt_asks_for_the_claims_the_new_text_removed():
+    """The gate can judge a claim deleted only if extraction returns it."""
+    assert "the text no longer states" in extract_system_prompt()
+
+
+def test_extract_prompt_quotes_a_removed_claim_from_previous_text():
+    """A removed claim's quote is not in the new text, so the gate looks for it in previous_text."""
+    assert "or from previous_text for a removed claim" in extract_system_prompt()
+
+
+def test_extract_prompt_does_not_also_return_a_changed_claim_as_removed():
+    """A changed claim returned twice could be judged deleted although a new value replaced it."""
+    assert "not also as removed" in extract_system_prompt()
 
 
 @pytest.mark.parametrize("schema", [EXTRACT_SCHEMA, JUDGE_SCHEMA], ids=["extract", "judge"])
@@ -512,8 +527,13 @@ def test_a_non_200_body_is_logged_but_not_put_in_the_error(caplog: pytest.LogCap
 
 @pytest.mark.parametrize(
     "failure",
-    [TimeoutError(), ConnectionResetError(), http.client.IncompleteRead(b"{")],
-    ids=["timeout", "reset", "incomplete-read"],
+    [
+        TimeoutError(),
+        ConnectionResetError(),
+        http.client.IncompleteRead(b"{"),
+        urllib.error.HTTPError("https://api.upstage.ai/v1/chat/completions", 502, "Bad Gateway", Message(), None),
+    ],
+    ids=["timeout", "reset", "incomplete-read", "http-error"],
 )
 def test_a_request_lost_after_sending_records_an_estimate(failure: Exception):
     llm, rows, _ = client(Script(failure))
@@ -780,6 +800,13 @@ def test_content_that_is_not_json_is_an_invalid_response():
     assert e.value.reason == "invalid_response"
 
 
+def test_content_that_is_json_but_not_an_object_is_an_invalid_response():
+    llm, _, _ = client(Script(ok(None, raw_content="[]")))
+    with pytest.raises(LlmUnavailableError) as e:
+        llm.extract_claims("x", previous_text=None, scope=SCOPE)
+    assert str(e.value) == "invalid_response: content is not a JSON object"
+
+
 # Fake
 
 
@@ -801,6 +828,27 @@ def test_fake_fails_with_a_new_error_each_time():
         errors.append(e.value)
     assert errors[0] is not errors[1]
     assert errors[1].reason == "llm_rate_limited"
+
+
+# The urllib transport
+
+
+def test_the_urllib_transport_closes_an_error_response(monkeypatch: pytest.MonkeyPatch):
+    """An HTTPError holds the response's socket. The test keeps the error alive, so only an explicit close
+    (not garbage collection) closes the body."""
+    body = io.BytesIO(b'{"error": "unavailable"}')
+    raised: list[urllib.error.HTTPError] = []
+
+    class FailingOpener:
+        def open(self, req: object, timeout: float) -> object:
+            error = urllib.error.HTTPError("https://api.upstage.ai/v1", 503, "Service Unavailable", Message(), body)
+            raised.append(error)
+            raise error
+
+    monkeypatch.setattr(llm_client, "_OPENER", FailingOpener())
+    resp = urllib_transport("https://api.upstage.ai/v1/chat/completions", {}, b"{}", 5.0)
+    assert resp == HttpResponse(503, {}, b'{"error": "unavailable"}')
+    assert body.closed
 
 
 # Redirects, against local servers
@@ -891,8 +939,9 @@ class Gate:
         return ok(judge())
 
 
-def reservation_of_one_call() -> float:
-    """What one judge call with a five-letter org as its candidate reserves while it is in flight."""
+def reservation_of_one_call(org: str) -> float:
+    """What one judge call reserves while it is in flight. The reservation depends on the request's length, and
+    start_calls sends the org as the candidate, so pass an org of the same length as the calls it is compared with."""
     reserved: list[float] = []
     probe: SolarLlm
 
@@ -901,7 +950,7 @@ def reservation_of_one_call() -> float:
         return ok(judge())
 
     probe = SolarLlm("k", budget_usd=None, prompt_hmac=lambda b: b"", transport=measuring, clock=lambda: NOW)
-    _ = probe.compare_claim(ExtractedClaimDraft("org-1", "org-1", ()), EXISTING, scope=SCOPE)
+    _ = probe.compare_claim(ExtractedClaimDraft(org, org, ()), EXISTING, scope=SCOPE)
     (one_call,) = reserved
     return one_call
 
@@ -931,7 +980,7 @@ def test_calls_per_org_are_limited_and_other_orgs_are_not_held_up():
 
 def test_a_call_waiting_for_its_org_slot_holds_no_reservation():
     """Room for two reservations: org-a's queued call must not take the second one from org-b."""
-    one_call = reservation_of_one_call()
+    one_call = reservation_of_one_call("org-a")
     gate = Gate()
     llm = SolarLlm(
         "k",
@@ -954,7 +1003,7 @@ def test_a_call_waiting_for_its_org_slot_holds_no_reservation():
 
 def test_budget_counts_calls_still_in_flight():
     """Two concurrent calls that fit the budget one at a time but not together: the second is refused unsent."""
-    one_call = reservation_of_one_call()
+    one_call = reservation_of_one_call("org-1")
     gate = Gate()
     llm = SolarLlm("k", budget_usd=one_call * 1.5, prompt_hmac=lambda b: b"", transport=gate, clock=lambda: NOW)
     futures = start_calls(llm, ["org-1", "org-2"])
