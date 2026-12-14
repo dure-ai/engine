@@ -173,7 +173,7 @@ def test_judge_request_uses_alias_strict_schema_and_no_logprobs_or_reasoning_eff
     rf = sent.body["response_format"]
     assert rf["type"] == "json_schema"
     assert rf["json_schema"]["strict"] is True
-    assert rf["json_schema"]["name"] == "judge_v2"
+    assert rf["json_schema"]["name"] == "judge_v3"
 
 
 def test_judge_request_sends_the_judge_prompt_with_candidate_and_existing():
@@ -233,6 +233,11 @@ def test_extract_prompt_quotes_a_removed_claim_from_previous_text():
     assert "or from previous_text for a removed claim" in extract_system_prompt()
 
 
+def test_extract_prompt_phrases_a_removed_claim_as_no_longer_applying():
+    """Phrased as its opposite, a removed claim reads as a contradiction, and the gate drops anything not deleted."""
+    assert "the earlier claim no longer applies, not that its opposite now holds" in extract_system_prompt()
+
+
 def test_extract_prompt_does_not_also_return_a_changed_claim_as_removed():
     """A changed claim returned twice could be judged deleted although a new value replaced it."""
     assert "not also as removed" in extract_system_prompt()
@@ -241,6 +246,18 @@ def test_extract_prompt_does_not_also_return_a_changed_claim_as_removed():
 @pytest.mark.parametrize("schema", [EXTRACT_SCHEMA, JUDGE_SCHEMA], ids=["extract", "judge"])
 def test_schemas_follow_strict_mode_rules(schema: Mapping[str, Any]):
     assert_strict(schema)
+
+
+def judge_system_prompt() -> str:
+    script = Script(ok(judge()))
+    llm, _, _ = client(script)
+    llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    return script.sent[0].body["messages"][0]["content"]
+
+
+def test_judge_prompt_answers_deleted_for_a_claim_that_no_longer_applies():
+    """The gate keeps a candidate quoted only from previous_text when the verdict is deleted."""
+    assert "no longer applies is deleted, not contradict" in judge_system_prompt()
 
 
 def test_judge_schema_lists_every_verdict():
@@ -264,7 +281,7 @@ def test_judge_schema_lists_every_rationale_code():
 def test_meta_records_the_returned_model_id_with_the_prompt_id():
     llm, _, _ = client(Script(ok(judge(), model="solar-mini-4-5-999999")))
     _, meta = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
-    assert meta.model_version == "solar-mini-4-5-999999@judge-v2"
+    assert meta.model_version == "solar-mini-4-5-999999@judge-v3"
 
 
 def test_a_returned_model_id_other_than_the_pinned_one_is_logged_once(caplog: pytest.LogCaptureFixture):
@@ -280,7 +297,7 @@ def test_a_returned_model_id_other_than_the_pinned_one_is_logged_once(caplog: py
 def test_meta_falls_back_to_the_configured_pinned_id_when_the_response_has_no_model():
     llm, _, _ = client(Script(ok(judge(), model=None)))
     _, meta = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
-    assert meta.model_version == "solar-mini-4-5-261203@judge-v2"
+    assert meta.model_version == "solar-mini-4-5-261203@judge-v3"
 
 
 # Budget
