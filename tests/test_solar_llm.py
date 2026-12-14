@@ -24,8 +24,10 @@ from dure_mem.infra.upstage.llm_client import (
     EXTRACT_SCHEMA,
     JUDGE_SCHEMA,
     PRICES,
+    BudgetGuard,
     HttpResponse,
     LedgerRow,
+    Reservation,
     SolarLlm,
     Usage,
     cost_usd,
@@ -951,3 +953,17 @@ def test_a_call_counts_once_while_its_ledger_row_is_written():
     assert len(rows) == 2
     assert llm.spent_usd == pytest.approx(2 * actual)
     assert llm.reserved_usd == 0
+
+
+def test_a_reservation_settles_once():
+    guard = BudgetGuard(None)
+    with guard.reserve(1.0) as held:
+        guard.settle(held, 0.5)
+        with pytest.raises(RuntimeError):
+            guard.settle(held, 0.5)
+    assert (guard.spent_usd, guard.reserved_usd) == (0.5, 0)
+
+
+def test_a_reservation_cannot_be_created_already_settled():
+    with pytest.raises(TypeError):
+        Reservation(1.0, settled=True)  # pyright: ignore[reportCallIssue]

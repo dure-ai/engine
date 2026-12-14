@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from email.message import Message
 from typing import Any, Literal, Protocol, Self, cast, get_args, override
@@ -231,6 +231,14 @@ def cost_usd(band: PriceBand, usage: Usage) -> float:
     ) / 1_000_000
 
 
+@dataclass
+class Reservation:
+    """One call's hold on the budget. BudgetGuard.settle() swaps it for the actual cost; otherwise exit releases it."""
+
+    estimate_usd: float
+    settled: bool = field(default=False, init=False)
+
+
 class BudgetGuard:
     """Keeps spent plus in-flight reservations within the cap. One instance per process; nothing is persisted."""
 
@@ -284,12 +292,6 @@ class BudgetGuard:
             held.settled = True
             self._reserved -= held.estimate_usd
             self._spent += actual_usd
-
-
-@dataclass
-class Reservation:
-    estimate_usd: float
-    settled: bool = False
 
 
 @dataclass(frozen=True)
