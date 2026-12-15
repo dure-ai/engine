@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import secrets
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -16,6 +16,7 @@ import psycopg
 from psycopg.pq import TransactionStatus
 from psycopg.rows import kwargs_row
 
+from dure_mem.domain.principals import NAME, SEED_ACTOR, Registration
 from dure_mem.domain.tokens import (
     DEFAULT_ADMIN_SCOPES,
     IssuedToken,
@@ -36,8 +37,8 @@ class NotRegisteredError(OperatorError):
 
 
 class AlreadyRegisteredError(OperatorError):
-    def __init__(self, principal_id: str, org_id: str) -> None:
-        super().__init__(f"principal {principal_id} is already registered in org {org_id}; change its role instead")
+    def __init__(self, principal_ids: Sequence[str], org_id: str) -> None:
+        super().__init__(f"already registered in org {org_id}: {', '.join(principal_ids)}")
 
 
 class UnknownOrgError(OperatorError):
@@ -65,15 +66,6 @@ class OrgBusyError(Exception):
         )
 
 
-@dataclass(frozen=True)
-class Member:
-    """A principal the seed creates besides the first admin, with its own team and role."""
-
-    principal_id: str
-    team_id: str
-    role: Role
-
-
 # A principal table: principal id -> (team id, role).
 Principals = Mapping[str, tuple[str, Role]]
 
@@ -81,23 +73,25 @@ Principals = Mapping[str, tuple[str, Role]]
 @dataclass(frozen=True)
 class OrgSeed:
     """The principals seed-org creates: one first admin and the other members. The first admin's role is
-    always admin, and no principal id appears twice."""
+    always admin, every id is usable (Registration), and no principal id appears twice."""
 
     admin_id: str
     admin_team: str
-    members: tuple[Member, ...] = ()
+    members: tuple[Registration, ...] = ()
 
     def __post_init__(self) -> None:
-        counts = Counter([self.admin_id, *(member.principal_id for member in self.members)])
+        counts = Counter(registration.principal_id for registration in self.registrations)
         repeated = sorted(principal_id for principal_id, count in counts.items() if count > 1)
         if repeated:
             raise OperatorError(f"principal ids listed twice: {', '.join(repeated)}")
 
     @property
+    def registrations(self) -> tuple[Registration, ...]:
+        return (Registration(self.admin_id, self.admin_team, "admin"), *self.members)
+
+    @property
     def principals(self) -> Principals:
-        wanted: dict[str, tuple[str, Role]] = {self.admin_id: (self.admin_team, "admin")}
-        wanted.update((member.principal_id, (member.team_id, member.role)) for member in self.members)
-        return MappingProxyType(wanted)
+        return MappingProxyType({r.principal_id: (r.team_id, r.role) for r in self.registrations})
 
     def matches(self, current: Principals) -> bool:
         """A rerun is the same seed when the org's principal table is exactly this one. Which admin was named
@@ -156,10 +150,6 @@ class TokenRow:
 
 Conn = psycopg.Connection[Any]
 
-# The audit columns name a principal for a person's decision. Rows the seed writes name the seed instead, so
-# the trail never shows the seed as a human decision.
-SEED_ACTOR = "seed"
-
 # The one definition of an active token: not revoked and not expired, by the database's clock.
 _ACTIVE = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())"
 _TOKEN_COLUMNS = (
@@ -197,18 +187,24 @@ class _OrgPrincipals:
             raise NotRegisteredError(principal_id, self.org_id)
         return row[0]
 
-    def add(self, principals: Principals) -> None:
-        for principal_id, (team_id, role) in principals.items():
-            self.register(principal_id, team_id, role)
-
-    def register(self, principal_id: str, team_id: str, role: Role) -> None:
-        row = self.conn.execute(
-            "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES (%s, %s, %s, %s)"
+    def register(self, registrations: Sequence[Registration]) -> None:
+        """Insert every registration in one statement, or raise AlreadyRegisteredError naming the ids that are
+        already in the org. The caller's transaction then rolls back the rows this statement did insert."""
+        rows = self.conn.execute(
+            "INSERT INTO principals (org_id, principal_id, team_id, role)"
+            " SELECT %s, * FROM unnest(%s::text[], %s::text[], %s::text[])"
             " ON CONFLICT (org_id, principal_id) DO NOTHING RETURNING principal_id",
-            (self.org_id, principal_id, team_id, role),
-        ).fetchone()
-        if row is None:
-            raise AlreadyRegisteredError(principal_id, self.org_id)
+            (
+                self.org_id,
+                [r.principal_id for r in registrations],
+                [r.team_id for r in registrations],
+                [r.role for r in registrations],
+            ),
+        ).fetchall()
+        inserted = {principal_id for (principal_id,) in rows}
+        existing = sorted(r.principal_id for r in registrations if r.principal_id not in inserted)
+        if existing:
+            raise AlreadyRegisteredError(existing, self.org_id)
 
     def change_role(self, principal_id: str, role: Role) -> None:
         row = self.conn.execute(
@@ -315,6 +311,9 @@ class OrgOperator:
     conn: Conn
     org_id: str
 
+    def __post_init__(self) -> None:
+        NAME.check(self.org_id)
+
     def seed(self, seed: OrgSeed) -> str | None:
         """Create the org from the seed and issue the first admin's human token. Returns None, and issues no
         token, when the org is already seeded with exactly this principal table. Raises OperatorError when the
@@ -326,7 +325,7 @@ class OrgOperator:
                 return None
             if seeded or current:
                 raise OperatorError(f"org {self.org_id} already exists and is not exactly this seed")
-            self._principals.add(seed.principals)
+            self._principals.register(seed.registrations)
             self._setup.create_init_release()
             self._setup.create_org_policy()
             return self._tokens.issue(seed.admin_id, "human", DEFAULT_ADMIN_SCOPES)
@@ -345,12 +344,12 @@ class OrgOperator:
         with self._locked():
             self._tokens.revoke(token_id)
 
-    def add_principal(self, principal_id: str, team_id: str, role: Role) -> None:
+    def add_principal(self, registration: Registration) -> None:
         """Register a principal in an org that seed has created. It issues no token. Raises OperatorError when the
         org is not seeded or the principal is already registered; a role change goes through set_role."""
         with self._locked():
             self._setup.require_seeded()
-            self._principals.register(principal_id, team_id, role)
+            self._principals.register((registration,))
 
     def set_role(self, principal_id: str, role: Role) -> tuple[TokenRow, ...]:
         """Change a principal's role and return its active tokens that carry scopes above the new role's cap.
