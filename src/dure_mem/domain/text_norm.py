@@ -1,4 +1,5 @@
-"""Text rules that fix the bytes the engine hashes: NFC text, RFC 8785 canonical JSON and diff_hash.
+"""Text rules that fix the bytes the engine hashes: NFC text, the form quotes are compared in, the content and
+quote digests, RFC 8785 canonical JSON and diff_hash.
 
 NFC follows the Unicode data of the running Python. Two runtimes give the same bytes for text whose code points
 both of them have assigned; a code point that only the newer one knows can come out differently.
@@ -16,12 +17,18 @@ import json
 import math
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
+from types import MappingProxyType
 from typing import cast
 
 type JsonValue = None | bool | int | float | str | Sequence[JsonValue] | Mapping[str, JsonValue]
 
 _DIFF_HASH_PREFIX = "hmac-sha256:"
 _SHA256_BYTES = 32
+
+# The 25 code points of the Unicode White_Space property, written out. str.isspace, str.split() and \s also match
+# U+001C to U+001F, and a form that is hashed must not follow what the running Python happens to call a space.
+_WHITE_SPACE = (*range(0x09, 0x0E), 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000)
+_AS_SPACE = MappingProxyType(dict.fromkeys(_WHITE_SPACE, " "))
 
 
 class SurrogateError(ValueError):
@@ -43,6 +50,29 @@ def _encodable(text: str) -> str:
 def nfc(text: str) -> str:
     """The NFC form of text, so a composed and a decomposed spelling of the same Hangul compare equal."""
     return unicodedata.normalize("NFC", _encodable(text))
+
+
+def fold_whitespace(text: str) -> str:
+    """text in NFC with each run of whitespace as one space and none at either end.
+
+    A quote that quote_span found in a text is still in that text after both are folded, and it stays there when
+    a run of whitespace in the text is replaced by another run. So a change of line breaks or indentation alone
+    never makes a quote look lost.
+    """
+    return " ".join(part for part in nfc(text).translate(_AS_SPACE).split(" ") if part)
+
+
+def quote_norm(quote: str) -> str:
+    """The form in which quotes are compared and hashed: fold_whitespace(quote), and never empty.
+
+    Suppression, the same-quote shortcut and the quote-loss check all use this form, so they cannot disagree.
+    Markdown symbols, case and width are kept: removing a symbol would make `1~3` and `13` the same quote.
+    """
+    folded = fold_whitespace(quote)
+    if not folded:
+        # Every blank quote would get one digest, so suppressing one of them would suppress them all.
+        raise ValueError("the quote is empty after normalization")
+    return folded
 
 
 def jcs(value: JsonValue) -> bytes:
@@ -125,15 +155,33 @@ def _number(value: float) -> str:
     return body if number > 0 else "-" + body
 
 
+def _keyed_hash(key: bytes, data: bytes) -> bytes:
+    if not key:
+        # An empty key still gives a digest, but anyone can compute it, so it is no longer a keyed hash.
+        raise ValueError("the HMAC key is empty")
+    return hmac.new(key, data, "sha256").digest()
+
+
+def content_hmac(key: bytes, text: str) -> bytes:
+    """The 32 bytes that stand for a record's text in the log: HMAC-SHA256 over its NFC form in UTF-8.
+
+    A composed and a decomposed copy of one document get the same digest, so the second is a duplicate of the
+    first and a tombstone for one stops the other. Whitespace is not folded: a reformatted document is new text.
+    """
+    return _keyed_hash(key, nfc(text).encode())
+
+
+def quote_norm_hmac(key: bytes, quote: str) -> bytes:
+    """The 32 bytes a quote is suppressed by: HMAC-SHA256 over quote_norm(quote) in UTF-8."""
+    return _keyed_hash(key, quote_norm(quote).encode())
+
+
 def diff_hmac(key: bytes, payload: JsonValue) -> bytes:
     """The 32 bytes stored with a change set: HMAC-SHA256 over the canonical JSON of payload, with every string in NFC.
 
     The caller builds the payload and orders its arrays; this function fixes only what is the same for any payload.
     """
-    if not key:
-        # An empty key still gives a digest, but anyone can compute it, so it is no longer a keyed hash.
-        raise ValueError("the diff HMAC key is empty")
-    return hmac.new(key, _canonical(payload, nfc).encode(), "sha256").digest()
+    return _keyed_hash(key, _canonical(payload, nfc).encode())
 
 
 def diff_hash_text(digest: bytes) -> str:
