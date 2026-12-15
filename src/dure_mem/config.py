@@ -104,6 +104,16 @@ LLM_KEY_ENV = "UPSTAGE_API_KEY"
 LLM_BUDGET_ENV = "DURE_LLM_BUDGET_USD"
 
 
+def llm_api_key_problem(api_key: str) -> str | None:
+    """Why the key cannot be sent as a header, or None. http.client rejects such a key only when the request is sent,
+    and its message prints the whole header, so both LlmSettings and SolarLlm check it up front."""
+    if not api_key:
+        return "is empty"
+    if not api_key.isascii() or not api_key.isprintable() or " " in api_key:
+        return "has whitespace, control or non-ASCII characters"
+    return None
+
+
 @dataclass(frozen=True)
 class LlmSettings:
     """The Upstage API key and the cost cap in USD. No cap (None) is for development only."""
@@ -112,8 +122,8 @@ class LlmSettings:
     budget_usd: float | None
 
     def __post_init__(self) -> None:
-        if not self.api_key:
-            raise ValueError(f"the LLM API key is empty: set {LLM_KEY_ENV}")
+        if problem := llm_api_key_problem(self.api_key):
+            raise ValueError(f"the LLM API key {problem}: check {LLM_KEY_ENV}")
         if self.budget_usd is not None and not (math.isfinite(self.budget_usd) and self.budget_usd >= 0):
             raise ValueError(f"{LLM_BUDGET_ENV} must be a finite number >= 0, got {self.budget_usd!r}")
 

@@ -6,7 +6,12 @@ import logging
 
 import pytest
 
-from dure_mem.config import DbSettings, LlmSettings, OperatorSettings
+from dure_mem.config import (
+    DbSettings,
+    LlmSettings,
+    OperatorSettings,
+    llm_api_key_problem,
+)
 
 
 def test_settings_refuse_an_empty_url() -> None:
@@ -87,6 +92,16 @@ def test_llm_from_env_names_a_missing_key(llm_env: pytest.MonkeyPatch, value: st
         llm_env.setenv("UPSTAGE_API_KEY", value)
     with pytest.raises(ValueError, match="UPSTAGE_API_KEY"):
         LlmSettings.from_env()
+
+
+@pytest.mark.parametrize("key", ["abc def", "abc\tdef", "ключ", "abc\x00"], ids=["space", "tab", "non-ascii", "control"])
+def test_llm_settings_refuse_a_key_that_cannot_be_sent_and_name_the_variable(key: str) -> None:
+    with pytest.raises(ValueError, match="UPSTAGE_API_KEY"):
+        LlmSettings(api_key=key, budget_usd=None)
+
+
+def test_llm_api_key_problem_accepts_a_printable_ascii_key() -> None:
+    assert llm_api_key_problem("up_abc-123.XYZ") is None
 
 
 def test_llm_from_env_strips_a_trailing_newline_from_the_key(llm_env: pytest.MonkeyPatch) -> None:

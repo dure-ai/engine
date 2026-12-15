@@ -5,6 +5,8 @@ row per call. The limits and the budget are per SolarLlm instance and live in pr
 own, and a restart counts the budget from zero again.
 Not owned here: writing llm_usage_ledger to Postgres (the injected `ledger` sink does that)
 and moving a record to judging_pending (the pipeline does that on LlmUnavailableError).
+A sink that raises is logged with the row (without its prompt HMAC) and the exception's class name, and the call
+still returns its answer or raises its LlmUnavailableError: the call is paid and already counted in the budget.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from datetime import UTC, datetime
 from email.message import Message
 from typing import Any, Literal, Protocol, Self, cast, get_args, override
 
+from dure_mem.config import llm_api_key_problem
 from dure_mem.domain.models import ScopeRef, ScopeType
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.ports.llm import (
@@ -386,9 +389,8 @@ def _quote(value: object) -> str:
 
 
 def _check_api_key(api_key: str) -> None:
-    # http.client rejects such a key only when the request is sent, and its message prints the whole header.
-    if not api_key or not api_key.isascii() or not api_key.isprintable() or " " in api_key:
-        raise ValueError("API key is empty or has whitespace, control or non-ASCII characters")
+    if problem := llm_api_key_problem(api_key):
+        raise ValueError(f"API key {problem}")
 
 
 class _SentAndLost(Exception):
@@ -416,11 +418,15 @@ class SolarLlm:
         sleep: Callable[[float], None] = time.sleep,
         timeout: float = 60.0,
         max_concurrent_per_org: int = 4,
-        max_concurrent: int = 8,
+        max_concurrent_per_key: int = 8,
     ) -> None:
         _check_api_key(api_key)
-        if max_concurrent < 1:
-            raise ValueError(f"max_concurrent must be at least 1, got {max_concurrent}")
+        for name, limit in (
+            ("max_concurrent_per_org", max_concurrent_per_org),
+            ("max_concurrent_per_key", max_concurrent_per_key),
+        ):
+            if limit < 1:
+                raise ValueError(f"{name} must be at least 1, got {limit}")
         now = clock()
         if now.tzinfo is None:
             raise ValueError("clock must return a timezone-aware datetime")
@@ -440,7 +446,7 @@ class SolarLlm:
         self._lock = threading.Lock()
         self._org_slots: dict[str, threading.BoundedSemaphore] = {}
         # The provider's rate limit is per API key, so this caps all orgs together; the org slot keeps it fair.
-        self._key_slots = threading.BoundedSemaphore(max_concurrent)
+        self._key_slot = threading.BoundedSemaphore(max_concurrent_per_key)
         self._warned_model_ids: set[str] = set()
 
     @property
@@ -515,6 +521,8 @@ class SolarLlm:
         }
         payload = json.dumps(body, ensure_ascii=False)
         payload_bytes = payload.encode()
+        # Hashed before anything is sent, so a failing hash costs nothing and the sink is all that can raise below.
+        prompt_hmac = self._prompt_hmac(payload_bytes)
         band = price_at(self._clock())
         worst = Usage.estimated(payload, self._max_tokens)
 
@@ -535,21 +543,23 @@ class SolarLlm:
                 estimated_usd=usd,
                 usd_is_estimate=usage.is_estimate,
                 price_table_id=band.id,
-                prompt_hmac=self._prompt_hmac(payload_bytes),
+                prompt_hmac=prompt_hmac,
             )
             try:
                 self._ledger(row)
-            except Exception:
+            except Exception as e:  # noqa: BLE001 - any sink failure; only its class name is logged
                 # The call is paid and already counted in the budget. Raising would drop a paid answer, invite a
                 # second paid retry, and replace LlmUnavailableError, the one failure the port promises.
-                log.exception("LLM ledger write failed: %s", replace(row, prompt_hmac=b""))
+                # Only the class name is logged: a database error can repeat the failing row, HMAC included.
+                log.error("LLM ledger write failed: %s (%s)", replace(row, prompt_hmac=b""), type(e).__name__)
             return LlmCallMeta(
                 f"{model_id}@{prompt.id}", usage.input_tokens, usage.output_tokens, usage.cached_tokens, usd
             )
 
-        # The slots come before the reservation: a call queued behind its own org's 429s, or waiting for a free key
-        # slot, holds no reservation that could push another call over the cap.
-        with self._org_slot(scope.org_id), self._key_slots, self._budget.reserve(cost_usd(band, worst)) as held:
+        # The org slot comes first: a call waiting for its own org's slot holds no key slot, so one org's queue cannot
+        # take the key slots from the others. The slots come before the reservation: a call queued behind its own
+        # org's 429s, or waiting for a free key slot, holds no reservation that could push another call over the cap.
+        with self._org_slot(scope.org_id), self._key_slot, self._budget.reserve(cost_usd(band, worst)) as held:
             try:
                 resp = self._send(payload_bytes)
             except _SentAndLost as e:
