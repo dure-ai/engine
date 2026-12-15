@@ -142,6 +142,7 @@ COMMANDS: dict[str, Callable[[operator.OrgOperator], object]] = {
     "token-list": lambda op: op.list_tokens(),
     "token-revoke": lambda op: op.revoke_token("tok_any"),
     "set-role": lambda op: op.set_role("bob", "reviewer"),
+    "principal-add": lambda op: op.add_principal("carol", "core", "member"),
 }
 
 
@@ -562,6 +563,71 @@ def test_set_role_lists_the_active_tokens_over_the_new_cap(db: DbUnderTest, caps
     assert within not in out
 
 
+# --- principal add ----------------------------------------------------------------------------------------
+
+ADD_CAROL = ("principal", "add", "--org", "acme", "--principal", "carol", "--team", "web", "--role", "reviewer")
+
+
+def test_principal_add_registers_a_principal_without_a_token(db: DbUnderTest, capsys) -> None:
+    run(capsys, *SEED)
+    tokens = query(db, "SELECT * FROM api_tokens ORDER BY token_id")
+    code, out, _ = run(capsys, *ADD_CAROL)
+    assert code == 0
+    assert out == (
+        "added carol to org acme on team web as reviewer; no token was issued.\n"
+        "Use `dure token issue` to give carol a token.\n"
+    )
+    assert query(db, "SELECT principal_id, team_id, role FROM principals ORDER BY principal_id") == [
+        ("ada", "core", "admin"),
+        ("bob", "core", "member"),
+        ("carol", "web", "reviewer"),
+    ]
+    assert query(db, "SELECT * FROM api_tokens ORDER BY token_id") == tokens
+
+
+def test_added_principal_gets_tokens_within_its_role_cap(db: DbUnderTest, capsys) -> None:
+    run(capsys, *SEED)
+    run(capsys, *ADD_CAROL)
+    token = issue(capsys, "carol")
+    assert issued_scopes(db, token) == {
+        "memory:read",
+        "memory:write:personal",
+        "memory:write:team",
+        "memory:decide",
+        "memory:retract",
+    }
+
+
+def test_principal_add_refuses_an_unknown_org(db: DbUnderTest, capsys) -> None:
+    code, out, err = run(capsys, *ADD_CAROL)
+    assert code == 1
+    assert err == "dure: org acme does not exist\n"
+    assert out == ""
+    assert snapshot(db) == NOTHING
+
+
+def test_principal_add_refuses_a_registered_principal(db: DbUnderTest, capsys) -> None:
+    run(capsys, *SEED)
+    before = snapshot(db)
+    code, out, err = run(
+        capsys, "principal", "add", "--org", "acme", "--principal", "bob", "--team", "web", "--role", "admin"
+    )
+    assert code == 1
+    assert err == "dure: principal bob is already registered in org acme; change its role instead\n"
+    assert out == ""
+    assert snapshot(db) == before
+
+
+def test_principal_add_help_says_how_it_relates_to_seed_org_and_set_role(capsys) -> None:
+    with pytest.raises(SystemExit) as exited:
+        main(["principal", "add", "--help"])
+    assert exited.value.code == 0
+    out = " ".join(capsys.readouterr().out.split())
+    assert "after `dure seed-org`" in out
+    assert "`dure principal set-role`" in out
+    assert "`dure token issue`" in out
+
+
 # --- every command ----------------------------------------------------------------------------------------
 
 
@@ -575,8 +641,10 @@ def test_set_role_lists_the_active_tokens_over_the_new_cap(db: DbUnderTest, caps
         ("token", "list", "--org", ""),
         ("token", "revoke", "--org", "acme", "--token-id", ""),
         ("principal", "set-role", "--org", "acme", "--principal", "", "--role", "admin"),
+        ("principal", "add", "--org", "acme", "--principal", " ", "--team", "core", "--role", "member"),
+        ("principal", "add", "--org", "acme", "--principal", "carol", "--team", "", "--role", "member"),
     ],
-    ids=["org", "admin", "team", "member-team", "list-org", "token-id", "principal"],
+    ids=["org", "admin", "team", "member-team", "list-org", "token-id", "principal", "add-principal", "add-team"],
 )
 def test_blank_names_are_usage_errors(db: DbUnderTest, argv: tuple[str, ...]) -> None:
     with pytest.raises(SystemExit) as exited:
@@ -608,8 +676,9 @@ def test_commands_need_the_migrator_url(
         ("token", "list", "--org", "acme"),
         ("token", "revoke", "--org", "acme", "--token-id", "tok_unknown"),
         ("principal", "set-role", "--org", "acme", "--principal", "bob", "--role", "admin"),
+        ("principal", "add", "--org", "acme", "--principal", "carol", "--team", "core", "--role", "member"),
     ],
-    ids=["seed-org", "token-issue", "token-list", "token-revoke", "set-role"],
+    ids=["seed-org", "token-issue", "token-list", "token-revoke", "set-role", "principal-add"],
 )
 def test_app_role_credentials_cannot_run_operator_commands(
     fresh_db: DbUnderTest, capsys, monkeypatch: pytest.MonkeyPatch, argv: tuple[str, ...]

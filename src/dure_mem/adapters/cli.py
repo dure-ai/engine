@@ -100,6 +100,12 @@ def _revoke_token(args: argparse.Namespace, op: operator.OrgOperator) -> None:
     print(f"revoked {args.token_id}")
 
 
+def _add_principal(args: argparse.Namespace, op: operator.OrgOperator) -> None:
+    op.add_principal(args.principal, args.team, args.role)
+    print(f"added {args.principal} to org {op.org_id} on team {args.team} as {args.role}; no token was issued.")
+    print(f"Use `dure token issue` to give {args.principal} a token.")
+
+
 def _set_role(args: argparse.Namespace, op: operator.OrgOperator) -> None:
     over_cap = op.set_role(args.principal, args.role)
     print(f"{args.principal} is now {args.role}")
@@ -136,8 +142,27 @@ def _add_token(commands: Commands, org: argparse.ArgumentParser) -> None:
     revoke.set_defaults(handler=_revoke_token)
 
 
-def _add_principal(commands: Commands, org: argparse.ArgumentParser) -> None:
+_PRINCIPAL_ADD_HELP = """\
+Register a principal in an org after `dure seed-org` has created it. seed-org registers the principals an
+org starts with and refuses a rerun that lists different ones; this command adds one more. It refuses a
+principal that is already registered: change a role with `dure principal set-role`. It issues no token;
+give the principal one with `dure token issue`.
+"""
+
+
+def _add_principal_commands(commands: Commands, org: argparse.ArgumentParser) -> None:
     principal = commands.add_parser("principal").add_subparsers(dest="action", required=True)
+    add = principal.add_parser(
+        "add",
+        parents=[org],
+        help="register a principal in a seeded org, without a token",
+        description=_PRINCIPAL_ADD_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    add.add_argument("--principal", required=True, type=_name)
+    add.add_argument("--team", required=True, type=_name)
+    add.add_argument("--role", required=True, type=_role, metavar="|".join(ROLES))
+    add.set_defaults(handler=_add_principal)
     set_role = principal.add_parser(
         "set-role", parents=[org], help="change a principal's role and list its tokens above the new cap"
     )
@@ -158,7 +183,7 @@ def _parser() -> argparse.ArgumentParser:
     org.add_argument("--org", required=True, type=_name)
     _add_seed_org(commands, org)
     _add_token(commands, org)
-    _add_principal(commands, org)
+    _add_principal_commands(commands, org)
     return parser
 
 

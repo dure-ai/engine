@@ -35,6 +35,16 @@ class NotRegisteredError(OperatorError):
         super().__init__(f"principal {principal_id} is not registered in org {org_id}")
 
 
+class AlreadyRegisteredError(OperatorError):
+    def __init__(self, principal_id: str, org_id: str) -> None:
+        super().__init__(f"principal {principal_id} is already registered in org {org_id}; change its role instead")
+
+
+class UnknownOrgError(OperatorError):
+    def __init__(self, org_id: str) -> None:
+        super().__init__(f"org {org_id} does not exist")
+
+
 class NotMigrationRoleError(Exception):
     """The connection's database role is not the migration role, so no operator command may run on it."""
 
@@ -188,11 +198,17 @@ class _OrgPrincipals:
         return row[0]
 
     def add(self, principals: Principals) -> None:
-        with self.conn.cursor() as cur:
-            cur.executemany(
-                "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES (%s, %s, %s, %s)",
-                [(self.org_id, principal_id, team, role) for principal_id, (team, role) in principals.items()],
-            )
+        for principal_id, (team_id, role) in principals.items():
+            self.register(principal_id, team_id, role)
+
+    def register(self, principal_id: str, team_id: str, role: Role) -> None:
+        row = self.conn.execute(
+            "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES (%s, %s, %s, %s)"
+            " ON CONFLICT (org_id, principal_id) DO NOTHING RETURNING principal_id",
+            (self.org_id, principal_id, team_id, role),
+        ).fetchone()
+        if row is None:
+            raise AlreadyRegisteredError(principal_id, self.org_id)
 
     def change_role(self, principal_id: str, role: Role) -> None:
         row = self.conn.execute(
@@ -266,6 +282,10 @@ class _OrgSetup:
         row = self.conn.execute("SELECT 1 FROM release_pointers WHERE org_id = %s", (self.org_id,)).fetchone()
         return row is not None
 
+    def require_seeded(self) -> None:
+        if not self.is_seeded():
+            raise UnknownOrgError(self.org_id)
+
     def create_init_release(self) -> None:
         self.conn.execute(
             "WITH init AS ("
@@ -318,13 +338,19 @@ class OrgOperator:
 
     def list_tokens(self, principal_id: str | None = None) -> tuple[TokenRow, ...]:
         with self._locked():
-            if not self._setup.is_seeded():
-                raise OperatorError(f"org {self.org_id} does not exist")
+            self._setup.require_seeded()
             return self._tokens.listing(principal_id)
 
     def revoke_token(self, token_id: str) -> None:
         with self._locked():
             self._tokens.revoke(token_id)
+
+    def add_principal(self, principal_id: str, team_id: str, role: Role) -> None:
+        """Register a principal in an org that seed has created. It issues no token. Raises OperatorError when the
+        org is not seeded or the principal is already registered; a role change goes through set_role."""
+        with self._locked():
+            self._setup.require_seeded()
+            self._principals.register(principal_id, team_id, role)
 
     def set_role(self, principal_id: str, role: Role) -> tuple[TokenRow, ...]:
         """Change a principal's role and return its active tokens that carry scopes above the new role's cap.
