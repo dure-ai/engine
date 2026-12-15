@@ -36,7 +36,7 @@ def test_nfc_rejects_an_unpaired_surrogate() -> None:
         _ = nfc("abc" + LONE_SURROGATE)
 
 
-def test_the_surrogate_error_keeps_no_reference_to_the_text() -> None:
+def test_the_surrogate_error_is_not_chained_to_the_library_error() -> None:
     text = "private note " + LONE_SURROGATE
     with pytest.raises(UnicodeEncodeError) as library_error:
         _ = text.encode()
@@ -225,10 +225,11 @@ def test_jcs_rejects_an_unpaired_surrogate(value: JsonValue) -> None:
         ({1: "a"}, "an object name must be a string, got int"),
         (b"\x01\x02", "bytes are not a JSON value"),
         (bytearray(b"\x01"), "bytes are not a JSON value"),
+        (memoryview(b"\x01"), "bytes are not a JSON value"),
         ({"a": {1, 2}}, "not a JSON value: set"),
         (object(), "not a JSON value: object"),
     ],
-    ids=["int-name", "bytes", "bytearray", "set", "object"],
+    ids=["int-name", "bytes", "bytearray", "memoryview", "set", "object"],
 )
 def test_jcs_rejects_what_is_not_json(value: object, message: str) -> None:
     with pytest.raises(TypeError, match=message):
@@ -341,8 +342,20 @@ def test_a_short_digest_matches_nothing_even_its_own_text(digest: bytes, present
         "",
         "hmac-sha256:" + "가" * 64,
         "hmac-sha256:" + LONE_SURROGATE * 64,
+        # Right up to the last place, so only the surrogate decides: dropping it would leave the true value.
+        DIGEST_TEXT + LONE_SURROGATE,
     ],
-    ids=["last-digit", "uppercase", "no-prefix", "short", "trailing-space", "empty", "non-ascii", "surrogate"],
+    ids=[
+        "last-digit",
+        "uppercase",
+        "no-prefix",
+        "short",
+        "trailing-space",
+        "empty",
+        "non-ascii",
+        "surrogate",
+        "trailing-surrogate",
+    ],
 )
 def test_diff_hash_does_not_match_anything_else(presented: str) -> None:
     assert diff_hash_matches(DIGEST, presented) is False

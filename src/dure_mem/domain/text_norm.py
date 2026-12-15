@@ -1,4 +1,10 @@
-"""Text rules that must give the same bytes wherever they run: NFC text, RFC 8785 canonical JSON and diff_hash.
+"""Text rules that fix the bytes the engine hashes: NFC text, RFC 8785 canonical JSON and diff_hash.
+
+NFC follows the Unicode data of the running Python. Two runtimes give the same bytes for text whose code points
+both of them have assigned; a code point that only the newer one knows can come out differently.
+
+SurrogateError is the only error here that text from a caller can cause. Every other error means that the calling
+code or stored data is wrong, and it must not be reported as the caller's mistake.
 
 Standard library only.
 """
