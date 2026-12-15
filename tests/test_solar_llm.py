@@ -177,7 +177,7 @@ def test_judge_request_uses_alias_strict_schema_and_no_logprobs_or_reasoning_eff
     rf = sent.body["response_format"]
     assert rf["type"] == "json_schema"
     assert rf["json_schema"]["strict"] is True
-    assert rf["json_schema"]["name"] == "judge_v3"
+    assert rf["json_schema"]["name"] == "judge_v4"
 
 
 def test_judge_request_sends_the_judge_prompt_with_candidate_and_existing():
@@ -264,6 +264,19 @@ def test_judge_prompt_answers_deleted_for_a_claim_that_no_longer_applies():
     assert "no longer applies is deleted, not contradict" in judge_system_prompt()
 
 
+def test_judge_prompt_answers_deleted_only_when_an_existing_item_states_the_claim():
+    """Without the condition, deleted must still name an id from existing, so it could point at an unrelated item."""
+    assert "only when an item in existing states that claim" in judge_system_prompt()
+
+
+def test_judge_prompt_answers_new_when_no_existing_item_states_the_removed_claim():
+    assert "If no item in existing states it, the verdict is new and target_revision_id is null" in judge_system_prompt()
+
+
+def test_judge_prompt_shows_a_removed_claim_with_no_matching_item():
+    assert "no longer applies' -> verdict new, target_revision_id null" in judge_system_prompt()
+
+
 def test_judge_schema_lists_every_verdict():
     assert set(JUDGE_SCHEMA["properties"]["verdict"]["enum"]) == {"same", "update", "contradict", "new", "deleted"}
 
@@ -285,7 +298,7 @@ def test_judge_schema_lists_every_rationale_code():
 def test_meta_records_the_returned_model_id_with_the_prompt_id():
     llm, _, _ = client(Script(ok(judge(), model="solar-mini-4-5-999999")))
     _, meta = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
-    assert meta.model_version == "solar-mini-4-5-999999@judge-v3"
+    assert meta.model_version == "solar-mini-4-5-999999@judge-v4"
 
 
 def test_a_returned_model_id_other_than_the_pinned_one_is_logged_once(caplog: pytest.LogCaptureFixture):
@@ -302,7 +315,7 @@ def test_a_returned_model_id_other_than_the_pinned_one_is_logged_once(caplog: py
 def test_meta_falls_back_to_the_configured_pinned_id_when_the_response_has_no_model(model: str | None):
     llm, _, _ = client(Script(ok(judge(), model=model)))
     _, meta = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
-    assert meta.model_version == "solar-mini-4-5-261203@judge-v3"
+    assert meta.model_version == "solar-mini-4-5-261203@judge-v4"
 
 
 def test_model_id_warnings_log_each_unexpected_id_once(caplog: pytest.LogCaptureFixture):
