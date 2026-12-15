@@ -52,7 +52,8 @@ class DbUrl:
     def _parse(text: str) -> Mapping[str, str] | None:
         try:
             parsed = conninfo.conninfo_to_dict(text)
-        except psycopg.Error:
+        # A percent-escape that is not UTF-8, such as %FF, fails while the driver decodes it, outside psycopg.Error.
+        except (psycopg.Error, UnicodeError):
             return None
         return MappingProxyType({key: str(value) for key, value in parsed.items()})
 

@@ -54,9 +54,10 @@ def verify_db_role(conn: psycopg.Connection[Any]) -> None:
         *_login_role_problems(conn),
         *_membership_problems(conn),
         *missing,
-        # Privileges cannot be checked on a table that does not exist. A role with an attribute such as
-        # superuser holds every privilege, and listing each one would bury the cause.
-        *([] if missing or attributes else _privilege_problems(conn)),
+        # Privileges cannot be checked on a table that does not exist. A superuser holds every privilege, and
+        # listing each one would bury the cause; the other attributes grant no table privilege, so they do not
+        # stop the checks.
+        *([] if missing or "super" in attributes else _privilege_problems(conn)),
     ]
     if problems:
         raise DbRoleError(problems)

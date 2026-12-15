@@ -158,8 +158,13 @@ def test_db_url_shows_a_clean_url_without_its_password(url: str, expected: str) 
     assert db_url.is_unambiguous is True
 
 
-def test_db_url_hides_an_unparseable_url() -> None:
-    db_url = DbUrl("postgresql://app:s3cret@[bad")
+@pytest.mark.parametrize(
+    "url",
+    ["postgresql://app:s3cret@[bad", "postgresql://localhost/%FF", "postgresql://app:%FF@localhost/dure"],
+    ids=["bad-ipv6-host", "non-utf8-dbname", "non-utf8-password"],
+)
+def test_db_url_hides_an_unparseable_url(url: str) -> None:
+    db_url = DbUrl(url)
 
     assert db_url.redacted() == "<unparseable database url>"
     assert db_url.is_unambiguous is False

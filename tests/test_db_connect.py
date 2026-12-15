@@ -40,6 +40,18 @@ def test_a_password_that_matches_a_word_does_not_garble_the_message(fresh_db: Db
     assert 'for user "dure_app"' in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    "url", ["postgresql://localhost/%FF", "postgresql://app:%FF@localhost/dure"], ids=["dbname", "password"]
+)
+def test_connect_refuses_a_percent_escape_that_is_not_utf8(url: str) -> None:
+    # The driver's own parse raises UnicodeDecodeError, not a psycopg error; checking that first keeps the case real.
+    with pytest.raises(UnicodeDecodeError):
+        conninfo.conninfo_to_dict(url)
+    with pytest.raises(DbConnectError) as caught:
+        connect(url)
+    assert str(caught.value) == "cannot connect to <unparseable database url>"
+
+
 def test_url_the_driver_echoes_does_not_leak() -> None:
     # A malformed IPv6 host makes libpq quote the whole URL, password included. Checking that first keeps
     # this test meaningful if a later psycopg stops echoing it.

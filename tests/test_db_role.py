@@ -26,7 +26,8 @@ CHECKED_TABLES = (*APPEND_ONLY_TABLES, "api_tokens", "principals")
 @pytest.fixture
 def role_name(fresh_db: DbUnderTest) -> Iterator[Callable[[], str]]:
     """Gives unique names for roles a test creates. Roles are cluster-wide, so they are dropped afterwards,
-    newest first so that a member goes before the role it belongs to."""
+    newest first so that a member goes before the role it belongs to. DROP OWNED first revokes what a test
+    granted to a role, which DROP ROLE refuses to leave behind."""
     names: list[str] = []
 
     def new() -> str:
@@ -36,7 +37,10 @@ def role_name(fresh_db: DbUnderTest) -> Iterator[Callable[[], str]]:
     yield new
     with psycopg.connect(fresh_db.migrator_url, autocommit=True) as conn:
         for name in reversed(names):
-            conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(name)))
+            role = sql.Identifier(name)
+            if conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (name,)).fetchone() is not None:
+                conn.execute(sql.SQL("DROP OWNED BY {}").format(role))
+            conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(role))
 
 
 def _public_tables(conn: psycopg.Connection[Any]) -> list[str]:
@@ -147,6 +151,21 @@ def test_verify_db_role_stops_a_role_attribute(
         with pytest.raises(DbRoleError) as caught:
             verify_db_role(conn)
     assert attribute in caught.value.problems
+
+
+def test_verify_db_role_lists_a_stray_grant_next_to_a_role_attribute(
+    fresh_db: DbUnderTest, role_name: Callable[[], str]
+) -> None:
+    # Only a superuser holds every privilege; CREATEDB grants none, so a stray grant must still be listed.
+    role = sql.Identifier(role_name())
+    with psycopg.connect(fresh_db.migrator_url, autocommit=True) as conn:
+        conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT CREATEDB").format(role))
+        conn.execute(sql.SQL("GRANT DELETE ON releases TO {}").format(role))
+        conn.execute(sql.SQL("SET ROLE {}").format(role))
+        with pytest.raises(DbRoleError) as caught:
+            verify_db_role(conn)
+    assert "createdb" in caught.value.problems
+    assert "DELETE on releases" in caught.value.problems
 
 
 @pytest.mark.parametrize(
