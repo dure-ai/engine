@@ -21,6 +21,7 @@ import pytest
 from psycopg import sql
 
 from dure_mem.infra.postgres.migrate import apply_migrations
+from tests.auth_world import World
 from tests.db import SQL_DIR, DbUnderTest, temporary_database, with_db
 
 APP_PASSWORD = "dure-app-test-password"
@@ -75,3 +76,8 @@ def empty_db(admin_url: str, template_db: str) -> Iterator[DbUnderTest]:
     already exists: a test applying 001 here must not race another worker creating the role."""
     with temporary_database(admin_url, f"dure_e_{uuid.uuid4().hex[:12]}") as name:
         yield _db_under_test(admin_url, name)
+
+
+@pytest.fixture
+def world() -> World:
+    return World()

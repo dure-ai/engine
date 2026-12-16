@@ -1,10 +1,12 @@
 """Solar mini 4.5 behind LlmPort.
 
-Guards owned here: the pre-call budget check, the 429 wait, the per-org concurrency limit, the cost row per call.
-The limit and the budget are per SolarLlm instance and live in process memory: a second process has its own, and a
-restart counts the budget from zero again.
+Guards owned here: the pre-call budget check, the 429 wait, the concurrency limits (per org and per API key), the cost
+row per call. The limits and the budget are per SolarLlm instance and live in process memory: a second process has its
+own, and a restart counts the budget from zero again.
 Not owned here: writing llm_usage_ledger to Postgres (the injected `ledger` sink does that)
 and moving a record to judging_pending (the pipeline does that on LlmUnavailableError).
+A sink that raises is logged with the row (without its prompt HMAC) and the exception's class name, and the call
+still returns its answer or raises its LlmUnavailableError: the call is paid and already counted in the budget.
 """
 
 from __future__ import annotations
@@ -13,7 +15,6 @@ import http.client
 import json
 import logging
 import math
-import os
 import socket
 import threading
 import time
@@ -21,11 +22,12 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from email.message import Message
 from typing import Any, Literal, Protocol, Self, cast, get_args, override
 
+from dure_mem.config import llm_api_key_problem
 from dure_mem.domain.models import ScopeRef, ScopeType
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.ports.llm import (
@@ -231,6 +233,14 @@ def cost_usd(band: PriceBand, usage: Usage) -> float:
     ) / 1_000_000
 
 
+@dataclass
+class Reservation:
+    """One call's hold on the budget. BudgetGuard.settle() swaps it for the actual cost; otherwise exit releases it."""
+
+    estimate_usd: float
+    settled: bool = field(default=False, init=False)
+
+
 class BudgetGuard:
     """Keeps spent plus in-flight reservations within the cap. One instance per process; nothing is persisted."""
 
@@ -255,8 +265,11 @@ class BudgetGuard:
         return self._reserved
 
     @contextmanager
-    def reserve(self, estimate_usd: float) -> Iterator[None]:
-        """Calls in flight hold their estimate, so concurrent calls cannot each pass the check and overshoot together."""
+    def reserve(self, estimate_usd: float) -> Iterator[Reservation]:
+        """Calls in flight hold their estimate, so concurrent calls cannot each pass the check and overshoot together.
+
+        On exit the estimate is released, unless settle() already swapped it for the actual cost.
+        """
         with self._lock:
             committed = self._spent + self._reserved
             if self._cap_usd is not None and committed + estimate_usd > self._cap_usd:
@@ -265,15 +278,22 @@ class BudgetGuard:
                     f"committed {committed:.6f} + estimate {estimate_usd:.6f} > cap {self._cap_usd:.6f} USD",
                 )
             self._reserved += estimate_usd
+        held = Reservation(estimate_usd)
         try:
-            yield
+            yield held
         finally:
             with self._lock:
-                self._reserved -= estimate_usd
+                if not held.settled:
+                    self._reserved -= estimate_usd
 
-    def spend(self, usd: float) -> None:
+    def settle(self, held: Reservation, actual_usd: float) -> None:
+        """Swap the reservation for the actual cost under one lock, so the call never counts twice."""
         with self._lock:
-            self._spent += usd
+            if held.settled:
+                raise RuntimeError("reservation already settled")
+            held.settled = True
+            self._reserved -= held.estimate_usd
+            self._spent += actual_usd
 
 
 @dataclass(frozen=True)
@@ -369,19 +389,8 @@ def _quote(value: object) -> str:
 
 
 def _check_api_key(api_key: str) -> None:
-    # http.client rejects such a key only when the request is sent, and its message prints the whole header.
-    if not api_key or not api_key.isascii() or not api_key.isprintable() or " " in api_key:
-        raise ValueError("API key is empty or has whitespace, control or non-ASCII characters")
-
-
-def _budget_from_env(name: str) -> float | None:
-    raw = os.environ.get(name) or None
-    if raw is None:
-        return None
-    value = _finite_float(raw)
-    if value is None or value < 0:
-        raise ValueError(f"{name} must be a finite number >= 0, got {raw!r}")
-    return value
+    if problem := llm_api_key_problem(api_key):
+        raise ValueError(f"API key {problem}")
 
 
 class _SentAndLost(Exception):
@@ -409,8 +418,15 @@ class SolarLlm:
         sleep: Callable[[float], None] = time.sleep,
         timeout: float = 60.0,
         max_concurrent_per_org: int = 4,
+        max_concurrent_per_key: int = 8,
     ) -> None:
         _check_api_key(api_key)
+        for name, limit in (
+            ("max_concurrent_per_org", max_concurrent_per_org),
+            ("max_concurrent_per_key", max_concurrent_per_key),
+        ):
+            if limit < 1:
+                raise ValueError(f"{name} must be at least 1, got {limit}")
         now = clock()
         if now.tzinfo is None:
             raise ValueError("clock must return a timezone-aware datetime")
@@ -429,24 +445,9 @@ class SolarLlm:
         self._max_concurrent_per_org = max_concurrent_per_org
         self._lock = threading.Lock()
         self._org_slots: dict[str, threading.BoundedSemaphore] = {}
+        # The provider's rate limit is per API key, so this caps all orgs together; the org slot keeps it fair.
+        self._key_slot = threading.BoundedSemaphore(max_concurrent_per_key)
         self._warned_model_ids: set[str] = set()
-
-    @classmethod
-    def from_env(
-        cls,
-        *,
-        prompt_hmac: Callable[[bytes], bytes],
-        ledger: Callable[[LedgerRow], None] = lambda row: None,
-        transport: Transport = urllib_transport,
-    ) -> SolarLlm:
-        """Key from UPSTAGE_API_KEY; cap from DURE_LLM_BUDGET_USD. No cap is for development only."""
-        key = (os.environ.get("UPSTAGE_API_KEY") or "").strip()  # secret files often end with a newline
-        if not key:
-            raise RuntimeError("UPSTAGE_API_KEY is not set")
-        budget = _budget_from_env("DURE_LLM_BUDGET_USD")
-        if budget is None:
-            log.warning("DURE_LLM_BUDGET_USD is not set: LLM calls have no cost cap (development only)")
-        return cls(key, budget_usd=budget, prompt_hmac=prompt_hmac, ledger=ledger, transport=transport)
 
     @property
     def model(self) -> str:
@@ -520,41 +521,50 @@ class SolarLlm:
         }
         payload = json.dumps(body, ensure_ascii=False)
         payload_bytes = payload.encode()
+        # Hashed before anything is sent, so a failing hash costs nothing and the sink is all that can raise below.
+        prompt_hmac = self._prompt_hmac(payload_bytes)
         band = price_at(self._clock())
         worst = Usage.estimated(payload, self._max_tokens)
 
-        def record(usage: Usage, model_id: str) -> LlmCallMeta:
+        def record(held: Reservation, usage: Usage, model_id: str) -> LlmCallMeta:
             usd = cost_usd(band, usage)
-            self._budget.spend(usd)
-            self._ledger(
-                LedgerRow(
-                    org_id=scope.org_id,
-                    scope_type=scope.scope_type,
-                    owner_id=scope.owner_id,
-                    record_id=record_id,
-                    model=model_id,
-                    purpose=prompt.purpose,
-                    input_tokens=usage.input_tokens,
-                    output_tokens=usage.output_tokens,
-                    cached_tokens=usage.cached_tokens,
-                    estimated_usd=usd,
-                    usd_is_estimate=usage.is_estimate,
-                    price_table_id=band.id,
-                    prompt_hmac=self._prompt_hmac(payload_bytes),
-                )
+            # Settle before the sink runs: while the ledger row is written, the call counts once, not twice.
+            self._budget.settle(held, usd)
+            row = LedgerRow(
+                org_id=scope.org_id,
+                scope_type=scope.scope_type,
+                owner_id=scope.owner_id,
+                record_id=record_id,
+                model=model_id,
+                purpose=prompt.purpose,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cached_tokens=usage.cached_tokens,
+                estimated_usd=usd,
+                usd_is_estimate=usage.is_estimate,
+                price_table_id=band.id,
+                prompt_hmac=prompt_hmac,
             )
+            try:
+                self._ledger(row)
+            except Exception as e:  # noqa: BLE001 - any sink failure; only its class name is logged
+                # The call is paid and already counted in the budget. Raising would drop a paid answer, invite a
+                # second paid retry, and replace LlmUnavailableError, the one failure the port promises.
+                # Only the class name is logged: a database error can repeat the failing row, HMAC included.
+                log.error("LLM ledger write failed: %s (%s)", replace(row, prompt_hmac=b""), type(e).__name__)
             return LlmCallMeta(
                 f"{model_id}@{prompt.id}", usage.input_tokens, usage.output_tokens, usage.cached_tokens, usd
             )
 
-        # The org slot comes first: a call queued behind its own org's 429s holds no reservation that could push
-        # another org over the cap.
-        with self._org_slot(scope.org_id), self._budget.reserve(cost_usd(band, worst)):
+        # The org slot comes first: a call waiting for its own org's slot holds no key slot, so one org's queue cannot
+        # take the key slots from the others. The slots come before the reservation: a call queued behind its own
+        # org's 429s, or waiting for a free key slot, holds no reservation that could push another call over the cap.
+        with self._org_slot(scope.org_id), self._key_slot, self._budget.reserve(cost_usd(band, worst)) as held:
             try:
                 resp = self._send(payload_bytes)
             except _SentAndLost as e:
                 # The provider may have finished and billed it, so count the reserved estimate.
-                _ = record(worst, PINNED_MODEL_ID)
+                _ = record(held, worst, PINNED_MODEL_ID)
                 raise LlmUnavailableError("llm_error", str(e)) from None
             if resp.status != 200:
                 # Not billed. The body tells a bad key from a schema rejection, so it goes to the log only.
@@ -563,11 +573,11 @@ class SolarLlm:
             try:
                 out, content, finish_reason = self._envelope(resp.body)
             except LlmUnavailableError:
-                _ = record(worst, PINNED_MODEL_ID)  # a 200 was still paid for
+                _ = record(held, worst, PINNED_MODEL_ID)  # a 200 was still paid for
                 raise
             model_id = self._returned_model_id(out)
             usage = Usage.reported(out.get("usage")) or Usage.estimated(payload, content)
-            meta = record(usage, model_id)
+            meta = record(held, usage, model_id)
 
         if finish_reason == "length":
             raise LlmUnavailableError("invalid_response", f"output truncated at max_tokens={self._max_tokens}")
