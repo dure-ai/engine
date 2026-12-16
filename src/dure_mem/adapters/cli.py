@@ -16,6 +16,8 @@ from dure_mem.domain.principals import (
     PRINCIPAL_ID,
     TEAM_ID,
     NameRule,
+    OperatorError,
+    OrgSeed,
     Registration,
 )
 from dure_mem.domain.tokens import ROLES, TOKEN_KINDS, Role, ScopeError, TokenKind
@@ -50,6 +52,9 @@ def _checked(rule: NameRule) -> Callable[[str], str]:
     return convert
 
 
+# Commands that create a principal (seed-org, principal add) apply the full id rules. Commands that name one
+# that already exists (token issue and list, set-role) take any usable name, so a principal stored before those
+# rules, or outside these commands, can still be given a token, listed or changed. Its lookup decides the rest.
 _name = _checked(NAME)
 _principal_id = _checked(PRINCIPAL_ID)
 _team_id = _checked(TEAM_ID)
@@ -81,7 +86,7 @@ def _member(text: str) -> Registration:
 
 
 def _seed_org(args: argparse.Namespace, op: operator.OrgOperator) -> None:
-    token = op.seed(operator.OrgSeed(args.admin, args.team, tuple(args.member)))
+    token = op.seed(OrgSeed(args.admin, args.team, tuple(args.member)))
     if token is None:
         print(f"org {op.org_id} is already seeded with these principals; nothing changed and no token was issued.")
         print("Use `dure token issue` if a token is needed.")
@@ -217,7 +222,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         with connect(settings.migrator_url, autocommit=True) as conn:
             handler(args, operator.OrgOperator(conn, args.org))
-    except (operator.OperatorError, ScopeError) as e:
+    except (OperatorError, ScopeError) as e:
         print(f"dure: {e}", file=sys.stderr)
         return EXIT_REFUSED
     except DbConnectError as e:

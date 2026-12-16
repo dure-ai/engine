@@ -4,7 +4,6 @@ the app role may not insert tokens or change principals."""
 from __future__ import annotations
 
 import secrets
-from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,7 +15,18 @@ import psycopg
 from psycopg.pq import TransactionStatus
 from psycopg.rows import kwargs_row
 
-from dure_mem.domain.principals import NAME, SEED_ACTOR, Registration
+from dure_mem.domain.principals import (
+    NAME,
+    ORG_WIDE_OWNER,
+    SEED_ACTOR,
+    AlreadyRegisteredError,
+    NotRegisteredError,
+    OperatorError,
+    OrgSeed,
+    Principals,
+    Registration,
+    UnknownOrgError,
+)
 from dure_mem.domain.tokens import (
     DEFAULT_ADMIN_SCOPES,
     IssuedToken,
@@ -25,25 +35,6 @@ from dure_mem.domain.tokens import (
     grant_scopes,
     scopes_over_cap,
 )
-
-
-class OperatorError(Exception):
-    """A request the operator commands refuse. Nothing has been written when this is raised."""
-
-
-class NotRegisteredError(OperatorError):
-    def __init__(self, principal_id: str, org_id: str) -> None:
-        super().__init__(f"principal {principal_id} is not registered in org {org_id}")
-
-
-class AlreadyRegisteredError(OperatorError):
-    def __init__(self, principal_ids: Sequence[str], org_id: str) -> None:
-        super().__init__(f"already registered in org {org_id}: {', '.join(principal_ids)}")
-
-
-class UnknownOrgError(OperatorError):
-    def __init__(self, org_id: str) -> None:
-        super().__init__(f"org {org_id} does not exist")
 
 
 class NotMigrationRoleError(Exception):
@@ -64,39 +55,6 @@ class OrgBusyError(Exception):
             f"org {org_id} is busy: another session held a lock this command needs for over"
             f" {waited.total_seconds():g}s; nothing was written, run the command again"
         )
-
-
-# A principal table: principal id -> (team id, role).
-Principals = Mapping[str, tuple[str, Role]]
-
-
-@dataclass(frozen=True)
-class OrgSeed:
-    """The principals seed-org creates: one first admin and the other members. The first admin's role is
-    always admin, every id is usable (Registration), and no principal id appears twice."""
-
-    admin_id: str
-    admin_team: str
-    members: tuple[Registration, ...] = ()
-
-    def __post_init__(self) -> None:
-        counts = Counter(registration.principal_id for registration in self.registrations)
-        repeated = sorted(principal_id for principal_id, count in counts.items() if count > 1)
-        if repeated:
-            raise OperatorError(f"principal ids listed twice: {', '.join(repeated)}")
-
-    @property
-    def registrations(self) -> tuple[Registration, ...]:
-        return (Registration(self.admin_id, self.admin_team, "admin"), *self.members)
-
-    @property
-    def principals(self) -> Principals:
-        return MappingProxyType({r.principal_id: (r.team_id, r.role) for r in self.registrations})
-
-    def matches(self, current: Principals) -> bool:
-        """A rerun is the same seed when the org's principal table is exactly this one. Which admin was named
-        first is not stored, so it is not compared."""
-        return dict(current) == dict(self.principals)
 
 
 @dataclass(frozen=True)
@@ -266,8 +224,8 @@ class _OrgTokens:
 
 @dataclass(frozen=True)
 class _OrgSetup:
-    """The rows that make an org exist: its `init` release with the pointer to it, and its org-wide
-    `(org, '*')` scope policy. An org is seeded once its release pointer exists.
+    """The rows that make an org exist: its `init` release with the pointer to it, and its org-wide scope policy
+    (owner ORG_WIDE_OWNER). An org is seeded once its release pointer exists.
 
     It neither opens a transaction nor takes a lock; OrgOperator runs it inside its own."""
 
@@ -293,8 +251,8 @@ class _OrgSetup:
 
     def create_org_policy(self) -> None:
         self.conn.execute(
-            "INSERT INTO scope_policies (org_id, scope_type, owner_id, updated_by) VALUES (%s, 'org', '*', %s)",
-            (self.org_id, SEED_ACTOR),
+            "INSERT INTO scope_policies (org_id, scope_type, owner_id, updated_by) VALUES (%s, 'org', %s, %s)",
+            (self.org_id, ORG_WIDE_OWNER, SEED_ACTOR),
         )
 
 

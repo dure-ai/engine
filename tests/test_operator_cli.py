@@ -19,7 +19,13 @@ from psycopg import conninfo
 from dure_mem.adapters import cli
 from dure_mem.adapters.cli import main
 from dure_mem.config import MIGRATOR_URL_ENV
-from dure_mem.domain.principals import Registration
+from dure_mem.domain.principals import (
+    OperatorError,
+    OrgSeed,
+    Principals,
+    Registration,
+    UnknownOrgError,
+)
 from dure_mem.domain.tokens import IssuedToken
 from dure_mem.infra.postgres import operator
 from tests.db import DbUnderTest
@@ -138,7 +144,7 @@ BOB = Registration("bob", "core", "member")
 
 # Every operator command, called the way a library caller would, against an org seeded with SEED.
 COMMANDS: dict[str, Callable[[operator.OrgOperator], object]] = {
-    "seed-org": lambda op: op.seed(operator.OrgSeed("ada", "core", (BOB,))),
+    "seed-org": lambda op: op.seed(OrgSeed("ada", "core", (BOB,))),
     "token-issue": lambda op: op.issue_token("bob", "human", None),
     "token-list": lambda op: op.list_tokens(),
     "token-revoke": lambda op: op.revoke_token("tok_any"),
@@ -272,7 +278,7 @@ def test_seed_org_refuses_an_org_with_principals_but_no_init_release(
 
 
 def test_org_seed_makes_the_first_principal_an_admin() -> None:
-    assert operator.OrgSeed("ada", "core", (BOB,)).principals == {
+    assert OrgSeed("ada", "core", (BOB,)).principals == {
         "ada": ("core", "admin"),
         "bob": ("core", "member"),
     }
@@ -284,8 +290,8 @@ def test_org_seed_makes_the_first_principal_an_admin() -> None:
     ids=["admin-as-member", "member-twice"],
 )
 def test_org_seed_rejects_a_principal_listed_twice(members: tuple[Registration, ...]) -> None:
-    with pytest.raises(operator.OperatorError, match="listed twice"):
-        operator.OrgSeed("ada", "core", members)
+    with pytest.raises(OperatorError, match="listed twice"):
+        OrgSeed("ada", "core", members)
 
 
 @pytest.mark.parametrize(
@@ -301,8 +307,8 @@ def test_org_seed_rejects_a_principal_listed_twice(members: tuple[Registration, 
     ],
     ids=["same", "other-order", "member-missing", "extra-member", "role-differs", "team-differs", "empty"],
 )
-def test_org_seed_matches_only_the_same_principal_table(current: operator.Principals, same: bool) -> None:
-    assert operator.OrgSeed("ada", "core", (BOB,)).matches(current) is same
+def test_org_seed_matches_only_the_same_principal_table(current: Principals, same: bool) -> None:
+    assert OrgSeed("ada", "core", (BOB,)).matches(current) is same
 
 
 @pytest.mark.parametrize(
@@ -338,11 +344,11 @@ def test_registration_allows_a_reserved_word_inside_a_name() -> None:
 @pytest.mark.parametrize(("admin_id", "admin_team"), [("seed", "core"), ("ada", "*"), (" ada", "core")])
 def test_org_seed_refuses_an_unusable_first_admin(admin_id: str, admin_team: str) -> None:
     with pytest.raises(ValueError):
-        operator.OrgSeed(admin_id, admin_team)
+        OrgSeed(admin_id, admin_team)
 
 
 def test_org_seed_principals_are_read_only() -> None:
-    principals = operator.OrgSeed("ada", "core").principals
+    principals = OrgSeed("ada", "core").principals
     with pytest.raises(TypeError):
         principals["eve"] = ("core", "admin")  # pyright: ignore[reportIndexIssue]  # the write is the point
 
@@ -533,6 +539,15 @@ def test_set_role_rejects_unregistered_principals(db: DbUnderTest, capsys) -> No
     assert "not registered" in err
 
 
+def test_set_role_reaches_a_stored_principal_whose_id_is_now_reserved(db: DbUnderTest, capsys) -> None:
+    # Written outside the commands, as a principal stored before the id rules would be.
+    run(capsys, *SEED)
+    execute(db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', 'engine', 'core', 'member')")
+    code, out, err = run(capsys, "principal", "set-role", "--org", "acme", "--principal", "engine", "--role", "reviewer")
+    assert code == 0, err
+    assert out == "engine is now reviewer\n"
+
+
 def test_set_role_refuses_to_demote_the_last_admin(db: DbUnderTest, capsys) -> None:
     run(capsys, *SEED)
     code, _, err = run(capsys, "principal", "set-role", "--org", "acme", "--principal", "ada", "--role", "reviewer")
@@ -576,7 +591,7 @@ def test_last_admin_guard_sees_a_demotion_committed_while_it_waited(db: DbUnderT
                 demotion = pool.submit(op.set_role, "ada", "member")
                 wait_until_a_session_waits_for_an_advisory_lock(db)
                 other.execute("UPDATE principals SET role = 'member' WHERE org_id = 'acme' AND principal_id = 'bob'")
-            with pytest.raises(operator.OperatorError, match="last admin"):
+            with pytest.raises(OperatorError, match="last admin"):
                 demotion.result(timeout=10)
     assert query(db, "SELECT principal_id FROM principals WHERE org_id = 'acme' AND role = 'admin'") == [("ada",)]
 
@@ -679,7 +694,7 @@ def test_principal_add_can_add_an_admin_who_lets_the_first_admin_step_down(db: D
 
 
 def test_principal_add_library_call_refuses_an_unseeded_org(db: DbUnderTest) -> None:
-    with autocommit(db) as conn, pytest.raises(operator.UnknownOrgError):
+    with autocommit(db) as conn, pytest.raises(UnknownOrgError):
         operator.OrgOperator(conn, "acme").add_principal(Registration("carol", "core", "member"))
     assert snapshot(db) == NOTHING
 
