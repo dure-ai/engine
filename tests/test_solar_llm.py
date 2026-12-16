@@ -291,6 +291,23 @@ def test_a_quote_copied_in_escaped_form_is_found_in_the_text():
     assert quote_span(raw, claims[0].quote_text) == (12, 23)
 
 
+def test_a_literal_escape_in_the_source_round_trips_and_is_found_in_the_text():
+    """A document that contains the six characters \\u003c (not <) is sent as \\\\u003c, so the data decodes to the
+    same text, and a quote the model copies as the JSON string shows it decodes back to those six characters."""
+    raw = "a \\u003c b"
+    answer = '{"claims": [{"claim_text": "c", "quote_text": "\\\\u003c b", "conditions": []}], ' + (
+        '"unclaimed_sentences": []}'
+    )
+    script = Script(ok(None, raw_content=answer))
+    llm, _, _ = client(script)
+    claims, _, _ = llm.extract_claims(raw, previous_text=None, scope=SCOPE)
+    user = script.sent[0].body["messages"][1]["content"]
+    assert user == '<data>\n{"text": "a \\\\u003c b"}\n</data>'
+    assert data_in(user) == {"text": "a \\u003c b"}
+    assert claims[0].quote_text == "\\u003c b"
+    assert quote_span(raw, claims[0].quote_text) == (2, 10)
+
+
 def test_a_double_escaped_quote_is_kept_as_written_and_does_not_match_the_text():
     """A model that writes \\\\u003c in its JSON answer means the six characters \\u003c, not <. The adapter keeps the
     quote as the answer gives it: a document can contain \\u003c itself, so rewriting it would change quotes that are
