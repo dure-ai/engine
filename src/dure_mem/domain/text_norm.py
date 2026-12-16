@@ -4,8 +4,9 @@ quote digests, RFC 8785 canonical JSON and diff_hash.
 NFC follows the Unicode data of the running Python. Two runtimes give the same bytes for text whose code points
 both of them have assigned; a code point that only the newer one knows can come out differently.
 
-SurrogateError is the only error here that text from a caller can cause. Every other error means that the calling
-code or stored data is wrong, and it must not be reported as the caller's mistake.
+Two errors are about the text itself: SurrogateError, and BlankQuoteError for a quote with nothing in it. The quote
+gate finds no blank quote, so a quote that passed it never raises BlankQuoteError. Every other error means that the
+calling code or stored data is wrong, and it must not be reported as the caller's mistake.
 
 Standard library only.
 """
@@ -33,6 +34,10 @@ _AS_SPACE = MappingProxyType(dict.fromkeys(_WHITE_SPACE, " "))
 
 class SurrogateError(ValueError):
     """The text holds an unpaired surrogate. It has no UTF-8 form, so it cannot be hashed or stored."""
+
+
+class BlankQuoteError(ValueError):
+    """The quote is empty once its whitespace is folded, so it stands for no passage."""
 
 
 def _encodable(text: str) -> str:
@@ -71,7 +76,7 @@ def quote_norm(quote: str) -> str:
     folded = fold_whitespace(quote)
     if not folded:
         # Every blank quote would get one digest, so suppressing one of them would suppress them all.
-        raise ValueError("the quote is empty after normalization")
+        raise BlankQuoteError("the quote is empty after normalization")
     return folded
 
 

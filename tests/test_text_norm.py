@@ -6,12 +6,14 @@ Expected values are written here, not taken from the code.
 from __future__ import annotations
 
 import struct
+import sys
 import unicodedata
 
 import pytest
 
 from dure_mem.domain.gates import quote_span
 from dure_mem.domain.text_norm import (
+    BlankQuoteError,
     JsonValue,
     SurrogateError,
     content_hmac,
@@ -82,6 +84,16 @@ def test_the_white_space_list_has_the_25_code_points_of_the_property() -> None:
 @pytest.mark.parametrize("code_point", WHITE_SPACE, ids=[f"U+{c:04X}" for c in WHITE_SPACE])
 def test_fold_whitespace_turns_each_white_space_character_into_a_space(code_point: int) -> None:
     assert fold_whitespace("a" + chr(code_point) + "b") == "a b"
+
+
+def test_fold_whitespace_folds_those_25_code_points_and_no_other() -> None:
+    # Every code point but the surrogates, which are refused: one added to the set by mistake shows up here.
+    folded = [
+        code_point
+        for code_point in range(sys.maxunicode + 1)
+        if not 0xD800 <= code_point <= 0xDFFF and fold_whitespace("a" + chr(code_point) + "b") == "a b"
+    ]
+    assert folded == WHITE_SPACE
 
 
 @pytest.mark.parametrize("code_point", NOT_WHITE_SPACE, ids=[f"U+{c:04X}" for c in NOT_WHITE_SPACE])
@@ -212,7 +224,7 @@ def test_quote_norm_is_the_folded_quote() -> None:
     ids=["empty", "spaces", "line-break-and-tab", "ideographic-and-no-break"],
 )
 def test_quote_norm_refuses_a_quote_that_folds_to_nothing(quote: str) -> None:
-    with pytest.raises(ValueError, match="the quote is empty after normalization"):
+    with pytest.raises(BlankQuoteError, match="the quote is empty after normalization"):
         _ = quote_norm(quote)
 
 
@@ -492,7 +504,7 @@ def test_quote_norm_hmac_changes_with_the_key() -> None:
 
 
 def test_quote_norm_hmac_refuses_a_blank_quote() -> None:
-    with pytest.raises(ValueError, match="the quote is empty after normalization"):
+    with pytest.raises(BlankQuoteError, match="the quote is empty after normalization"):
         _ = quote_norm_hmac(QUOTE_KEY, " \n ")
 
 
