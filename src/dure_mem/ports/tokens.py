@@ -43,4 +43,9 @@ class TokenRecord:
 class TokenStore(Protocol):
     def find_token(self, token_hash: bytes) -> TokenRecord | None: ...
 
-    def find_principal(self, org_id: str, principal_id: str) -> PrincipalRecord | None: ...
+    def find_principal(self, org_id: str, principal_id: str) -> PrincipalRecord | None:
+        """PrincipalRecord checks the id rules and the role when it is built, so an implementation that reads a
+        stored row breaking them gets a ValueError from the constructor. Nothing turns that into a refusal on
+        this path: the verifier lets it reach the middleware, which answers 500. The operator commands catch it
+        and refuse with the row's id instead."""
+        ...
