@@ -14,31 +14,30 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
-from dure_mem.domain.tokens import Role, TokenKind
+from dure_mem.domain.principals import PrincipalRecord
+from dure_mem.domain.tokens import Role, Scope, TokenKind, scopes_over_cap
 
 
 @dataclass(frozen=True)
 class TokenRecord:
-    """One api_tokens row. The plaintext token is never stored, only its SHA-256 digest."""
+    """One api_tokens row, the one model of a token for every code path that reads the table. It leaves out the
+    digest: the digest is the lookup key, so whoever looks a token up already has it, and a listing never needs
+    it. The plaintext token is never stored at all."""
 
     token_id: str
-    token_hash: bytes
-    org_id: str
+    org_id: str  # a token is found by its digest alone, so its org comes from the row
     principal_id: str
     kind: TokenKind
-    scopes: frozenset[str]
+    scopes: frozenset[Scope]
     expires_at: datetime | None  # None: the token does not expire
     revoked_at: datetime | None
+    last_used_at: datetime | None
+    created_by: str  # the database role that issued it
+    created_at: datetime
 
-
-@dataclass(frozen=True)
-class PrincipalRecord:
-    """One principals row: the server's own record of a caller's team and role."""
-
-    org_id: str
-    principal_id: str
-    team_id: str
-    role: Role
+    def scopes_over_cap(self, role: Role) -> frozenset[Scope]:
+        """The scopes this token carries that a principal with this role may not hold."""
+        return scopes_over_cap(self.kind, role, self.scopes)
 
 
 class TokenStore(Protocol):
