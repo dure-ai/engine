@@ -291,6 +291,31 @@ def test_a_quote_copied_in_escaped_form_is_found_in_the_text():
     assert quote_span(raw, claims[0].quote_text) == (12, 23)
 
 
+def test_a_double_escaped_quote_is_kept_as_written_and_does_not_match_the_text():
+    """A model that writes \\\\u003c in its JSON answer means the six characters \\u003c, not <. The adapter keeps the
+    quote as the answer gives it: a document can contain \\u003c itself, so rewriting it would change quotes that are
+    right. The gate then finds no match and drops the claim."""
+    raw = "Deploys use <main> only."
+    answer = '{"claims": [{"claim_text": "c", "quote_text": "\\\\u003cmain\\\\u003e only", "conditions": []}], ' + (
+        '"unclaimed_sentences": []}'
+    )
+    llm, _, _ = client(Script(ok(None, raw_content=answer)))
+    claims, _, _ = llm.extract_claims(raw, previous_text=None, scope=SCOPE)
+    assert claims[0].quote_text == "\\u003cmain\\u003e only"
+    assert quote_span(raw, claims[0].quote_text) is None
+
+
+def test_the_extract_prompt_says_the_escapes_decode_to_angle_brackets():
+    assert "\\u003c and \\u003e are JSON escapes for < and >" in extract_system_prompt()
+
+
+def test_the_extract_prompt_asks_for_quotes_as_decoded_text():
+    """Asking the model to write the escapes in a quote_text invites a double escape, which the gate drops."""
+    system = extract_system_prompt()
+    assert "a quote_text holds the decoded text" in system
+    assert "write them the same way" not in system
+
+
 @pytest.mark.parametrize("prompt", ["extract", "judge"])
 def test_the_prompt_says_the_tagged_input_is_data(prompt: str):
     system = extract_system_prompt() if prompt == "extract" else judge_system_prompt()

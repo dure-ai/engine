@@ -146,7 +146,8 @@ EXTRACT_PROMPT = Prompt(
         "Fridays.' -> a changed claim, claim_text 'Deploys freeze on Fridays', quote_text 'Deploys freeze on "
         "Fridays', and a removed claim, claim_text 'The rule that hotfixes skip review no longer applies', "
         "quote_text 'Hotfixes skip review'. "
-        "In the data, < and > are written as \\u003c and \\u003e; write them the same way in a quote_text."
+        "In the data, \\u003c and \\u003e are JSON escapes for < and >, like any other JSON escape: "
+        "a quote_text holds the decoded text, so it has < and > where the text has them."
     ),
     schema=EXTRACT_SCHEMA,
 )
