@@ -12,6 +12,7 @@ import psycopg
 
 from dure_mem.config import MIGRATOR_URL_ENV, OperatorSettings
 from dure_mem.domain.principals import (
+    MEMBER_SEPARATOR,
     NAME,
     PRINCIPAL_ID,
     TEAM_ID,
@@ -75,7 +76,7 @@ _kind: Callable[[str], TokenKind] = _one_of(TOKEN_KINDS)
 
 
 def _member(text: str) -> Registration:
-    match text.split(":"):
+    match text.split(MEMBER_SEPARATOR):
         case [principal_id, team_id, role]:
             try:
                 return Registration(principal_id, team_id, _role(role))

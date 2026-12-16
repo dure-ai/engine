@@ -324,12 +324,17 @@ def test_org_seed_matches_only_the_same_principal_table(current: Principals, sam
         ("*", "core", "member", "reserved"),
         ("seed", "core", "member", "reserved"),
         ("engine", "core", "member", "reserved"),
+        ("Seed", "core", "member", "reserved"),
+        ("ENGINE", "core", "member", "reserved"),
         ("dave", "*", "member", "reserved"),
+        ("da:ve", "core", "member", "':'"),
+        ("dave", "co:re", "member", "':'"),
         ("dave", "core", "superadmin", "role"),
     ],
     ids=[
         "blank-id", "empty-team", "id-spaces", "team-spaces", "nul", "tab", "newline",
-        "id-wildcard", "id-seed", "id-engine", "team-wildcard", "role",
+        "id-wildcard", "id-seed", "id-engine", "id-seed-capitalised", "id-engine-upper", "team-wildcard",
+        "id-colon", "team-colon", "role",
     ],
 )
 def test_registration_refuses_unusable_values(principal_id: str, team_id: str, role: str, problem: str) -> None:
@@ -539,13 +544,26 @@ def test_set_role_rejects_unregistered_principals(db: DbUnderTest, capsys) -> No
     assert "not registered" in err
 
 
-def test_set_role_reaches_a_stored_principal_whose_id_is_now_reserved(db: DbUnderTest, capsys) -> None:
+# Commands that name an existing principal, each with the first line it prints on success.
+NAMING_COMMANDS = {
+    "set-role": (("principal", "set-role", "--role", "reviewer"), "{id} is now reviewer"),
+    "token-issue": (("token", "issue", "--kind", "human"), "token (shown once, store it now):"),
+    "token-list": (("token", "list"), ""),
+}
+
+
+@pytest.mark.parametrize("command", list(NAMING_COMMANDS))
+@pytest.mark.parametrize("principal_id", ["engine", "Seed", "a:b"], ids=["reserved", "reserved-capitalised", "colon"])
+def test_commands_that_name_a_principal_reach_a_stored_id_the_rules_now_refuse(
+    db: DbUnderTest, capsys, principal_id: str, command: str
+) -> None:
     # Written outside the commands, as a principal stored before the id rules would be.
     run(capsys, *SEED)
-    execute(db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', 'engine', 'core', 'member')")
-    code, out, err = run(capsys, "principal", "set-role", "--org", "acme", "--principal", "engine", "--role", "reviewer")
+    execute(db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', %s, 'core', 'member')", principal_id)
+    words, first_line = NAMING_COMMANDS[command]
+    code, out, err = run(capsys, *words, "--org", "acme", "--principal", principal_id)
     assert code == 0, err
-    assert out == "engine is now reviewer\n"
+    assert out.splitlines()[:1] == ([first_line.format(id=principal_id)] if first_line else [])
 
 
 def test_set_role_refuses_to_demote_the_last_admin(db: DbUnderTest, capsys) -> None:
@@ -753,6 +771,10 @@ UNUSABLE_ARGUMENTS = {
     "add-principal-wildcard": _add(principal="*"),
     "add-principal-seed": _add(principal="seed"),
     "add-principal-engine": _add(principal="engine"),
+    "add-principal-seed-capitalised": _add(principal="Seed"),
+    "add-principal-engine-upper": _add(principal="ENGINE"),
+    "add-principal-colon": _add(principal="a:b"),
+    "add-team-colon": _add(team="co:re"),
     "add-team-wildcard": _add(team="*"),
     "add-principal-nul": _add(principal="carol\x00"),
     "add-principal-tab": _add(principal="carol\tada"),
@@ -764,6 +786,10 @@ UNUSABLE_ARGUMENTS = {
     "set-role-role": ("principal", "set-role", "--org", "acme", "--principal", "bob", "--role", "owner"),
     "list-principal-tab": ("token", "list", "--org", "acme", "--principal", "bob\tx"),
     "seed-admin-seed": _seed(admin="seed"),
+    "seed-admin-seed-capitalised": _seed(admin="Seed"),
+    "seed-member-engine-upper": _seed("ada", "core", "ENGINE:core:member"),
+    "seed-admin-colon": _seed(admin="a:b"),
+    "seed-team-colon": _seed(team="co:re"),
     "seed-team-wildcard": _seed(team="*"),
     "seed-admin-newline": _seed(admin="ada\nx"),
     "seed-member-engine": _seed("ada", "core", "engine:core:member"),

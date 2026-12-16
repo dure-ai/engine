@@ -20,11 +20,13 @@ ORG_WIDE_OWNER = "*"
 @dataclass(frozen=True)
 class NameRule:
     """What a stored id must look like: not blank, printable (no NUL, tab or newline, which would also break the
-    tab-separated `dure token list`), no spaces around it, and not one of the values reserved for this kind of
-    id. A reserved value would read as the org-wide scope or as a non-human actor in the audit trail."""
+    tab-separated `dure token list`), no spaces around it, none of the separator characters, and not one of the
+    values reserved for this kind of id in any letter case. A reserved value, or one that differs from it only in
+    case, would read as the org-wide scope or as a non-human actor in the audit trail."""
 
     kind: str
     reserved: frozenset[str] = frozenset()
+    separators: str = ""
 
     def check(self, text: str) -> None:
         """Raise ValueError naming the first problem, if there is one."""
@@ -34,13 +36,21 @@ class NameRule:
             raise ValueError(f"{self.kind} must be printable, got {text!r}")
         if text != text.strip():
             raise ValueError(f"{self.kind} must not have surrounding spaces, got {text!r}")
-        if text in self.reserved:
+        for separator in self.separators:
+            if separator in text:
+                raise ValueError(f"{self.kind} must not contain {separator!r}, got {text!r}")
+        if text.casefold() in {word.casefold() for word in self.reserved}:
             raise ValueError(f"{self.kind} {text!r} is reserved")
 
 
 NAME = NameRule("name")
-PRINCIPAL_ID = NameRule("principal id", frozenset({ORG_WIDE_OWNER, SEED_ACTOR, ENGINE_ACTOR}))
-TEAM_ID = NameRule("team id", frozenset({ORG_WIDE_OWNER}))
+# ':' separates the fields of `seed-org --member ID:TEAM:ROLE`. Refusing it in both ids means every principal
+# `principal add` accepts can also be named in a seed.
+MEMBER_SEPARATOR = ":"
+PRINCIPAL_ID = NameRule(
+    "principal id", frozenset({ORG_WIDE_OWNER, SEED_ACTOR, ENGINE_ACTOR}), separators=MEMBER_SEPARATOR
+)
+TEAM_ID = NameRule("team id", frozenset({ORG_WIDE_OWNER}), separators=MEMBER_SEPARATOR)
 
 
 @dataclass(frozen=True)
