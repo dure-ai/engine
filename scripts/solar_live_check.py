@@ -59,8 +59,7 @@ def main(out_path: str) -> int:
     run_key = os.urandom(32)  # throwaway key: this run's ledger rows go nowhere
     settings = LlmSettings.from_env()
     llm = SolarLlm(
-        settings.api_key,
-        budget_usd=settings.budget_usd,
+        settings,
         transport=recording,
         ledger=rows.append,
         prompt_hmac=hmac_sha256(run_key),

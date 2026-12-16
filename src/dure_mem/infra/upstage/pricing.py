@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -104,11 +103,10 @@ class BudgetGuard:
     """Keeps spent plus in-flight reservations within the cap. One instance per process; nothing is persisted."""
 
     def __init__(self, cap_usd: float | None) -> None:
+        """cap_usd comes from LlmSettings, which refuses a cap that is not a finite number >= 0."""
         if cap_usd is None:
-            # Logged here, not where the setting is read, so a SolarLlm built in code without a cap says so too.
+            # Logged here, not where the setting is read, so settings built in code without a cap say so too.
             log.warning("%s is not set: LLM calls have no cost cap (development only)", LLM_BUDGET_ENV)
-        elif not (math.isfinite(cap_usd) and cap_usd >= 0):
-            raise ValueError(f"budget cap must be a finite number >= 0, got {cap_usd!r}")
         self._cap_usd = cap_usd
         self._spent = 0.0
         self._reserved = 0.0

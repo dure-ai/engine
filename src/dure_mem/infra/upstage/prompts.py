@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, get_args
 
+from dure_mem.domain.text_norm import JsonValue
 from dure_mem.ports.llm import RationaleCode, Verdict
-
-type JsonValue = None | bool | int | float | str | Sequence[JsonValue] | Mapping[str, JsonValue]
 
 VERDICTS: tuple[Verdict, ...] = get_args(Verdict)
 RATIONALE_CODES: tuple[RationaleCode, ...] = get_args(RationaleCode)

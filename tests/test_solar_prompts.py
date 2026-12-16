@@ -4,7 +4,8 @@ from collections.abc import Mapping, Sequence
 
 import pytest
 
-from dure_mem.infra.upstage.prompts import EXTRACT_SCHEMA, JUDGE_SCHEMA, JsonValue
+from dure_mem.domain.text_norm import JsonValue
+from dure_mem.infra.upstage.prompts import EXTRACT_SCHEMA, JUDGE_SCHEMA
 
 
 def member(value: JsonValue, *path: str) -> JsonValue:

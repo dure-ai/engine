@@ -28,7 +28,7 @@ def content_object(content: str) -> Mapping[str, object]:
     except ValueError as e:
         raise LlmUnavailableError("invalid_response", f"content is not JSON: {e}") from None
     fields = _fields(data)
-    if not isinstance(data, dict):
+    if fields is None:
         raise LlmUnavailableError("invalid_response", "content is not a JSON object")
     try:
         # json.loads accepts an unpaired surrogate escape, which would fail the next request's encode.
@@ -52,6 +52,8 @@ def extract_result(data: Mapping[str, object]) -> tuple[list[ExtractedClaimDraft
 
 def _claim(item: object) -> ExtractedClaimDraft:
     fields = _fields(item)
+    if fields is None:
+        raise LlmUnavailableError("invalid_response", "extract: a claim has the wrong shape")
     match fields.get("claim_text"), fields.get("quote_text"), _array(fields.get("conditions")):
         case str() as claim, str() as quote, list() as conditions:
             return ExtractedClaimDraft(claim, quote, tuple(_condition(c) for c in conditions))
@@ -61,6 +63,8 @@ def _claim(item: object) -> ExtractedClaimDraft:
 
 def _condition(item: object) -> Condition:
     fields = _fields(item)
+    if fields is None:
+        raise LlmUnavailableError("invalid_response", "extract: a condition has the wrong shape")
     match fields.get("key"), fields.get("value"), fields.get("quote_text"):
         case str() as key, str() as value, str() as quote:
             return Condition(key, value, quote)
@@ -68,9 +72,9 @@ def _condition(item: object) -> Condition:
             raise LlmUnavailableError("invalid_response", "extract: a condition has the wrong shape")
 
 
-def _fields(value: object) -> Mapping[str, object]:
-    """A JSON object's fields, or no fields when the value is not an object. JSON object keys are always strings."""
-    return cast(Mapping[str, object], value) if isinstance(value, dict) else {}
+def _fields(value: object) -> Mapping[str, object] | None:
+    """A JSON object's fields, or None when the value is not an object. JSON object keys are always strings."""
+    return cast(Mapping[str, object], value) if isinstance(value, dict) else None
 
 
 def _array(value: object) -> list[object] | None:

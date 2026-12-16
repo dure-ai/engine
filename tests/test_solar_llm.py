@@ -116,19 +116,18 @@ class Script:
 
 
 def client(
-    script: Any, *, budget: float | None = None, now: datetime = NOW, **kw: Any
+    script: Any, *, budget: float | None = None, now: datetime = NOW, **settings: Any
 ) -> tuple[SolarLlm, list[LedgerRow], list[float]]:
+    """A SolarLlm on script; settings are LlmSettings fields other than the key and the cap."""
     rows: list[LedgerRow] = []
     sleeps: list[float] = []
     llm = SolarLlm(
-        "test-key",
-        budget_usd=budget,
+        LlmSettings("test-key", budget_usd=budget, **settings),
         prompt_hmac=PROMPT_HMAC,
         transport=script,
         clock=lambda: now,
         sleep=sleeps.append,
         ledger=rows.append,
-        **kw,
     )
     return llm, rows, sleeps
 
@@ -458,14 +457,14 @@ def test_the_reservation_is_released_when_a_call_fails(response: HttpResponse | 
 
 def test_a_client_built_without_a_cap_says_so(caplog: pytest.LogCaptureFixture):
     with caplog.at_level(logging.WARNING):
-        SolarLlm("k", budget_usd=None, prompt_hmac=PROMPT_HMAC)
+        SolarLlm(LlmSettings("k", budget_usd=None), prompt_hmac=PROMPT_HMAC)
     assert [r.getMessage() for r in caplog.records] == [NO_CAP_WARNING]
 
 
 @pytest.mark.parametrize("budget", [0.0, 2.5], ids=["zero", "positive"])
 def test_a_client_built_with_a_cap_does_not_warn(caplog: pytest.LogCaptureFixture, budget: float):
     with caplog.at_level(logging.WARNING):
-        SolarLlm("k", budget_usd=budget, prompt_hmac=PROMPT_HMAC)
+        SolarLlm(LlmSettings("k", budget_usd=budget), prompt_hmac=PROMPT_HMAC)
     assert caplog.records == []
 
 
@@ -480,48 +479,23 @@ def test_startup_without_a_budget_logs_one_warning_naming_the_variable(
         monkeypatch.setenv("DURE_LLM_BUDGET_USD", value)
     with caplog.at_level(logging.WARNING):
         settings = LlmSettings.from_env()
-        SolarLlm(settings.api_key, budget_usd=settings.budget_usd, prompt_hmac=PROMPT_HMAC)
+        SolarLlm(LlmSettings(settings.api_key, budget_usd=settings.budget_usd), prompt_hmac=PROMPT_HMAC)
     assert [r.getMessage() for r in caplog.records] == [NO_CAP_WARNING]
 
 
 # Construction
 
 
-@pytest.mark.parametrize("key", ["", "test-key\n", "test-key\r\n", "test key", "test\tkey", "test-kéy"])
-def test_a_key_that_cannot_go_in_a_header_fails_at_construction_without_showing_it(key: str):
-    with pytest.raises(ValueError) as e:
-        SolarLlm(key, budget_usd=None, prompt_hmac=PROMPT_HMAC)
-    assert "test" not in str(e.value)
-
-
 def test_a_naive_clock_fails_at_construction():
     with pytest.raises(ValueError, match="timezone"):
-        SolarLlm("k", budget_usd=None, prompt_hmac=PROMPT_HMAC, clock=lambda: datetime(2026, 12, 12))
+        SolarLlm(LlmSettings("k", budget_usd=None), prompt_hmac=PROMPT_HMAC, clock=lambda: datetime(2026, 12, 12))
 
 
 def test_a_price_table_that_does_not_cover_the_start_time_fails_at_construction(monkeypatch: pytest.MonkeyPatch):
     ended = PriceBand("ended", None, datetime(2026, 1, 1, tzinfo=UTC), 0.01, 0.04, 0.001)
     monkeypatch.setattr(pricing, "PRICES", (ended,))
     with pytest.raises(LookupError, match="no price band"):
-        SolarLlm("k", budget_usd=None, prompt_hmac=PROMPT_HMAC, clock=lambda: NOW)
-
-
-@pytest.mark.parametrize("budget", [math.nan, math.inf, -1.0])
-def test_a_budget_that_is_not_a_finite_non_negative_number_fails_at_construction(budget: float):
-    with pytest.raises(ValueError, match="budget"):
-        SolarLlm("k", budget_usd=budget, prompt_hmac=PROMPT_HMAC)
-
-
-@pytest.mark.parametrize("limit", [0, -1])
-def test_an_org_concurrency_limit_below_one_fails_at_construction(limit: int):
-    with pytest.raises(ValueError, match="max_concurrent_per_org"):
-        SolarLlm("k", budget_usd=None, prompt_hmac=PROMPT_HMAC, max_concurrent_per_org=limit)
-
-
-@pytest.mark.parametrize("limit", [0, -1])
-def test_a_key_concurrency_limit_below_one_fails_at_construction(limit: int):
-    with pytest.raises(ValueError, match="max_concurrent_per_key"):
-        SolarLlm("k", budget_usd=None, prompt_hmac=PROMPT_HMAC, max_concurrent_per_key=limit)
+        SolarLlm(LlmSettings("k", budget_usd=None), prompt_hmac=PROMPT_HMAC, clock=lambda: NOW)
 
 
 # 429 and retries
@@ -811,8 +785,7 @@ def with_failing_ledger(response: HttpResponse | Exception) -> SolarLlm:
         raise ConnectionError(f"DETAIL: Failing row contains ({row.prompt_hmac!r})")
 
     return SolarLlm(
-        "test-key",
-        budget_usd=None,
+        LlmSettings("test-key", budget_usd=None),
         prompt_hmac=lambda b: b"keyed-hash",
         transport=Script(response),
         clock=lambda: NOW,
@@ -1091,11 +1064,8 @@ def redirecting_api(request: pytest.FixtureRequest) -> Iterator[RedirectServers]
 def test_redirect_is_not_followed_so_the_key_stays_on_base_url(redirecting_api: RedirectServers):
     """The real urllib transport: a 3xx fails the call and the other host gets nothing."""
     llm = SolarLlm(
-        "test-key",
-        budget_usd=None,
+        LlmSettings("test-key", budget_usd=None, base_url=f"http://127.0.0.1:{redirecting_api.api_port}/v1", timeout=5.0),
         prompt_hmac=PROMPT_HMAC,
-        base_url=f"http://127.0.0.1:{redirecting_api.api_port}/v1",
-        timeout=5.0,
     )
     with pytest.raises(LlmUnavailableError) as e:
         llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
@@ -1146,7 +1116,7 @@ def reservation_of_one_call(org: str) -> float:
         reserved.append(probe.reserved_usd)
         return ok(judge())
 
-    probe = SolarLlm("k", budget_usd=None, prompt_hmac=PROMPT_HMAC, transport=measuring, clock=lambda: NOW)
+    probe = SolarLlm(LlmSettings("k", budget_usd=None), prompt_hmac=PROMPT_HMAC, transport=measuring, clock=lambda: NOW)
     _ = probe.compare_claim(ExtractedClaimDraft(org, org, ()), EXISTING, scope=SCOPE)
     (one_call,) = reserved
     return one_call
@@ -1164,7 +1134,7 @@ def start_calls(llm: SolarLlm, orgs: list[str]) -> list[Future[object]]:
 
 def test_calls_per_org_are_limited_and_other_orgs_are_not_held_up():
     gate = Gate()
-    llm = SolarLlm("k", budget_usd=None, prompt_hmac=PROMPT_HMAC, transport=gate, max_concurrent_per_org=2)
+    llm = SolarLlm(LlmSettings("k", budget_usd=None, max_concurrent_per_org=2), prompt_hmac=PROMPT_HMAC, transport=gate)
     futures = start_calls(llm, ["org-a"] * 5 + ["org-b"] * 2)
     for _ in range(4):  # two org-a and two org-b calls get in
         assert gate.arrived.acquire(timeout=5)
@@ -1180,12 +1150,10 @@ def test_a_call_waiting_for_its_org_slot_holds_no_reservation():
     one_call = reservation_of_one_call("org-a")
     gate = Gate()
     llm = SolarLlm(
-        "k",
-        budget_usd=one_call * 2.5,
+        LlmSettings("k", budget_usd=one_call * 2.5, max_concurrent_per_org=1),
         prompt_hmac=PROMPT_HMAC,
         transport=gate,
         clock=lambda: NOW,
-        max_concurrent_per_org=1,
     )
     futures = start_calls(llm, ["org-a"])
     assert gate.arrived.acquire(timeout=5)
@@ -1201,7 +1169,9 @@ def test_a_call_waiting_for_its_org_slot_holds_no_reservation():
 def test_calls_across_orgs_are_limited_per_api_key():
     gate = Gate()
     llm = SolarLlm(
-        "k", budget_usd=None, prompt_hmac=PROMPT_HMAC, transport=gate, max_concurrent_per_org=2, max_concurrent_per_key=3
+        LlmSettings("k", budget_usd=None, max_concurrent_per_org=2, max_concurrent_per_key=3),
+        prompt_hmac=PROMPT_HMAC,
+        transport=gate,
     )
     futures = start_calls(llm, ["org-a", "org-a", "org-b", "org-b"])
     for _ in range(3):
@@ -1217,7 +1187,9 @@ def test_a_call_waiting_for_its_org_slot_holds_no_key_slot():
     """The org slot is taken before the key slot, so org-a's queued calls cannot hold the key slots that org-b needs."""
     gate = Gate()
     llm = SolarLlm(
-        "k", budget_usd=None, prompt_hmac=PROMPT_HMAC, transport=gate, max_concurrent_per_org=1, max_concurrent_per_key=2
+        LlmSettings("k", budget_usd=None, max_concurrent_per_org=1, max_concurrent_per_key=2),
+        prompt_hmac=PROMPT_HMAC,
+        transport=gate,
     )
     futures = start_calls(llm, ["org-a", "org-a", "org-a"])
     assert gate.arrived.acquire(timeout=5)
@@ -1239,13 +1211,16 @@ def test_a_call_waiting_for_a_key_slot_holds_no_reservation():
         reserved_during_call.append(probe.reserved_usd)
         return ok(judge())
 
-    probe = SolarLlm("k", budget_usd=None, prompt_hmac=PROMPT_HMAC, transport=measuring, clock=lambda: NOW)
+    probe = SolarLlm(LlmSettings("k", budget_usd=None), prompt_hmac=PROMPT_HMAC, transport=measuring, clock=lambda: NOW)
     _ = probe.compare_claim(ExtractedClaimDraft("org-1", "org-1", ()), EXISTING, scope=SCOPE)
     (one_call,) = reserved_during_call
 
     gate = Gate()
     llm = SolarLlm(
-        "k", budget_usd=one_call * 1.5, prompt_hmac=PROMPT_HMAC, transport=gate, clock=lambda: NOW, max_concurrent_per_key=1
+        LlmSettings("k", budget_usd=one_call * 1.5, max_concurrent_per_key=1),
+        prompt_hmac=PROMPT_HMAC,
+        transport=gate,
+        clock=lambda: NOW,
     )
     futures = start_calls(llm, ["org-1", "org-2"])
     assert gate.arrived.acquire(timeout=5)
@@ -1259,7 +1234,7 @@ def test_budget_counts_calls_still_in_flight():
     """Two concurrent calls that fit the budget one at a time but not together: the second is refused unsent."""
     one_call = reservation_of_one_call("org-1")
     gate = Gate()
-    llm = SolarLlm("k", budget_usd=one_call * 1.5, prompt_hmac=PROMPT_HMAC, transport=gate, clock=lambda: NOW)
+    llm = SolarLlm(LlmSettings("k", budget_usd=one_call * 1.5), prompt_hmac=PROMPT_HMAC, transport=gate, clock=lambda: NOW)
     futures = start_calls(llm, ["org-1", "org-2"])
     assert gate.arrived.acquire(timeout=5)
     assert not gate.arrived.acquire(timeout=0.2)  # the second call was refused without reaching the transport
@@ -1285,7 +1260,11 @@ def test_a_call_counts_once_while_its_ledger_row_is_written():
         return ok(judge())
 
     probe = SolarLlm(
-        "k", budget_usd=None, prompt_hmac=PROMPT_HMAC, transport=measuring, clock=lambda: NOW, ledger=probe_rows.append
+        LlmSettings("k", budget_usd=None),
+        prompt_hmac=PROMPT_HMAC,
+        transport=measuring,
+        clock=lambda: NOW,
+        ledger=probe_rows.append,
     )
     _ = probe.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     (estimate,) = reserved_during_call
@@ -1305,10 +1284,12 @@ def test_a_call_counts_once_while_its_ledger_row_is_written():
             assert leave_sink.wait(5)
 
     llm = SolarLlm(
-        "k",
-        budget_usd=cap,
+        LlmSettings("k", budget_usd=cap),
         prompt_hmac=PROMPT_HMAC,
-        transport=lambda url, headers, body, timeout: ok(judge()),
+        transport=lambda url,
+        headers,
+        body,
+        timeout: ok(judge()),
         clock=lambda: NOW,
         ledger=blocking_sink,
     )
@@ -1337,7 +1318,7 @@ def test_a_failing_prompt_hmac_fails_before_anything_is_sent():
     def failing_hmac(body: bytes) -> bytes:
         raise RuntimeError("hmac key is missing")
 
-    llm = SolarLlm("k", budget_usd=1.0, prompt_hmac=failing_hmac, transport=transport, clock=lambda: NOW)
+    llm = SolarLlm(LlmSettings("k", budget_usd=1.0), prompt_hmac=failing_hmac, transport=transport, clock=lambda: NOW)
     with pytest.raises(RuntimeError):
         llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     assert sent == []
@@ -1361,13 +1342,11 @@ def test_a_slow_ledger_write_does_not_hold_the_org_slot():
         return ok(judge())
 
     llm = SolarLlm(
-        "k",
-        budget_usd=None,
+        LlmSettings("k", budget_usd=None, max_concurrent_per_org=1),
         prompt_hmac=PROMPT_HMAC,
         transport=transport,
         clock=lambda: NOW,
         ledger=blocking_sink,
-        max_concurrent_per_org=1,
     )
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(llm.compare_claim, CANDIDATE, EXISTING, scope=SCOPE)
@@ -1397,13 +1376,11 @@ def test_a_slow_ledger_write_does_not_hold_the_key_slot():
         return ok(judge())
 
     llm = SolarLlm(
-        "k",
-        budget_usd=None,
+        LlmSettings("k", budget_usd=None, max_concurrent_per_key=1),
         prompt_hmac=PROMPT_HMAC,
         transport=transport,
         clock=lambda: NOW,
         ledger=blocking_sink,
-        max_concurrent_per_key=1,
     )
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(llm.compare_claim, CANDIDATE, EXISTING, scope=ScopeRef("org-a", "team", "t"))
