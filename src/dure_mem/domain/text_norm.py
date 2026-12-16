@@ -31,6 +31,12 @@ _SHA256_BYTES = 32
 _WHITE_SPACE = (*range(0x09, 0x0E), 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000)
 _AS_SPACE = MappingProxyType(dict.fromkeys(_WHITE_SPACE, " "))
 
+# Hashed in front of the text, so that the same bytes as a record and as a quote give two digests even where one key
+# serves both. Each label ends in a zero byte, so no label is the start of another. diff_hmac hashes no label: it has
+# its own key, and canonical JSON never starts with the letter these labels start with.
+_CONTENT_LABEL = b"dure.content\x00"
+_QUOTE_LABEL = b"dure.quote\x00"
+
 
 class SurrogateError(ValueError):
     """The text holds an unpaired surrogate. It has no UTF-8 form, so it cannot be hashed or stored."""
@@ -168,17 +174,18 @@ def _keyed_hash(key: bytes, data: bytes) -> bytes:
 
 
 def content_hmac(key: bytes, text: str) -> bytes:
-    """The 32 bytes that stand for a record's text in the log: HMAC-SHA256 over its NFC form in UTF-8.
+    """The 32 bytes that stand for a record's text in the log: HMAC-SHA256 over the content label and the text's NFC
+    form in UTF-8.
 
     A composed and a decomposed copy of one document get the same digest, so the second is a duplicate of the
     first and a tombstone for one stops the other. Whitespace is not folded: a reformatted document is new text.
     """
-    return _keyed_hash(key, nfc(text).encode())
+    return _keyed_hash(key, _CONTENT_LABEL + nfc(text).encode())
 
 
 def quote_norm_hmac(key: bytes, quote: str) -> bytes:
-    """The 32 bytes a quote is suppressed by: HMAC-SHA256 over quote_norm(quote) in UTF-8."""
-    return _keyed_hash(key, quote_norm(quote).encode())
+    """The 32 bytes a quote is suppressed by: HMAC-SHA256 over the quote label and quote_norm(quote) in UTF-8."""
+    return _keyed_hash(key, _QUOTE_LABEL + quote_norm(quote).encode())
 
 
 def diff_hmac(key: bytes, payload: JsonValue) -> bytes:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import struct
 import sys
 import unicodedata
+from collections.abc import Callable
 
 import pytest
 
@@ -434,13 +435,15 @@ def test_jcs_rejects_what_is_not_json(value: object, message: str) -> None:
 
 CONTENT_KEY = b"test-content-key"
 CONTENT_TEXT = "금요일에는 배포하지 않는다.\n단, 장애 대응 핫픽스는 예외로 한다."
-# openssl dgst -sha256 -hmac test-content-key over the 89 UTF-8 bytes of CONTENT_TEXT, not computed with this code.
-CONTENT_DIGEST = "e981a1c7ebad1959e01141375822146490956195faefba0f823bebf06b803342"
+# openssl dgst -sha256 -hmac test-content-key over 102 bytes: the 12 of "dure.content", a zero byte and the 89 UTF-8
+# bytes of CONTENT_TEXT. Not computed with this code.
+CONTENT_DIGEST = "c6139d6b270834dc66571bde043c34c0712c68c73edc98520edde715a46c8932"
 
 QUOTE_KEY = b"test-quote-key"
 QUOTE = "금요일에는 배포하지 않는다."
-# openssl dgst -sha256 -hmac test-quote-key over the 39 UTF-8 bytes of QUOTE.
-QUOTE_DIGEST = "846c0e19f3fe3b1587717b6b1cc587ef72a2b87918608a2a28640d375e079a42"
+# openssl dgst -sha256 -hmac test-quote-key over 50 bytes: the 10 of "dure.quote", a zero byte and the 39 UTF-8
+# bytes of QUOTE.
+QUOTE_DIGEST = "dd1a0927052e9ada85f9e8bf2f19eaeda757faa8f0d3cf084de90f4b8f0990ba"
 
 
 def test_content_hmac_of_a_known_text() -> None:
@@ -516,6 +519,24 @@ def test_quote_norm_hmac_refuses_an_empty_key() -> None:
 def test_only_the_quote_digest_folds_whitespace() -> None:
     assert quote_norm_hmac(QUOTE_KEY, "a  b") == quote_norm_hmac(QUOTE_KEY, "a b")
     assert content_hmac(QUOTE_KEY, "a  b") != content_hmac(QUOTE_KEY, "a b")
+
+
+def test_a_record_and_a_quote_of_the_same_bytes_get_different_digests_under_one_key() -> None:
+    # Neither NFC nor folding changes this text, so the two functions are given the same bytes to hash.
+    assert nfc(QUOTE) == quote_norm(QUOTE) == QUOTE
+    assert content_hmac(QUOTE_KEY, QUOTE) != quote_norm_hmac(QUOTE_KEY, QUOTE)
+
+
+@pytest.mark.parametrize("text_digest", [content_hmac, quote_norm_hmac], ids=["content", "quote"])
+def test_a_text_that_is_canonical_json_does_not_get_the_digest_of_that_payload(
+    text_digest: Callable[[bytes, str], bytes],
+) -> None:
+    payload: JsonValue = {"a": 1}
+    text = '{"a":1}'
+    # The text is the bytes diff_hmac hashes for this payload, and both text digests take it as it is.
+    assert jcs(payload) == text.encode()
+    assert nfc(text) == quote_norm(text) == text
+    assert text_digest(b"one-key", text) != diff_hmac(b"one-key", payload)
 
 
 KEY = b"test-diff-key"
