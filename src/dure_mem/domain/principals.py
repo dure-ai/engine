@@ -29,20 +29,32 @@ class NameRule:
 
     def check(self, text: str) -> None:
         """Raise ValueError naming the first problem, if there is one."""
+        if (problem := self.problem(text)) is not None:
+            raise ValueError(problem)
+
+    def problem(self, text: object) -> str | None:
+        """The first problem with text, or None. For a value object that reports all its fields' problems at
+        once; text that is not a string at all is a problem too."""
+        if not isinstance(text, str):
+            return f"{self.kind} must be a string, got {type(text).__name__}"
         if not text.strip():
-            raise ValueError(f"{self.kind} must not be blank")
+            return f"{self.kind} must not be blank"
         if not text.isprintable():
-            raise ValueError(f"{self.kind} must be printable, got {text!r}")
+            return f"{self.kind} must be printable, got {text!r}"
         if text != text.strip():
-            raise ValueError(f"{self.kind} must not have surrounding spaces, got {text!r}")
+            return f"{self.kind} must not have surrounding spaces, got {text!r}"
         for separator in self.separators:
             if separator in text:
-                raise ValueError(f"{self.kind} must not contain {separator!r}, got {text!r}")
+                return f"{self.kind} must not contain {separator!r}, got {text!r}"
         if text.casefold() in {word.casefold() for word in self.reserved}:
-            raise ValueError(f"{self.kind} {text!r} is reserved")
+            return f"{self.kind} {text!r} is reserved"
+        return None
 
 
 NAME = NameRule("name")
+# The operator commands check an org id with NAME; this is the same rule, named for the messages of the identity
+# values in domain/models.py, so every org the operator creates is usable there.
+ORG_ID = NameRule("org id")
 # ':' separates the fields of `seed-org --member ID:TEAM:ROLE`. Refusing it in both ids means every principal
 # `principal add` accepts can also be named in a seed.
 MEMBER_SEPARATOR = ":"
