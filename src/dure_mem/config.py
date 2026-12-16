@@ -21,7 +21,9 @@ _URI_PREFIXES = ("postgresql://", "postgres://")
 # One port, or one per host; an empty entry means the default.
 _PORT_LIST = re.compile(r"[0-9]*(?:,[0-9]*)*")
 _UNPARSEABLE = "<unparseable database url>"
-_AMBIGUOUS = "<ambiguous database url: percent-encode special characters in the user and password>"
+# The shape rule also refuses a raw @ or ? that libpq reads fine, such as ?application_name=a@b, so the advice
+# covers the whole URL, not the user and password only.
+_AMBIGUOUS = "<ambiguous database url: percent-encode @, / and ? anywhere in the url>"
 
 
 @dataclass(frozen=True)
@@ -67,8 +69,12 @@ class DbUrl:
         query parameters after the URI parts, so a later parameter can overwrite a field that held part of the
         password; the parsed fields cannot show that, the raw text can. A URI passes only with at most one @, no /
         or ? before it, and a port of digits. A URI with no @ whose password is all digits still passes, because it
-        reads as a valid host:port (postgresql://app:12345/dure). A key=value string cannot split: each value ends
-        at a space unless quoted."""
+        reads as a valid host:port (postgresql://app:12345/dure).
+
+        A key=value string is not checked. A value ends at a space unless quoted, but libpq keeps the last of a
+        repeated keyword, so text after the password can still become another field: in "user=app password=abc
+        user=SECRETPART" the user is SECRETPART. That reads the same as a valid string, so it cannot be detected
+        here and such a string is shown as libpq parses it."""
         if not self.text.startswith(_URI_PREFIXES):
             return False
         after_prefix = self.text.split("://", 1)[1]

@@ -80,5 +80,5 @@ def test_connect_refuses_a_url_split_inside_the_password() -> None:
     with pytest.raises(DbConnectError) as caught:
         connect(url)
     assert str(caught.value) == (
-        "cannot connect to <ambiguous database url: percent-encode special characters in the user and password>"
+        "cannot connect to <ambiguous database url: percent-encode @, / and ? anywhere in the url>"
     )

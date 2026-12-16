@@ -85,7 +85,7 @@ def test_operator_settings_give_connect_the_whole_url() -> None:
     assert OperatorSettings(migrator=DbUrl(CLEAN)).migrator_url == CLEAN
 
 
-AMBIGUOUS = "<ambiguous database url: percent-encode special characters in the user and password>"
+AMBIGUOUS = "<ambiguous database url: percent-encode @, / and ? anywhere in the url>"
 
 
 @pytest.mark.parametrize(
@@ -178,6 +178,32 @@ def test_db_url_hides_an_unparseable_url(url: str) -> None:
 
     assert db_url.redacted() == "<unparseable database url>"
     assert db_url.is_unambiguous is False
+
+
+def test_settings_refuse_an_at_sign_in_a_query_parameter_and_say_to_encode_it_anywhere() -> None:
+    # libpq reads this URL fine, but the shape rule cannot tell it from a split password, so it is refused and
+    # the message must not point at the user and password only.
+    url = "postgresql://app:s3cret@db.internal:5432/dure?application_name=a@b"
+    assert conninfo.conninfo_to_dict(url)["application_name"] == "a@b"
+
+    with pytest.raises(ValueError) as caught:
+        DbSettings(app=DbUrl(url))
+
+    assert str(caught.value) == (
+        "DURE_DB_URL is not a usable database url: "
+        "<ambiguous database url: percent-encode @, / and ? anywhere in the url>"
+    )
+
+
+def test_db_url_cannot_see_a_repeated_keyword_in_a_key_value_string() -> None:
+    # A documented limit: libpq keeps the last of a repeated keyword, so text written after the password can
+    # become the user name, and nothing in the parsed fields or the raw text tells it from a valid string.
+    url = "host=127.0.0.1 user=dure_migrator password=abc user=SECRETPART dbname=dure"
+
+    db_url = DbUrl(url)
+
+    assert db_url.is_unambiguous is True
+    assert db_url.redacted() == "SECRETPART@127.0.0.1:/dure"
 
 
 def test_db_url_repr_hides_the_password() -> None:
