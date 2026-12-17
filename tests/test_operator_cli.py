@@ -19,7 +19,7 @@ from psycopg import conninfo
 from dure_mem.adapters import cli
 from dure_mem.adapters.cli import main
 from dure_mem.config import MIGRATOR_URL_ENV
-from dure_mem.domain.models import CallerPrincipal
+from dure_mem.domain.models import CallerPrincipal, InternalCapability, ScopeRef
 from dure_mem.domain.principals import (
     OperatorError,
     OrgSeed,
@@ -767,8 +767,9 @@ def test_principal_add_library_call_refuses_an_unseeded_org(db: DbUnderTest) -> 
     assert snapshot(db) == NOTHING
 
 
-# The operator commands and CallerPrincipal check an org id with one rule (ORG_ID). An org the operator seeds is
-# usable by its callers, and an org id it refuses is refused by both with the same message.
+# The operator commands and the domain models (CallerPrincipal, ScopeRef, InternalCapability) check an org id with
+# one rule (ORG_ID). An org the operator seeds is usable by its callers, its scopes and its internal capabilities,
+# and an org id the operator refuses is refused by a caller with the same message.
 def _seed_org(org_id: str) -> list[str]:
     return ["seed-org", "--org", org_id, "--admin", "ada", "--team", "core"]
 
@@ -783,10 +784,14 @@ def test_an_org_the_operator_seeds_is_usable_by_its_callers(
 ) -> None:
     code, _, _ = run(capsys, *_seed_org(org_id))
     caller = _caller_in(org_id)
+    scope = ScopeRef(org_id, "org", "*")
+    capability = InternalCapability("auto_confirm", org_id, "r")
 
     assert code == 0
     assert query(db, "SELECT org_id FROM release_pointers") == [(org_id,)]
     assert caller.org_id == org_id
+    assert scope.org_id == org_id
+    assert capability.org_id == org_id
 
 
 @pytest.mark.parametrize(
