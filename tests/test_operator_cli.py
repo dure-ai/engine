@@ -417,6 +417,26 @@ def test_unknown_scopes_are_a_usage_error_before_any_connection(
     assert err.endswith("error: unknown scopes: 'memory:all', 'memory:raed'\n")
 
 
+@pytest.mark.parametrize(
+    ("argv", "suggestion"),
+    [
+        (["tokn"], "invalid choice: 'tokn', maybe you meant 'token'?"),
+        (["token", "isue"], "invalid choice: 'isue', maybe you meant 'issue'?"),
+        (["principal", "ad"], "invalid choice: 'ad', maybe you meant 'add'?"),
+    ],
+    ids=["command", "token-action", "principal-action"],
+)
+def test_a_misspelled_subcommand_is_a_usage_error_that_suggests_the_closest_one(
+    capsys, monkeypatch: pytest.MonkeyPatch, argv: list[str], suggestion: str
+) -> None:
+    monkeypatch.delenv(MIGRATOR_URL_ENV, raising=False)
+    with pytest.raises(SystemExit) as exited:
+        main(argv)
+    _, err = capsys.readouterr()
+    assert exited.value.code == 2
+    assert suggestion in err
+
+
 def insert_token(db: DbUnderTest, token_id: str, scopes: list[str]) -> None:
     execute(
         db,
