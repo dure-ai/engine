@@ -38,7 +38,7 @@ packages = ["src/dure_mem"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
-# The one Python that requires-python allows.
+# Same minor as requires-python, so ruff checks syntax against the Python that runs the code.
 [tool.ruff]
 target-version = "py314"
 line-length = 120

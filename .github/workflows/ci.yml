@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each supported server. uv installs the Python that .python-version names, as in the lint job.
+        # Each supported PostgreSQL image. uv installs the Python that .python-version names, as in the lint job.
         pg: ["0.8.7-pg16", "0.8.7-pg17"]
     env:
       # conftest fails instead of skipping the database tests when CI is set and this is missing. The user,
