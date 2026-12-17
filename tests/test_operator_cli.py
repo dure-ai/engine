@@ -1,7 +1,5 @@
 """The dure operator commands against a migrated database."""
 
-from __future__ import annotations
-
 import ast
 import time
 from collections.abc import Callable, Generator
@@ -427,7 +425,7 @@ def test_unknown_scopes_are_a_usage_error_before_any_connection(
     ids=["command", "token-action", "principal-action"],
 )
 def test_a_misspelled_subcommand_is_a_usage_error_that_suggests_the_closest_one(
-    capsys, monkeypatch: pytest.MonkeyPatch, argv: list[str], suggestion: str
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, argv: list[str], suggestion: str
 ) -> None:
     monkeypatch.delenv(MIGRATOR_URL_ENV, raising=False)
     with pytest.raises(SystemExit) as exited:
