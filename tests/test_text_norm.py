@@ -61,6 +61,17 @@ def test_the_surrogate_error_is_not_chained_to_the_library_error() -> None:
     assert ours.value.__cause__ is None
 
 
+def test_nfc_runs_on_unicode_16() -> None:
+    # A stored digest cannot be taken again, so a Python with other Unicode data must not pass unnoticed.
+    assert unicodedata.unidata_version == "16.0.0"
+
+
+def test_nfc_orders_a_mark_that_unicode_16_assigned() -> None:
+    # Unicode 16.0 assigned U+0897. Older data does not know it and leaves it in front of the mark below.
+    arabic_pepet, combining_grave_below = chr(0x897), chr(0x316)
+    assert nfc("a" + arabic_pepet + combining_grave_below) == "a" + combining_grave_below + arabic_pepet
+
+
 # The Unicode White_Space property, listed one by one here and not as the ranges the code uses.
 WHITE_SPACE = [
     0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x0020, 0x0085, 0x00A0, 0x1680,
