@@ -14,7 +14,6 @@ from dure_mem.domain.models import (
     InternalCapabilityKind,
     ScopeRef,
 )
-from dure_mem.domain.principals import NAME
 
 VALID_CALLER: dict[str, Any] = {
     "org_id": "o1",
@@ -176,18 +175,3 @@ def test_internal_capability_refuses_an_invalid_field(kind: Any, org_id: str, re
         _ = InternalCapability(kind, org_id, reason)
 
     assert str(caught.value) == f"invalid internal capability: {problem}"
-
-
-@pytest.mark.parametrize("org_id", ["acme:eu", "*", "ACME"], ids=["separator", "star", "upper-case"])
-def test_an_org_id_the_operator_commands_accept_is_accepted(org_id: str) -> None:
-    # The operator commands check an org id with NAME, which reserves nothing and has no separators; an org they
-    # create must also be usable by its callers, scopes and capabilities.
-    NAME.check(org_id)
-
-    built = (
-        _caller_with(org_id=org_id),
-        ScopeRef(org_id, "org", "*"),
-        InternalCapability("auto_confirm", org_id, "r"),
-    )
-
-    assert [value.org_id for value in built] == [org_id, org_id, org_id]

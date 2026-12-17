@@ -51,9 +51,10 @@ class NameRule:
         return None
 
 
+# Any usable name: the operator commands take it for a principal or token they only look up (adapters/cli.py).
 NAME = NameRule("name")
-# The operator commands check an org id with NAME; this is the same rule, named for the messages of the identity
-# values in domain/models.py, so every org the operator creates is usable there.
+# The one rule for an org id. The operator commands and the identity values of domain/models.py both check with
+# it, so every org the operator creates is usable there. It reserves nothing and allows ':'.
 ORG_ID = NameRule("org id")
 # ':' separates the fields of `seed-org --member ID:TEAM:ROLE`. Refusing it in both ids means every principal
 # `principal add` accepts can also be named in a seed.
