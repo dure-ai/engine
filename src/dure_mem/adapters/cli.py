@@ -1,8 +1,6 @@
 """The `dure` operator commands. They connect only through DURE_MIGRATOR_DB_URL and are not mounted on any
 HTTP server: in 0.1 they are the only way to change principals and tokens."""
 
-from __future__ import annotations
-
 import argparse
 import sys
 from collections.abc import Callable, Sequence

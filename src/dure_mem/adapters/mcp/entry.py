@@ -5,8 +5,6 @@ Row visibility and owner rules (a forged scope or owner_id) need the storage lay
 inside each tool, not here.
 """
 
-from __future__ import annotations
-
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
