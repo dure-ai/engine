@@ -12,7 +12,6 @@ still returns its answer or raises its LlmUnavailableError: the call is paid and
 
 from __future__ import annotations
 
-import hmac
 import json
 import logging
 import threading
@@ -62,14 +61,6 @@ log = logging.getLogger(__name__)
 
 # version_tag names this id. Each call's meta names the id the response returned, which is the one that answered.
 PINNED_MODEL_ID = "solar-mini-4-5-261203"
-
-
-def hmac_sha256(key: bytes) -> Callable[[bytes], bytes]:
-    """The `prompt_hmac` for SolarLlm: HMAC-SHA256 of the request body under key."""
-    if not key:
-        # An empty key still gives a digest, but anyone can compute it, so it is no longer a keyed hash.
-        raise ValueError("the prompt HMAC key is empty")
-    return lambda body: hmac.new(key, body, "sha256").digest()
 
 
 @dataclass(frozen=True)
@@ -280,6 +271,8 @@ class SolarLlm:
             body=body,
             band=price_at(self._clock()),
             reservation=Usage.estimated(payload, self._settings.max_tokens),
+            # The body as it is sent, with no label in front, unlike the content and quote digests: it is a JSON
+            # object, so it starts with "{" and never with one of their labels.
             prompt_hmac=self._prompt_hmac(body),
         )
 
