@@ -1,4 +1,5 @@
-"""The store port: every query runs in a unit of work bound to an authenticated caller."""
+"""The store port: every query on knowledge runs in a unit of work bound to an authenticated caller. The ledger sink
+and the startup model check are the exceptions, each a registered module that reads no caller's rows."""
 
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -53,6 +54,10 @@ class EmbedCache(Protocol):
     """Passage vectors found by the HMAC of the passage text, so the cache never holds the text. A row belongs to one
     scope and one model: the same text in another scope, or under another model, is another row.
 
+    model is always the configured passage model (config.EMBED_PASSAGE_MODEL), not the model id a call answered with
+    (EmbedCallMeta.model): search and the startup check filter on the configured one, so a vector cached under
+    another id would never be found.
+
     Both methods raise StoreAccessError, refusing the commit, when the caller may not see scope.
     """
 
@@ -60,25 +65,37 @@ class EmbedCache(Protocol):
 
     def put(
         self, scope: ScopeRef, model: str, text_hmac: bytes, emb: Vector, *, lineage: Sequence[LineageInput]
-    ) -> None:
-        """Store emb unless a vector is already there for the same key, and record each lineage input. lineage must
-        name at least one input, so deletion can find every cache row."""
+    ) -> bool:
+        """Store emb unless a vector is already there for the same key, and record each lineage input either way.
+        Returns whether emb was stored. lineage must name at least one input, so deletion can find every cache row.
+        Raises ValueError for a vector the store cannot compare (domain.vectors.vector_problem)."""
         ...
 
 
 class RevisionIndex(Protocol):
-    """The search fields of a revision: its vector and model, its term counts and its length in terms."""
+    """The index columns of a revision, written at confirm: its vector and model, its term counts and its length in
+    terms."""
 
     def write_at_confirm(self, revision_id: int, *, model: str, text_hmac: bytes, terms: Mapping[str, int]) -> None:
         """Index an active revision the caller may see, in the confirming transaction: copy the cached vector of its
         passage, under model, from embed_cache in the revision's own scope, and write terms to revision_terms. It
-        makes no network call. Raises IndexInputMissingError when the cache has no such vector, and StoreError when
-        the revision is missing, hidden, not active or already indexed."""
+        makes no network call. model is the configured passage model, as for EmbedCache. Raises
+        IndexInputMissingError when the cache has no such vector, and RevisionNotIndexableError, whose reason says
+        which, when the revision is missing or hidden, not active, or already indexed."""
         ...
+
+
+class RevisionSearch(Protocol):
+    """Search over the indexed revisions the caller may see."""
 
     def nearest(self, emb: Vector, release_id: int, *, model: str, k: int) -> list[Neighbour]:
         """The k active revisions live at release_id, visible to the caller and embedded by model, closest to emb
-        by cosine distance, closest first. The search is exact."""
+        by cosine distance, closest first, and by revision_id on a tie. The search is exact.
+
+        Raises ValueError for a query vector the store cannot compare, a zero vector included: its distance to
+        anything is undefined. The embedder never answers one (it fails the call instead), so a zero query here is
+        a bug in the caller, not a query that should score 0.
+        """
         ...
 
 
@@ -104,7 +121,10 @@ class UnitOfWork(Protocol):
     def embed_cache(self) -> EmbedCache: ...
 
     @property
-    def index(self) -> RevisionIndex: ...
+    def revision_index(self) -> RevisionIndex: ...
+
+    @property
+    def revision_search(self) -> RevisionSearch: ...
 
     @property
     def admin_review(self) -> bool:

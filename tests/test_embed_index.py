@@ -13,8 +13,8 @@ from dure_mem.errors import (
     CommitRefusedError,
     EmbeddingModelError,
     IndexInputMissingError,
+    RevisionNotIndexableError,
     StoreAccessError,
-    StoreError,
 )
 from dure_mem.infra.hash_embedder import HASH_MODEL, hash_vector
 from dure_mem.infra.postgres.embedding_check import verify_embedding_model
@@ -22,7 +22,7 @@ from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.embedder import EMBEDDING_DIM, Vector
 from dure_mem.ports.store import LineageInput
 from tests.db import DbUnderTest
-from tests.store_db import Seeded, add_revision, caller, current_release
+from tests.store_db import Seeded, add_release, add_revision, caller, current_release
 
 KEY = b"k" * 32
 OTHER_MODEL = "other-embedding-1024"
@@ -56,7 +56,7 @@ def cache(store: PgStore, scope: ScopeRef, text: str, *, model: str = HASH_MODEL
 def confirm(store: PgStore, revision_id: int, text: str, *, model: str = HASH_MODEL) -> None:
     with store.write_tx(caller()) as uow:
         _ = uow.commit_release_lock()
-        uow.index.write_at_confirm(revision_id, model=model, text_hmac=hmac_of(text), terms=index_terms(text))
+        uow.revision_index.write_at_confirm(revision_id, model=model, text_hmac=hmac_of(text), terms=index_terms(text))
 
 
 def index_fields(db: DbUnderTest, revision_id: int) -> tuple[object, ...]:
@@ -124,9 +124,12 @@ def test_a_cached_vector_reads_back(store: PgStore) -> None:
 def test_a_second_put_keeps_the_first_vector(store: PgStore) -> None:
     other: Vector = tuple(-value for value in EXACT)
     with store.write_tx(caller()) as uow:
-        uow.embed_cache.put(BOB, HASH_MODEL, hmac_of(FREEZE), EXACT, lineage=FROM_RECORD)
+        assert uow.embed_cache.put(BOB, HASH_MODEL, hmac_of(FREEZE), EXACT, lineage=FROM_RECORD) is True
     with store.write_tx(caller()) as uow:
-        uow.embed_cache.put(BOB, HASH_MODEL, hmac_of(FREEZE), other, lineage=(LineageInput("record", "2"),))
+        assert (
+            uow.embed_cache.put(BOB, HASH_MODEL, hmac_of(FREEZE), other, lineage=(LineageInput("record", "2"),))
+            is False
+        )
     with store.read_tx(caller()) as uow:
         assert uow.embed_cache.get(BOB, HASH_MODEL, hmac_of(FREEZE)) == EXACT
 
@@ -175,22 +178,42 @@ def test_a_caught_refusal_still_refuses_the_commit(store: PgStore, seeded: Seede
 
 
 @pytest.mark.parametrize(
-    ("vector", "lineage", "text_hmac"),
+    "bad",
     [
-        (EXACT[:-1], FROM_RECORD, hmac_of(FREEZE)),
-        ((0.0,) * EMBEDDING_DIM, FROM_RECORD, hmac_of(FREEZE)),
-        ((float("nan"), *EXACT[1:]), FROM_RECORD, hmac_of(FREEZE)),
-        ((float("inf"), *EXACT[1:]), FROM_RECORD, hmac_of(FREEZE)),
-        (EXACT, (), hmac_of(FREEZE)),
-        (EXACT, FROM_RECORD, b"short"),
+        (EXACT[:-1], FROM_RECORD, hmac_of(FREEZE), HASH_MODEL),
+        ((0.0,) * EMBEDDING_DIM, FROM_RECORD, hmac_of(FREEZE), HASH_MODEL),
+        ((1e-50,) * EMBEDDING_DIM, FROM_RECORD, hmac_of(FREEZE), HASH_MODEL),
+        ((float("nan"), *EXACT[1:]), FROM_RECORD, hmac_of(FREEZE), HASH_MODEL),
+        ((float("inf"), *EXACT[1:]), FROM_RECORD, hmac_of(FREEZE), HASH_MODEL),
+        ((1e39, *EXACT[1:]), FROM_RECORD, hmac_of(FREEZE), HASH_MODEL),
+        ((10**400, *EXACT[1:]), FROM_RECORD, hmac_of(FREEZE), HASH_MODEL),
+        (EXACT, (), hmac_of(FREEZE), HASH_MODEL),
+        (EXACT, (LineageInput("note", "1"),), hmac_of(FREEZE), HASH_MODEL),  # pyright: ignore[reportArgumentType]
+        (EXACT, FROM_RECORD, b"short", HASH_MODEL),
+        (EXACT, FROM_RECORD, hmac_of(FREEZE).hex(), HASH_MODEL),
+        (EXACT, FROM_RECORD, hmac_of(FREEZE), ""),
     ],
-    ids=["short-vector", "zero-vector", "nan", "inf", "no-lineage", "short-hmac"],
+    ids=[
+        "short-vector",
+        "zero-vector",
+        "zero-as-float32",
+        "nan",
+        "inf",
+        "past-float32",
+        "int-past-float",
+        "no-lineage",
+        "unknown-lineage-type",
+        "short-hmac",
+        "str-hmac",
+        "empty-model",
+    ],
 )
 def test_a_bad_put_is_refused_before_it_writes(
-    store: PgStore, seeded: Seeded, vector: Vector, lineage: tuple[LineageInput, ...], text_hmac: bytes
+    store: PgStore, seeded: Seeded, bad: tuple[Vector, tuple[LineageInput, ...], bytes, str]
 ) -> None:
+    vector, lineage, text_hmac, model = bad
     with pytest.raises(ValueError), store.write_tx(caller()) as uow:
-        uow.embed_cache.put(BOB, HASH_MODEL, text_hmac, vector, lineage=lineage)
+        _ = uow.embed_cache.put(BOB, model, text_hmac, vector, lineage=lineage)
     assert migrator_rows(seeded.db, "SELECT count(*) FROM embed_cache") == [(0,)]
 
 
@@ -206,13 +229,15 @@ def test_confirm_writes_the_vector_model_length_and_terms(store: PgStore, seeded
     assert stored_terms(seeded.db, revision) == dict(terms)
 
 
-def test_a_missing_vector_rolls_back_the_whole_confirm(store: PgStore, seeded: Seeded) -> None:
+def test_a_missing_vector_rolls_back_the_whole_transaction(store: PgStore, seeded: Seeded) -> None:
     revision = seeded.revisions[BOB]
     with pytest.raises(IndexInputMissingError), store.write_tx(caller()) as uow:
         _ = uow.commit_release_lock()
-        # Another write of the same transaction, standing in for the revision the confirm itself writes.
+        # An earlier write of the same transaction, which must not commit either.
         uow.embed_cache.put(BOB, HASH_MODEL, hmac_of(LUNCH), hash_vector(LUNCH), lineage=FROM_RECORD)
-        uow.index.write_at_confirm(revision, model=HASH_MODEL, text_hmac=hmac_of(FREEZE), terms=index_terms(FREEZE))
+        uow.revision_index.write_at_confirm(
+            revision, model=HASH_MODEL, text_hmac=hmac_of(FREEZE), terms=index_terms(FREEZE)
+        )
     assert index_fields(seeded.db, revision) == (False, None, 0)
     assert stored_terms(seeded.db, revision) == {}
     assert migrator_rows(seeded.db, "SELECT count(*) FROM embed_cache") == [(0,)]
@@ -240,23 +265,53 @@ def test_a_revision_is_indexed_once(store: PgStore, seeded: Seeded) -> None:
     revision = seeded.revisions[BOB]
     cache(store, BOB, FREEZE)
     confirm(store, revision, FREEZE)
-    with pytest.raises(StoreError, match="already indexed"):
+    with pytest.raises(RevisionNotIndexableError) as caught:
         confirm(store, revision, FREEZE)
+    assert caught.value.reason == "already_indexed"
 
 
 @pytest.mark.parametrize("scope", [CAROL, GLOBEX_BOB], ids=["other-member", "other-org"])
 def test_a_hidden_revision_is_not_indexed(store: PgStore, seeded: Seeded, scope: ScopeRef) -> None:
-    with pytest.raises(StoreError, match="does not exist or the caller may not see it"):
+    with pytest.raises(RevisionNotIndexableError) as caught:
         confirm(store, seeded.revisions[scope], FREEZE)
+    assert caught.value.reason == "missing"
     assert index_fields(seeded.db, seeded.revisions[scope]) == (False, None, 0)
 
 
-def test_a_revision_that_is_not_active_is_not_indexed(store: PgStore, seeded: Seeded) -> None:
+@pytest.mark.parametrize(("status", "hold_reason"), [("retracted", None), ("held", "quote_lost")])
+def test_a_revision_that_is_not_active_is_not_indexed(
+    store: PgStore, seeded: Seeded, status: str, hold_reason: str | None
+) -> None:
     with psycopg.connect(seeded.db.migrator_url) as conn:
-        retracted = add_revision(conn, BOB, from_release=current_release(conn, "acme-org"), status="retracted")
+        revision = add_revision(conn, BOB, from_release=current_release(conn, "acme-org"))
+        # One statement: a held revision needs its hold reason, which the CHECK reads with the status.
+        _ = conn.execute(
+            "UPDATE knowledge_revisions SET status = %s, hold_reason = %s WHERE revision_id = %s",
+            (status, hold_reason, revision),
+        )
     cache(store, BOB, FREEZE)
-    with pytest.raises(StoreError, match="only an active revision"):
-        confirm(store, retracted, FREEZE)
+    with pytest.raises(RevisionNotIndexableError) as caught:
+        confirm(store, revision, FREEZE)
+    assert caught.value.reason == "not_active"
+
+
+def test_confirm_never_copies_a_vector_from_another_org(store: PgStore, seeded: Seeded) -> None:
+    """GLOBEX_BOB has bob's scope type and owner id in another org, and the same text HMAC under the same key."""
+    owner = caller(GLOBEX_BOB.org_id, GLOBEX_BOB.owner_id)
+    with store.write_tx(owner) as uow:
+        _ = uow.embed_cache.put(GLOBEX_BOB, HASH_MODEL, hmac_of(FREEZE), EXACT, lineage=FROM_RECORD)
+    with pytest.raises(IndexInputMissingError):
+        confirm(store, seeded.revisions[BOB], FREEZE)
+    assert index_fields(seeded.db, seeded.revisions[BOB]) == (False, None, 0)
+
+
+def test_confirm_stores_each_term_with_its_count_and_the_length(store: PgStore, seeded: Seeded) -> None:
+    text = passage_text("Freeze freeze Friday", [])
+    revision = seeded.revisions[BOB]
+    cache(store, BOB, text)
+    confirm(store, revision, text)
+    assert stored_terms(seeded.db, revision) == {"freeze": 2, "friday": 1}
+    assert index_fields(seeded.db, revision)[2] == 3
 
 
 @pytest.mark.parametrize(
@@ -266,8 +321,12 @@ def test_a_revision_that_is_not_active_is_not_indexed(store: PgStore, seeded: Se
 )
 def test_bad_terms_are_refused(store: PgStore, seeded: Seeded, terms: dict[str, int]) -> None:
     cache(store, BOB, FREEZE)
-    with pytest.raises(ValueError), store.write_tx(caller()) as uow:
-        uow.index.write_at_confirm(seeded.revisions[BOB], model=HASH_MODEL, text_hmac=hmac_of(FREEZE), terms=terms)
+    with pytest.raises(ValueError) as caught, store.write_tx(caller()) as uow:
+        uow.revision_index.write_at_confirm(
+            seeded.revisions[BOB], model=HASH_MODEL, text_hmac=hmac_of(FREEZE), terms=terms
+        )
+    # A term is a word of the passage; the error names its position instead.
+    assert "freeze" not in str(caught.value)
 
 
 # nearest
@@ -279,7 +338,7 @@ def test_nearest_is_closest_first_and_only_among_the_callers_live_revisions(stor
         cache(store, scope, text)
         confirm(store, revision, text)
     with store.read_tx(caller()) as uow:
-        found = uow.index.nearest(hash_vector(FREEZE), uow.releases.current_id(), model=HASH_MODEL, k=10)
+        found = uow.revision_search.nearest(hash_vector(FREEZE), uow.releases.current_id(), model=HASH_MODEL, k=10)
     assert [n.revision_id for n in found] == [near, far]
     assert found[0].cosine_distance == pytest.approx(0.0, abs=1e-6)
     assert found[0].cosine_distance < found[1].cosine_distance
@@ -290,7 +349,7 @@ def test_nearest_honors_k(store: PgStore, seeded: Seeded) -> None:
         cache(store, scope, text)
         confirm(store, seeded.revisions[scope], text)
     with store.read_tx(caller()) as uow:
-        found = uow.index.nearest(hash_vector(FREEZE), uow.releases.current_id(), model=HASH_MODEL, k=1)
+        found = uow.revision_search.nearest(hash_vector(FREEZE), uow.releases.current_id(), model=HASH_MODEL, k=1)
     assert [n.revision_id for n in found] == [seeded.revisions[BOB]]
 
 
@@ -309,7 +368,7 @@ def test_nearest_leaves_out_held_and_retracted_revisions(store: PgStore, seeded:
     with psycopg.connect(seeded.db.migrator_url) as conn:
         _ = conn.execute(change, (revision,))
     with store.read_tx(caller()) as uow:
-        assert uow.index.nearest(hash_vector(FREEZE), uow.releases.current_id(), model=HASH_MODEL, k=10) == []
+        assert uow.revision_search.nearest(hash_vector(FREEZE), uow.releases.current_id(), model=HASH_MODEL, k=10) == []
 
 
 def test_nearest_leaves_out_hidden_scopes_and_other_models(store: PgStore, seeded: Seeded) -> None:
@@ -318,23 +377,61 @@ def test_nearest_leaves_out_hidden_scopes_and_other_models(store: PgStore, seede
         owner = caller(scope.org_id, scope.owner_id)
         with store.write_tx(owner) as uow:
             uow.embed_cache.put(scope, HASH_MODEL, hmac_of(FREEZE), hash_vector(FREEZE), lineage=FROM_RECORD)
-            uow.index.write_at_confirm(
+            uow.revision_index.write_at_confirm(
                 seeded.revisions[scope], model=HASH_MODEL, text_hmac=hmac_of(FREEZE), terms=index_terms(FREEZE)
             )
     cache(store, BOB, FREEZE, model=OTHER_MODEL)
     confirm(store, seeded.revisions[BOB], FREEZE, model=OTHER_MODEL)
     with store.read_tx(caller()) as uow:
         release = uow.releases.current_id()
-        assert uow.index.nearest(hash_vector(FREEZE), release, model=HASH_MODEL, k=10) == []
-        assert [n.revision_id for n in uow.index.nearest(hash_vector(FREEZE), release, model=OTHER_MODEL, k=10)] == [
-            seeded.revisions[BOB]
-        ]
+        assert uow.revision_search.nearest(hash_vector(FREEZE), release, model=HASH_MODEL, k=10) == []
+        assert [
+            n.revision_id for n in uow.revision_search.nearest(hash_vector(FREEZE), release, model=OTHER_MODEL, k=10)
+        ] == [seeded.revisions[BOB]]
 
 
 @pytest.mark.parametrize("k", [0, -1])
 def test_nearest_needs_a_positive_k(store: PgStore, k: int) -> None:
     with pytest.raises(ValueError), store.read_tx(caller()) as uow:
-        _ = uow.index.nearest(EXACT, uow.releases.current_id(), model=HASH_MODEL, k=k)
+        _ = uow.revision_search.nearest(EXACT, uow.releases.current_id(), model=HASH_MODEL, k=k)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [EXACT[:-1], (0.0,) * EMBEDDING_DIM, (1e-50,) * EMBEDDING_DIM, (float("nan"), *EXACT[1:])],
+    ids=["short", "zero", "zero-as-float32", "nan"],
+)
+def test_nearest_refuses_a_query_the_store_cannot_compare(store: PgStore, query: Vector) -> None:
+    with pytest.raises(ValueError), store.read_tx(caller()) as uow:
+        _ = uow.revision_search.nearest(query, uow.releases.current_id(), model=HASH_MODEL, k=1)
+
+
+def test_nearest_breaks_a_tie_by_revision_id(store: PgStore, seeded: Seeded) -> None:
+    for scope in (TEAM_A, BOB):
+        cache(store, scope, FREEZE)
+        confirm(store, seeded.revisions[scope], FREEZE)
+    with store.read_tx(caller()) as uow:
+        found = uow.revision_search.nearest(hash_vector(FREEZE), uow.releases.current_id(), model=HASH_MODEL, k=10)
+    assert [n.revision_id for n in found] == sorted([seeded.revisions[BOB], seeded.revisions[TEAM_A]])
+
+
+def test_nearest_searches_the_release_it_is_given(store: PgStore, seeded: Seeded) -> None:
+    """A revision live only at an older release is found at that release and not at the current one."""
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        older = current_release(conn, "acme-org")
+        newer = add_release(conn, "acme-org")
+        _ = conn.execute("UPDATE release_pointers SET current_release_id = %s WHERE org_id = 'acme-org'", (newer,))
+        ended = add_revision(conn, BOB, from_release=older, to_release=newer)
+    cache(store, BOB, LUNCH)
+    with store.write_tx(caller()) as uow:
+        _ = uow.commit_release_lock()
+        # Indexed as a whole, like any revision; liveness is read at search time.
+        uow.revision_index.write_at_confirm(ended, model=HASH_MODEL, text_hmac=hmac_of(LUNCH), terms=index_terms(LUNCH))
+    with store.read_tx(caller()) as uow:
+        at_older = uow.revision_search.nearest(hash_vector(LUNCH), older, model=HASH_MODEL, k=10)
+        at_newer = uow.revision_search.nearest(hash_vector(LUNCH), newer, model=HASH_MODEL, k=10)
+    assert ended in [n.revision_id for n in at_older]
+    assert ended not in [n.revision_id for n in at_newer]
 
 
 # The startup check

@@ -1,8 +1,7 @@
 """The text a revision is indexed by, the terms it is indexed by for keyword search, and its length in terms.
 
-passage_text builds the one text that is both embedded and split into terms. Judging embeds it before a revision
-exists and caches the vector under its HMAC; confirming looks the vector up by the same HMAC. Both must build the
-text here, or the lookup at confirm would never find what judging cached.
+passage_text builds the one text that is both embedded and split into terms. The text that is embedded and the text
+that is looked up at confirm must both come from passage_text, or the lookup would never find the cached vector.
 
 revision_terms stores what index_terms gives for a revision, and a search query must be split by the same function,
 or a stored term and a query term for the same word would never meet.
@@ -18,7 +17,7 @@ Standard library only.
 
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 from dure_mem.domain.text_norm import nfc
 
@@ -32,9 +31,20 @@ def passage_text(claim_text: str, conditions: Iterable[tuple[str, str]]) -> str:
     """The claim, then one line "key: value" for each condition, in the order given.
 
     The conditions are part of what a revision says, so two claims that differ only in a condition get different
-    vectors and different terms. The order is the stored order: a different order is a different text.
+    vectors and different terms. The order is the stored order: a different order is a different text. A backslash
+    and a newline are escaped in every part, and ": " in a key, so no claim or condition can spell another one's line:
+    the claim "a\\nk: v" with no condition and the claim "a" with the condition ("k", "v") give two texts.
     """
-    return "\n".join([claim_text, *(f"{key}: {value}" for key, value in conditions)])
+    return "\n".join([_escape(claim_text), *(_condition_line(key, value) for key, value in conditions)])
+
+
+def _escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("\n", "\\n")
+
+
+def _condition_line(key: str, value: str) -> str:
+    # The first ": " that is not escaped ends the key, so one inside the key is escaped.
+    return _escape(key).replace(": ", ":\\ ") + ": " + _escape(value)
 
 
 def _pieces(run: str) -> list[str]:
@@ -48,6 +58,6 @@ def index_terms(text: str) -> Counter[str]:
     return Counter(piece for run in _RUN.findall(nfc(text).casefold()) for piece in _pieces(run))
 
 
-def doc_len(terms: Counter[str]) -> int:
+def doc_len(terms: Mapping[str, int]) -> int:
     """The passage length that BM25 normalizes by: the number of term occurrences."""
-    return terms.total()
+    return sum(terms.values())
