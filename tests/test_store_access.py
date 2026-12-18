@@ -202,6 +202,8 @@ def test_a_unit_of_work_offers_no_way_to_end_its_transaction(store: PgStore) -> 
         "audit",
         "caller",
         "commit_release_lock",
+        "embed_cache",
+        "index",
         "internal_capability",
         "knowledge",
         "releases",
