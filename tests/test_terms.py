@@ -60,6 +60,21 @@ def test_a_passage_is_the_claim_then_one_line_per_condition_in_order():
     assert passage_text("Deploys freeze on Fridays", []) == "Deploys freeze on Fridays"
 
 
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        (("a\nk: v", list[tuple[str, str]]()), ("a", [("k", "v")])),
+        (("a", [("k: x", "v")]), ("a", [("k", "x: v")])),
+        (("a\\", [("k", "v")]), ("a\\\nk: v", list[tuple[str, str]]())),
+    ],
+    ids=["newline-in-claim", "separator-in-key", "backslash"],
+)
+def test_no_claim_or_condition_can_spell_another_ones_line(
+    one: tuple[str, list[tuple[str, str]]], other: tuple[str, list[tuple[str, str]]]
+):
+    assert passage_text(*one) != passage_text(*other)
+
+
 def test_condition_order_and_values_change_the_passage():
     claim = "Deploys freeze on Fridays"
     base = passage_text(claim, [("env", "prod"), ("region", "eu")])

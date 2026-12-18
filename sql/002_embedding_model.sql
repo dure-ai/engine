@@ -2,8 +2,11 @@
 -- Run as the migration role (the table owner), after 001. Running it twice raises no error.
 --
 -- A vector is only comparable with vectors of its own model. Keeping the model next to each vector lets search
--- compare like with like, lets the startup check refuse a server whose configured model differs from the stored
--- ones, and finds the rows to embed again when the model changes.
+-- compare like with like and lets the startup check refuse a server whose configured model differs from the stored
+-- ones. It is also where a later model change can find the rows to embed again.
+--
+-- It assumes no revision has a vector yet, as after 001 alone: with one, ADD CONSTRAINT fails after ADD COLUMN has
+-- applied, and the vectors must be cleared or given their model first.
 ALTER TABLE knowledge_revisions ADD COLUMN IF NOT EXISTS emb_model text CHECK (emb_model <> '');
 
 DO $$
