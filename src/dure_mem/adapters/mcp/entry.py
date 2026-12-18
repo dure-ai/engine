@@ -9,7 +9,7 @@ import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import NoReturn, TypeGuard, override
+from typing import NoReturn, TypeIs, override
 
 import anyio.to_thread
 from mcp.server.mcpserver import Context, MCPServer
@@ -76,7 +76,7 @@ REJECTIONS: Mapping[EntryRejection, tuple[ErrorCode, str]] = MappingProxyType(
 )
 
 
-def _is_http_request(value: object) -> TypeGuard[Request]:
+def _is_http_request(value: object) -> TypeIs[Request]:
     # isinstance alone narrows to Request[Unknown]: the SDK types the request as Any, and Request is generic.
     return isinstance(value, Request)
 
