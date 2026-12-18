@@ -13,9 +13,9 @@ import ssl
 import threading
 import urllib.error
 from collections.abc import Iterator, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.message import Message
 from typing import cast, override
 
@@ -1133,9 +1133,10 @@ class Gate:
         return ok(judge())
 
 
-def reservation_of_one_call(org: str) -> float:
-    """What one judge call reserves while it is in flight. The reservation depends on the request's length, and
-    start_calls sends the org as the candidate, so pass an org of the same length as the calls it is compared with."""
+def reservation_of_one_call(org: str, *, now: datetime = NOW) -> float:
+    """What one judge call sent at now reserves while it is in flight. The reservation depends on the request's
+    length, and start_calls sends the org as the candidate, so pass an org of the same length as the calls it is
+    compared with."""
     reserved: list[float] = []
     probe: SolarLlm
 
@@ -1143,7 +1144,7 @@ def reservation_of_one_call(org: str) -> float:
         reserved.append(probe.reserved_usd)
         return ok(judge())
 
-    probe = SolarLlm(LlmSettings("k", budget_usd=None), prompt_hmac=PROMPT_HMAC, transport=measuring, clock=lambda: NOW)
+    probe = SolarLlm(LlmSettings("k", budget_usd=None), prompt_hmac=PROMPT_HMAC, transport=measuring, clock=lambda: now)
     _ = probe.compare_claim(ExtractedClaimDraft(org, org, ()), EXISTING, scope=SCOPE)
     (one_call,) = reserved
     return one_call
@@ -1255,6 +1256,45 @@ def test_a_call_waiting_for_a_key_slot_holds_no_reservation():
     assert llm.reserved_usd == pytest.approx(one_call)
     gate.release.set()
     assert [f.exception(timeout=10) for f in futures] == [None, None]
+
+
+def test_a_call_that_waits_for_its_slot_across_a_price_change_is_priced_at_the_later_band():
+    """The band is read once the call holds its slots, not when it is built: a call queued before PROMO_END and sent
+    after it is reserved, charged and logged at the list price."""
+    before, after = pricing.PROMO_END - timedelta(seconds=1), pricing.PROMO_END
+    now = [before]
+    first_sent = threading.Event()
+    release_first = threading.Event()
+    reserved_at_send: list[float] = []
+    rows: list[LedgerRow] = []
+    llm: SolarLlm
+
+    def transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        reserved_at_send.append(llm.reserved_usd)
+        if not first_sent.is_set():
+            first_sent.set()
+            assert release_first.wait(5)
+        return ok(judge())
+
+    llm = SolarLlm(
+        LlmSettings("k", budget_usd=None, max_concurrent_per_org=1),
+        prompt_hmac=PROMPT_HMAC,
+        transport=transport,
+        clock=lambda: now[0],
+        ledger=rows.append,
+    )
+    (first,) = start_calls(llm, ["org-a"])
+    assert first_sent.wait(5)
+    (second,) = start_calls(llm, ["org-a"])
+    assert not wait([second], timeout=0.2).done  # the second call waits for org-a's slot
+    now[0] = after  # the price changes while it waits
+    release_first.set()
+    assert [first.exception(timeout=10), second.exception(timeout=10)] == [None, None]
+    assert reserved_at_send[1] == pytest.approx(reservation_of_one_call("org-a", now=after))
+    assert {row.price_table_id: row.estimated_usd for row in rows} == pytest.approx({
+        "solar-mini-4-5/promo-2026-12": (1000 * 0.01 + 200 * 0.04) / 1e6,
+        "solar-mini-4-5/list": (1000 * 0.10 + 200 * 0.40) / 1e6,
+    })
 
 
 def test_budget_counts_calls_still_in_flight():
