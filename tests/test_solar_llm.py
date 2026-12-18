@@ -28,7 +28,8 @@ from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.upstage import llm_client, pricing, transport
 from dure_mem.infra.upstage.fake import FakeLlm
-from dure_mem.infra.upstage.llm_client import ModelIdWarnings, SolarLlm
+from dure_mem.infra.upstage.llm_client import SolarLlm
+from dure_mem.infra.upstage.model_ids import ModelIdWarnings
 from dure_mem.infra.upstage.pricing import PriceBand
 from dure_mem.infra.upstage.slots import CallSlots
 from dure_mem.infra.upstage.transport import HttpResponse, Transport, urllib_transport
