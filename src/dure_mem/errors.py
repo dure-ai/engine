@@ -92,9 +92,10 @@ type IndexReason = Literal["missing", "not_active", "already_indexed"]
 class RevisionNotIndexableError(StoreError):
     """A revision cannot be indexed at confirm. reason says why: missing (it does not exist or the caller may not
     see it), not_active (held, retracted or deleted), or already_indexed (a caller that confirms again can treat that
-    one as done). The transaction cannot commit."""
+    one as done). The transaction cannot commit. It is a StoreError, so a caller that also catches StoreError catches
+    this one first; otherwise already_indexed would be handled like a database failure."""
 
-    _MESSAGES: ClassVar[dict[str, str]] = {
+    _MESSAGES: ClassVar[dict[IndexReason, str]] = {
         "missing": "the revision to index does not exist or the caller may not see it",
         "not_active": "only an active revision is indexed",
         "already_indexed": "the revision is already indexed",
@@ -108,7 +109,9 @@ class RevisionNotIndexableError(StoreError):
 class IndexInputMissingError(StoreError):
     """A revision cannot be indexed at confirm because embed_cache holds no vector for its passage under the given
     model. The confirming transaction cannot commit. The caller embeds the passage outside a transaction, puts the
-    vector in the cache and confirms again; running the same confirm again unchanged fails the same way."""
+    vector in the cache and confirms again; running the same confirm again unchanged fails the same way. It is a
+    StoreError, so a caller that also catches StoreError catches this one first; otherwise a missing vector would be
+    handled like a database failure."""
 
 
 class CommitRefusedError(StoreError):
