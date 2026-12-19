@@ -2,6 +2,8 @@
 
 import json
 import math
+import threading
+import time
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
@@ -76,6 +78,11 @@ def raw_record(db: DbUnderTest) -> int:
     return record_id
 
 
+def delete_record(db: DbUnderTest, record_id: int) -> None:
+    with psycopg.connect(db.migrator_url) as conn:
+        _ = conn.execute("DELETE FROM raw_records WHERE record_id = %s", (record_id,))
+
+
 def test_a_row_is_stored_as_given(pool: Pool, fresh_db: DbUnderTest) -> None:
     pg_ledger_sink(pool)(ROW)
 
@@ -146,12 +153,50 @@ def test_a_cost_that_is_not_finite_is_refused_and_not_written(pool: Pool, fresh_
     assert stored(fresh_db) == []
 
 
-def test_a_record_id_that_does_not_exist_is_refused_and_not_written(pool: Pool, fresh_db: DbUnderTest) -> None:
-    with pytest.raises(StoreError) as caught:
-        pg_ledger_sink(pool)(replace(ROW, record_id=999_999))
+def test_a_row_whose_record_is_gone_is_kept_without_it(pool: Pool, fresh_db: DbUnderTest) -> None:
+    """The record was deleted while the paid call ran: the cost row outlives it, as ON DELETE SET NULL means."""
+    record_id = raw_record(fresh_db)
+    delete_record(fresh_db, record_id)
 
-    assert caught.value.sqlstate == "23503"  # foreign_key_violation
-    assert stored(fresh_db) == []
+    pg_ledger_sink(pool)(replace(ROW, record_id=record_id))
+
+    (row,) = stored(fresh_db)
+    assert row["record_id"] is None
+    assert row["input_tokens"] == 1000
+
+
+# TEST_SETTINGS' lock_timeout is 0.2 s: the first delete commits within it (23503), the second outlasts it (55P03).
+@pytest.mark.parametrize("hold_s", [0.05, 0.5], ids=["commits_within_lock_timeout", "outlasts_lock_timeout"])
+def test_a_row_whose_record_is_being_deleted_is_kept_without_it(
+    pool: Pool, fresh_db: DbUnderTest, hold_s: float
+) -> None:
+    """The delete has not committed when the row is written; the insert waits on it, then writes the row alone."""
+    record_id = raw_record(fresh_db)
+    with psycopg.connect(fresh_db.migrator_url) as deleter:
+        _ = deleter.execute("DELETE FROM raw_records WHERE record_id = %s", (record_id,))
+        writer = threading.Thread(target=pg_ledger_sink(pool), args=(replace(ROW, record_id=record_id),))
+        writer.start()
+        time.sleep(hold_s)
+        deleter.commit()
+        writer.join(timeout=10)
+
+    (row,) = stored(fresh_db)
+    assert row["record_id"] is None
+
+
+def test_a_row_waits_for_a_delete_of_its_record_that_rolls_back(pool: Pool, fresh_db: DbUnderTest) -> None:
+    """The record stays, so the row keeps it."""
+    record_id = raw_record(fresh_db)
+    with psycopg.connect(fresh_db.migrator_url) as deleter:
+        _ = deleter.execute("DELETE FROM raw_records WHERE record_id = %s", (record_id,))
+        writer = threading.Thread(target=pg_ledger_sink(pool), args=(replace(ROW, record_id=record_id),))
+        writer.start()
+        time.sleep(0.05)
+        deleter.rollback()
+        writer.join(timeout=10)
+
+    (row,) = stored(fresh_db)
+    assert row["record_id"] == record_id
 
 
 def test_a_refused_row_does_not_reach_the_error_text(pool: Pool, fresh_db: DbUnderTest) -> None:

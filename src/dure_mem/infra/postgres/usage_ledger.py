@@ -33,8 +33,10 @@ def pg_ledger_sink(pool: Pool) -> LedgerSink:
 
     Raises ValueError, before taking a connection, for a cost that is not finite: Postgres would store NaN in the
     numeric column, and the CHECK that the cost is not negative passes it. A database failure leaves as a
-    StoreError that does not repeat the row. A write is never retried: a connection lost during the commit may have
-    committed it, and a second insert would count the call twice.
+    StoreError that does not repeat the row. A failed write is not retried: a connection lost during the commit may
+    have committed it, and a second insert would count the call twice. The one exception is a row whose raw record
+    is gone or being deleted: the INSERT itself refuses it, before anything can commit, and it is written once more
+    without the record, as ON DELETE SET NULL would have left it.
     """
 
     def write(row: LedgerRow) -> None:
@@ -50,8 +52,18 @@ def pg_ledger_sink(pool: Pool) -> LedgerSink:
         try:
             # transaction() commits when the block ends and rolls back when it raises. putconn then gives an open
             # connection back to the pool, idle, and discards a broken one.
-            with conn.transaction():
-                _ = conn.execute(_INSERT, asdict(row))
+            params = asdict(row)
+            try:
+                with conn.transaction():
+                    _ = conn.execute(_INSERT, params)
+            except psycopg.errors.ForeignKeyViolation, psycopg.errors.LockNotAvailable:
+                # The raw record was deleted while the call ran (23503), or a delete of it still holds its row lock
+                # (55P03 after lock_timeout). The record_id check is the only lock this INSERT waits on, and neither
+                # error can come from the commit, so nothing was written: the row goes in without its record.
+                if row.record_id is None:
+                    raise
+                with conn.transaction():
+                    _ = conn.execute(_INSERT, {**params, "record_id": None})
         except psycopg.Error as e:
             # The driver's message can repeat the row, HMAC included; store_error keeps only its class and sqlstate.
             # The error is raised after the handler, so the driver error is not even its __context__.
