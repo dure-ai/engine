@@ -27,7 +27,7 @@ ALLOWED: Mapping[str, frozenset[str]] = {
 }
 # The entry points wire infra into the rest, so they may import every layer.
 ENTRY_POINTS = frozenset({f"{PACKAGE}.adapters.mcp.server", f"{PACKAGE}.adapters.cli"})
-NO_THIRD_PARTY = frozenset({"domain", "ports", "app"})
+NO_THIRD_PARTY = frozenset({"domain", "ports", "app", "errors"})
 
 
 def _module_name(root: Path, path: Path) -> str:
@@ -71,7 +71,7 @@ def layer_violations(root: Path) -> list[str]:
         if layer is None or module in ENTRY_POINTS:
             continue
         for line, name in _imports(root, path):
-            where = f"{path.relative_to(root.parent)}:{line} imports {name}"
+            where = f"{path.relative_to(root.parent).as_posix()}:{line} imports {name}"
             top = name.split(".")[0]
             if top != PACKAGE:
                 if layer in NO_THIRD_PARTY and top not in sys.stdlib_module_names:
@@ -157,6 +157,11 @@ def test_allowed_imports_and_entry_points_pass(tmp_path: Path) -> None:
             "from dure_mem.domain import models\n",
             "dure_mem/errors.py:1 imports dure_mem.domain: errors may not import domain",
         ),
+        (
+            "errors.py",
+            "import psycopg\n",
+            "dure_mem/errors.py:1 imports psycopg: errors may import only the standard library outside dure_mem",
+        ),
     ],
     ids=[
         "domain-third-party",
@@ -169,6 +174,7 @@ def test_allowed_imports_and_entry_points_pass(tmp_path: Path) -> None:
         "adapters-config",
         "config-infra",
         "errors-domain",
+        "errors-third-party",
     ],
 )
 def test_an_import_outside_the_table_is_caught(tmp_path: Path, rel: str, text: str, expected: str) -> None:
