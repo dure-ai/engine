@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from mcp.server.mcpserver import Context
 from psycopg_pool import ConnectionPool
 
+from dure_mem.adapters.mcp.call_writes import note_write_committed
 from dure_mem.adapters.mcp.entry import READ, TOOL_RULES, DureMCPServer
 from dure_mem.adapters.mcp.server import MCP_PATH, create_app
 from dure_mem.domain.models import ScopeRef
@@ -162,7 +163,7 @@ def test_a_read_whose_every_start_loses_its_connection_checks_out_four_connectio
     # The store tries the start twice, and read runs the whole read twice.
     runs = Runs()
     with DeadOnCheckout(seeded.db) as pool:
-        store = PgStore(pool, transaction_timeout_s=60.0)
+        store = PgStore(pool, transaction_timeout_s=60.0, write_committed=note_write_committed)
         with pytest.raises(ConnectionLostError) as caught:
             _ = store.read(caller(), read_visible(seeded.db, runs, lose_on=no_run))
 

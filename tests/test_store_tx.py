@@ -3,12 +3,14 @@
 import contextlib
 import logging
 import time
+from collections.abc import Callable
 from typing import Any, NoReturn
 
 import psycopg
 import pytest
 from psycopg_pool import ConnectionPool
 
+from dure_mem.adapters.mcp.call_writes import note_write_committed
 from dure_mem.config import PoolSettings
 from dure_mem.errors import (
     CommitRefusedError,
@@ -88,7 +90,7 @@ def test_connection_lost_before_the_transaction_starts_gets_one_more_attempt(see
     # No check on checkout, so the dead connection reaches the store and only its own retry can recover.
     pool: Pool = ConnectionPool(seeded.db.app_url, min_size=1, max_size=1, timeout=5.0, open=True)
     with pool:
-        store = PgStore(pool, transaction_timeout_s=60.0)
+        store = PgStore(pool, transaction_timeout_s=60.0, write_committed=note_write_committed)
         with store.read_tx(caller()) as uow:
             _ = uow.releases.current_id()
         terminate_app_connections(seeded.db.migrator_url, seeded.db.name)
@@ -311,3 +313,40 @@ def test_the_pool_check_replaces_a_dead_idle_connection_at_checkout(seeded: Seed
 
         # One checkout: the store's own retry was not needed.
         assert pool.pop_stats().get("requests_num") == 1
+
+
+def _commit(store: PgStore) -> None:
+    with store.write_tx(caller()) as uow:
+        uow.commit_release_lock()
+
+
+def _roll_back(store: PgStore) -> None:
+    with contextlib.suppress(RuntimeError), store.write_tx(caller()) as uow:
+        uow.commit_release_lock()
+        raise RuntimeError("the block failed")
+
+
+def _refuse_the_commit(store: PgStore) -> None:
+    with contextlib.suppress(CommitRefusedError), store.write_tx(caller()) as uow:
+        uow.commit_release_lock()
+        with contextlib.suppress(ValueError):
+            _ = uow.knowledge.list_visible(uow.releases.current_id(), limit=0)
+
+
+def _read(store: PgStore) -> None:
+    _ = store.read(caller(), lambda uow: uow.releases.current_id())
+
+
+@pytest.mark.parametrize(
+    ("transaction", "reports"),
+    [(_commit, 1), (_roll_back, 0), (_refuse_the_commit, 0), (_read, 0)],
+    ids=["committed-write", "rolled-back-write", "refused-commit", "read"],
+)
+def test_the_store_reports_a_write_only_once_it_has_committed(
+    seeded: Seeded, transaction: Callable[[PgStore], None], reports: int
+) -> None:
+    reported: list[None] = []
+    with open_store(seeded.db.app_url, write_committed=lambda: reported.append(None)) as (store, _):
+        transaction(store)
+
+    assert len(reported) == reports

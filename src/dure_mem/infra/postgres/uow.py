@@ -16,7 +16,7 @@ from dure_mem.infra.postgres.pool import Pool
 from dure_mem.infra.postgres.read_retry import runs_again
 from dure_mem.infra.postgres.repos import PgKnowledge, PgReleases
 from dure_mem.infra.postgres.session import Session, store_error
-from dure_mem.ports.store import note_write_committed
+from dure_mem.ports.store import WriteCommitted
 
 logger = logging.getLogger(__name__)
 
@@ -99,10 +99,16 @@ class PgStore:
     """The StorePort on a connection pool. Admission runs before a connection is taken."""
 
     def __init__(
-        self, pool: Pool, *, transaction_timeout_s: float, clock: Callable[[], float] = time.monotonic
+        self,
+        pool: Pool,
+        *,
+        transaction_timeout_s: float,
+        write_committed: WriteCommitted,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._pool: Pool = pool
         self._transaction_timeout_s: float = transaction_timeout_s
+        self._write_committed: WriteCommitted = write_committed
         self._clock: Callable[[], float] = clock
 
     @contextmanager
@@ -116,7 +122,7 @@ class PgStore:
         _admit(caller, admin_review, internal_capability)
         with self._transaction(caller, admin_review, writing=True, internal_capability=internal_capability) as uow:
             yield uow
-        note_write_committed()
+        self._write_committed()
 
     @contextmanager
     def read_tx(self, caller: CallerPrincipal, *, admin_review: bool = False) -> Generator[PgUnitOfWork]:

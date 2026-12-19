@@ -13,12 +13,14 @@ from dataclasses import dataclass, replace
 
 import psycopg
 
+from dure_mem.adapters.mcp.call_writes import note_write_committed
 from dure_mem.config import PoolSettings
 from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.domain.tokens import Role
 from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.pool import Pool, open_pool
 from dure_mem.infra.postgres.uow import PgStore
+from dure_mem.ports.store import WriteCommitted
 from tests.db import DbUnderTest
 
 ORGS = ("acme-org", "globex-org")
@@ -152,10 +154,13 @@ def add_revision(
 
 
 @contextmanager
-def open_store(app_url: str, settings: PoolSettings = TEST_SETTINGS) -> Generator[tuple[PgStore, Pool]]:
+def open_store(
+    app_url: str, settings: PoolSettings = TEST_SETTINGS, write_committed: WriteCommitted = note_write_committed
+) -> Generator[tuple[PgStore, Pool]]:
+    """An app-role store wired as the server wires it: committed writes are reported to the MCP entry."""
     pool = open_pool(app_url, settings)
     try:
-        yield PgStore(pool, transaction_timeout_s=settings.transaction_timeout_s), pool
+        yield PgStore(pool, transaction_timeout_s=settings.transaction_timeout_s, write_committed=write_committed), pool
     finally:
         pool.close()
 

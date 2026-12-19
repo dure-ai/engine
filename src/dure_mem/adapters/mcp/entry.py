@@ -27,11 +27,11 @@ from pydantic import ValidationError
 from starlette.requests import Request
 
 from dure_mem.adapters.mcp.auth import caller_of
+from dure_mem.adapters.mcp.call_writes import CallWrites, tool_call
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import Scope
 from dure_mem.errors import DureError, ErrorCode, LockTimeoutError, StoreUnavailableError
 from dure_mem.ports.audit import AuditPort, EntryRejection
-from dure_mem.ports.store import CallWrites, tool_call
 
 
 @dataclass(frozen=True)
