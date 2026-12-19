@@ -1,5 +1,5 @@
 name: Task
-description: Planned work, a follow-up from a review, or a question for the team
+description: Planned work or a follow-up from a review
 type: Task
 body:
   - type: textarea

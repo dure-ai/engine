@@ -4,7 +4,7 @@ English: [CONTRIBUTING.md](CONTRIBUTING.md). 영어 문서가 기준입니다. �
 
 ## 작업 흐름
 
-1. **이슈에서 시작합니다.** 기존 이슈를 고르거나 bug, feature, task 양식으로 새로 엽니다. 리뷰에서 나온 후속 작업은 task입니다.
+1. **이슈에서 시작합니다.** 기존 이슈를 고르거나 bug, feature, task, discussion 양식으로 새로 엽니다. 리뷰에서 나온 후속 작업은 task입니다.
 2. **`main`에서 브랜치를 만듭니다.** 이름은 `type/short-name` 형식입니다. 예: `feat/evidence-engine`
    아직 머지되지 않은 다른 브랜치 위에 쌓은 브랜치는, 그 브랜치가 스쿼시 머지된 뒤 옮깁니다: `git rebase --onto origin/main <base-branch> <your-branch>`. `main`에는 base 브랜치의 커밋들 대신 스쿼시 커밋 하나가 들어가므로, PR의 base만 바꾸면 그 커밋들이 내 PR에 남습니다.
 3. **PR을 열고** 템플릿을 채웁니다. 이슈는 `Fixes #123`으로 연결하고, PR 하나로 이슈가 끝나지 않으면 `Part of #123`을 씁니다.
@@ -20,7 +20,8 @@ English: [CONTRIBUTING.md](CONTRIBUTING.md). 영어 문서가 기준입니다. �
 
 - **Bug**: 엔진이나 MCP 서버가 오류를 내거나 틀린 결과를 줍니다.
 - **Feature**: 새 기능, 또는 호출자가 알아챌 수 있는 개선입니다.
-- **Task**: 그 밖의 작업입니다. 리팩터링, 테스트, 문서, CI, 리뷰에서 나온 후속 작업, 팀에 묻는 질문이 여기에 듭니다.
+- **Task**: 그 밖의 작업입니다. 리팩터링, 테스트, 문서, CI, 리뷰에서 나온 후속 작업이 여기에 듭니다.
+- **Discussion**: 설계 선택이나 제안처럼 팀이 논의해서 정해야 하는 질문입니다. 결론을 코멘트에 기록하고, 설계 질문이라면 설계 문서에도 기록한 뒤 닫습니다.
 
 ### 라벨
 
@@ -36,7 +37,7 @@ English: [CONTRIBUTING.md](CONTRIBUTING.md). 영어 문서가 기준입니다. �
 - `area: ci`: 워크플로, `compose.yaml`, 빌드 설정입니다.
 - `area: docs`: README, 저장소 루트의 안내 문서, 이슈와 PR 템플릿입니다.
 
-상태 라벨은 영역 라벨에 더해 붙입니다. `needs decision`은 작업을 시작하기 전에 오너나 팀이 답해야 하는 질문이 남아 있다는 뜻이며, 답이 나오면 뗍니다. `good first issue`, `help wanted`, `question`, `duplicate`, `invalid`, `wontfix`는 GitHub에서 흔히 쓰는 뜻 그대로입니다.
+상태 라벨은 영역 라벨에 더해 붙입니다. `needs decision`은 질문에 답이 나오기 전에는 시작할 수 없는 Task, Bug, Feature에 붙이며, 답이 나오면 뗍니다. 질문 자체가 할 일이라면 이 라벨 대신 Discussion 이슈로 엽니다. `good first issue`, `help wanted`, `question`, `duplicate`, `invalid`, `wontfix`는 GitHub에서 흔히 쓰는 뜻 그대로입니다.
 
 ### 우선순위
 

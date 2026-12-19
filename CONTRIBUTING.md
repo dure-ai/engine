@@ -4,7 +4,7 @@
 
 ## Workflow
 
-1. **Start from an issue.** Pick one or open one with the bug, feature or task form. A follow-up that comes out of a review is a task.
+1. **Start from an issue.** Pick one or open one with the bug, feature, task or discussion form. A follow-up that comes out of a review is a task.
 2. **Branch from `main`.** Name the branch `type/short-name`, for example `feat/evidence-engine`.
    If your branch is stacked on another branch that is not merged yet, move it after that one is squash-merged: `git rebase --onto origin/main <base-branch> <your-branch>`. The squash commit on `main` replaces the base branch's commits, so changing the PR base alone leaves them in your PR.
 3. **Open a pull request** and fill in the template. Link the issue with `Fixes #123`, or `Part of #123` when the PR does not finish it.
@@ -20,7 +20,8 @@ The kind of issue is its GitHub issue type, not a label or a title prefix. Each 
 
 - **Bug**: the engine or its MCP server errors out or gives a wrong result.
 - **Feature**: a new capability, or an improvement that callers can see.
-- **Task**: any other work, such as a refactor, tests, docs or CI, a follow-up from a review, or a question for the team.
+- **Task**: any other work, such as a refactor, tests, docs or CI, or a follow-up from a review.
+- **Discussion**: a question for the team to discuss and decide, such as a design choice or a proposal. Close it when the outcome is recorded in a comment and, for a design question, in the design document.
 
 ### Labels
 
@@ -36,7 +37,7 @@ Labels say what an issue is about. Give an issue every area label it touches:
 - `area: ci`: the workflows, `compose.yaml` and the build setup.
 - `area: docs`: the README, the guides in the repository root, and the issue and PR templates.
 
-State labels go on top of the areas. `needs decision` marks an open question that the owner or the team has to answer before work can start; take it off once it is answered. `good first issue`, `help wanted`, `question`, `duplicate`, `invalid` and `wontfix` mean what they usually mean on GitHub.
+State labels go on top of the areas. `needs decision` marks a Task, Bug or Feature that cannot start until a question is answered; take it off once it is answered. A question that is itself the work is a Discussion issue instead. `good first issue`, `help wanted`, `question`, `duplicate`, `invalid` and `wontfix` mean what they usually mean on GitHub.
 
 ### Priority
 
