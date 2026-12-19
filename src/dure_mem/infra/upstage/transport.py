@@ -29,6 +29,9 @@ BACKOFF_BASE_SECONDS = 1.0
 # A server-given retry time is clamped to this, so one call cannot hold its slot and reservation for hours.
 MAX_RETRY_WAIT_SECONDS = 60.0
 RETRY_AFTER_HEADER_PREFIX = "x-upstage-ratelimit-retry-after"
+# A 200 reader that raises is logged with this many of its innermost frames. A RecursionError's traceback is a
+# thousand frames of the same function; the last few say where.
+_LOGGED_FRAMES = 3
 
 
 @dataclass(frozen=True)
@@ -205,10 +208,6 @@ def _raised_at(e: BaseException) -> str:
     """The innermost frames of e's traceback as file:line in function, without e's message or any local value."""
     frames = traceback.extract_tb(e.__traceback__)[-_LOGGED_FRAMES:]
     return " <- ".join(f"{f.filename.rsplit('/', 1)[-1]}:{f.lineno} in {f.name}" for f in reversed(frames))
-
-
-# A RecursionError's traceback is a thousand frames of the same function; the last few say where.
-_LOGGED_FRAMES = 3
 
 
 def _post_until_not_limited(
