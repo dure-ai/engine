@@ -1,13 +1,15 @@
-"""The HTTP side of a Solar call: the POST, the waits after a 429, and what the send came to.
+"""The HTTP side of an Upstage call: the POST, the waits after a 429, and what the send came to.
 
 send() classifies the outcome (never arrived, lost after sending, rate limited, an error status, an unreadable 200, an
-answer); the caller decides what each one costs.
+answer); the caller passes the reader for its endpoint's 200 body and decides what each outcome costs.
 """
 
 import http.client
 import json
+import logging
 import math
 import socket
+import traceback
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -19,12 +21,17 @@ from typing import IO, Protocol, override
 
 from dure_mem.infra.upstage.pricing import Usage
 
+log = logging.getLogger(__name__)
+
 # A 429 is retried this many times after the first send, so a call sends at most four requests.
 MAX_RETRIES = 3
 BACKOFF_BASE_SECONDS = 1.0
 # A server-given retry time is clamped to this, so one call cannot hold its slot and reservation for hours.
 MAX_RETRY_WAIT_SECONDS = 60.0
 RETRY_AFTER_HEADER_PREFIX = "x-upstage-ratelimit-retry-after"
+# A 200 reader that raises is logged with this many of its innermost frames. A RecursionError's traceback is a
+# thousand frames of the same function; the last few say where.
+_LOGGED_FRAMES = 3
 
 
 @dataclass(frozen=True)
@@ -64,12 +71,16 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 # urllib rather than http.client: urllib reads HTTPS_PROXY, and a team server may reach the API only through a
 # proxy. urllib also follows redirects on its own, which is why _NoRedirect is needed.
 _OPENER = urllib.request.build_opener(_NoRedirect)
+# Plain http only ever goes to a loopback test server (check_endpoint), and through a proxy the key would reach the
+# proxy unencrypted, so it goes direct whatever http_proxy says.
+_DIRECT_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
 
 
 def urllib_transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
     req = urllib.request.Request(url, body, dict(headers), method="POST")
+    opener = _DIRECT_OPENER if req.type == "http" else _OPENER
     try:
-        with _OPENER.open(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return HttpResponse(resp.status, dict(resp.headers.items()), resp.read())
     except urllib.error.HTTPError as e:
         with e:  # an HTTPError holds the response's socket until it is closed
@@ -138,14 +149,14 @@ class ErrorStatus:
 
 @dataclass(frozen=True)
 class Unreadable:
-    """A 200 whose chat completion envelope cannot be read. It was still paid for."""
+    """A 200 whose envelope cannot be read. It was still paid for."""
 
     problem: str
 
 
 @dataclass(frozen=True)
 class Answered:
-    """A 200 with a readable envelope."""
+    """A 200 with a readable chat completion envelope."""
 
     content: str
     finish_reason: object
@@ -153,22 +164,50 @@ class Answered:
     usage: Usage | None  # None when the response has no usable usage block
 
 
-type Outcome = NeverSent | SentAndLost | RateLimited | ErrorStatus | Unreadable | Answered
+# T is what the endpoint's reader makes of a readable 200, such as Answered for a chat completion.
+type Outcome[T] = NeverSent | SentAndLost | RateLimited | ErrorStatus | Unreadable | T
 
 
-def send(post: Callable[[], HttpResponse], *, sleep: Callable[[float], None], clock: Callable[[], datetime]) -> Outcome:
-    """Sends a chat completion request with post, retrying a 429 up to MAX_RETRIES times, and says what it came to."""
+def send[T](
+    post: Callable[[], HttpResponse],
+    *,
+    read: Callable[[bytes], T | Unreadable],
+    sleep: Callable[[float], None],
+    clock: Callable[[], datetime],
+) -> Outcome[T]:
+    """Sends a request with post, retrying a 429 up to MAX_RETRIES times, and says what it came to. read turns the
+    body of a 200 into the endpoint's answer, or Unreadable."""
     try:
         resp = _post_until_not_limited(post, sleep, clock)
     except (OSError, http.client.HTTPException) as e:
         return NeverSent(e) if _never_sent(e) else SentAndLost(e)
     match resp.status:
         case HTTPStatus.OK:
-            return _read_200(resp.body)
+            return _read_or_unreadable(read, resp.body)
         case HTTPStatus.TOO_MANY_REQUESTS:
             return RateLimited()
         case status:
             return ErrorStatus(status, resp.body)
+
+
+def _read_or_unreadable[T](read: Callable[[bytes], T | Unreadable], body: bytes) -> T | Unreadable:
+    """read(body), with any exception it raises turned into Unreadable, so a body no reader foresaw, such as JSON
+    nested deep enough to raise RecursionError, still fails as a paid, unreadable 200 and not past the port.
+
+    A bug in a reader lands here too and would look like a provider fault, so where the exception was raised is
+    logged at ERROR. Its message is not: it can quote the body, as int() does with a bad literal.
+    """
+    try:
+        return read(body)
+    except Exception as e:  # noqa: BLE001 - any failure to read a paid 200 is an unreadable answer
+        log.error("A 200 reader raised %s at %s", type(e).__name__, _raised_at(e))
+        return Unreadable(f"envelope: {type(e).__name__}")
+
+
+def _raised_at(e: BaseException) -> str:
+    """The innermost frames of e's traceback as file:line in function, without e's message or any local value."""
+    frames = traceback.extract_tb(e.__traceback__)[-_LOGGED_FRAMES:]
+    return " <- ".join(f"{f.filename.rsplit('/', 1)[-1]}:{f.lineno} in {f.name}" for f in reversed(frames))
 
 
 def _post_until_not_limited(
@@ -184,7 +223,8 @@ def _post_until_not_limited(
     return resp
 
 
-def _read_200(body: bytes) -> Answered | Unreadable:
+def read_chat_200(body: bytes) -> Answered | Unreadable:
+    """The reader for a chat completion's 200 body."""
     try:
         out = json.loads(body)
     except ValueError as e:
