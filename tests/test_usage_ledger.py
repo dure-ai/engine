@@ -13,10 +13,11 @@ from psycopg.rows import dict_row
 
 from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
+from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import StoreError, StoreUnavailableError
 from dure_mem.infra.postgres.pool import Pool, open_pool
 from dure_mem.infra.postgres.usage_ledger import pg_ledger_sink
-from dure_mem.infra.upstage.llm_client import SolarLlm, hmac_sha256
+from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.transport import HttpResponse
 from dure_mem.ports.ledger import LedgerPurpose, LedgerRow
 from dure_mem.ports.llm import ExistingKnowledgeBrief, ExtractedClaimDraft
