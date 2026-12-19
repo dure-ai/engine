@@ -339,18 +339,32 @@ def _env_number[N: (int, float)](name: str, parse: Callable[[str], N], default: 
         raise ValueError(f"{name} cannot be read as {parse.__name__}: {raw!r}") from None
 
 
+def _written_port(parts: urllib.parse.SplitResult) -> str:
+    """The port as written in the URL, after the host (or after the brackets of an IPv6 host), or "" for none."""
+    host_and_port = parts.netloc.rpartition("@")[2]
+    if host_and_port.startswith("["):
+        host_and_port = host_and_port.partition("]")[2]
+    return host_and_port.partition(":")[2]
+
+
 def check_endpoint(owner: str, base_url: str, timeout: float) -> None:
     """Refuses an endpoint the API key must not be sent to, or a timeout that is not a finite number of seconds above
     0. The key goes out as a Bearer header, so the URL must be https; plain http is allowed only to a loopback host,
     for a test server on the same machine."""
-    if base_url != base_url.strip() or not base_url.isprintable():
-        # urllib would strip or keep these and fail only when the request is sent; refuse them where they are read.
-        raise ValueError(f"{owner}.base_url has surrounding spaces or control characters, got {base_url!r}")
+    # urllib would strip or keep these and fail only when the request is sent; refuse them where they are read.
+    if base_url != base_url.strip():
+        raise ValueError(f"{owner}.base_url has spaces or other whitespace around it, got {base_url!r}")
+    if not base_url.isprintable():
+        raise ValueError(
+            f"{owner}.base_url has a character that is not printable, such as a control or zero-width character, "
+            f"got {base_url!r}"
+        )
     parts = urllib.parse.urlsplit(base_url)
     try:
-        _ = parts.port  # a port that is not a number raises here, not at the first call
+        _ = parts.port  # a bad port raises here, not at the first call
     except ValueError:
-        raise ValueError(f"{owner}.base_url has a port that is not a number, got {base_url!r}") from None
+        problem = "is out of the range 0 to 65535" if _written_port(parts).isdigit() else "is not a number"
+        raise ValueError(f"{owner}.base_url has a port that {problem}, got {base_url!r}") from None
     allowed_scheme = parts.scheme == "https" or (parts.scheme == "http" and _is_loopback_spelling(parts.hostname or ""))
     if not parts.hostname or not allowed_scheme:
         raise ValueError(f"{owner}.base_url must be an https URL (http only to a loopback host), got {base_url!r}")
