@@ -1,5 +1,6 @@
 name: Task
 description: Planned work, a follow-up from a review, or a question for the team
+type: Task
 body:
   - type: textarea
     id: description
@@ -18,15 +19,14 @@ body:
     validations:
       required: false
 
-  - type: dropdown
-    id: size
+  - type: input
+    id: effort
     attributes:
-      label: Size
-      options:
-        - S
-        - M
-        - L
-        - Not sized yet
+      label: Effort
+      description: >-
+        The effort you propose (Low, Medium or High).
+        See [Effort](https://github.com/dure-ai/engine/blob/main/CONTRIBUTING.md#effort).
+      placeholder: e.g. Low
     validations:
       required: false
 
@@ -36,7 +36,7 @@ body:
       label: Priority
       description: >-
         The level you propose (Urgent, High, Medium or Low) and one line on why.
-        See [Issue priority](https://github.com/dure-ai/engine/blob/main/CONTRIBUTING.md#issue-priority).
+        See [Priority](https://github.com/dure-ai/engine/blob/main/CONTRIBUTING.md#priority).
         A maintainer sets the Priority field when triaging. Leave this empty if you are not sure.
       placeholder: e.g. High. A caller can get an answer from another team's memory.
     validations:

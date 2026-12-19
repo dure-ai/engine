@@ -10,20 +10,52 @@
 3. **Open a pull request** and fill in the template. Link the issue with `Fixes #123`, or `Part of #123` when the PR does not finish it.
 4. **Merge by squash** once CI passes and a reviewer approves. The branch is deleted automatically.
 
-## Issue priority
+## Issues
 
-Issues have a **Priority** field: Urgent, High, Medium or Low. It says how important an issue is, not when it can start. What an issue waits for goes in the issue body, and how big it is goes in the Size or Effort field.
+Every issue has a type, labels, a priority and an effort. Whoever opens an issue proposes them, and a maintainer sets them when triaging. Priority and Effort are organization fields that only organization members can see, so write the level you propose and a one-line reason in the issue or in a comment; that reason is what other contributors see. An issue that nobody has assessed stays empty until triage; there are no default levels. When the situation changes, for example a blocker lands or a bug turns out to reach callers, change the field and say why in a comment.
+
+### Type
+
+The kind of issue is its GitHub issue type, not a label or a title prefix. Each issue form sets it.
+
+- **Bug**: the engine or its MCP server errors out or gives a wrong result.
+- **Feature**: a new capability, or an improvement that callers can see.
+- **Task**: any other work, such as a refactor, tests, docs or CI, a follow-up from a review, or a question for the team.
+
+### Labels
+
+Labels say what an issue is about. Give an issue every area label it touches:
+
+- `area: domain`: `domain/` and `ports/`, the models and access rules and the interfaces the layers share.
+- `area: store`: `infra/postgres/` and `sql/`, the database code, schema, migrations and roles.
+- `area: model calls`: `infra/upstage/`, the LLM and embedding calls, prompts and pricing.
+- `area: mcp`: `adapters/mcp/`, the MCP server, its auth and its entry point.
+- `area: cli`: the operator CLI in `adapters/cli.py`.
+- `area: config`: `config.py` and the settings it reads.
+- `area: tests`: test helpers and fixtures. A test that comes with a code change takes that code's area.
+- `area: ci`: the workflows, `compose.yaml` and the build setup.
+- `area: docs`: the README, the guides in the repository root, and the issue and PR templates.
+
+State labels go on top of the areas. `needs decision` marks an open question that the owner or the team has to answer before work can start; take it off once it is answered. `good first issue`, `help wanted`, `question`, `duplicate`, `invalid` and `wontfix` mean what they usually mean on GitHub.
+
+### Priority
+
+Priority is how important an issue is: Urgent, High, Medium or Low. It is not about timing: what an issue waits for goes in the issue body.
 
 - **Urgent**: something is wrong now on `main` or for the people using it: CI on `main` is red, there is a security problem (a leaked secret, an access check that lets the wrong caller in), or data is lost or exposed. Drop other work and fix it before the next merge.
 - **High**: a caller can get a wrong or inconsistent answer; an access or security rule has more than one owner; a rule is copied in places that must not drift, and a wrong copy would change behavior; or the issue blocks the next one on the critical path. Pick it up as soon as what it waits for has landed.
 - **Medium**: nothing is wrong for callers today, but leaving it costs more later: it is cheapest to do now, copies have already drifted in tests or docs, or operators can be misled. Schedule it with related work.
 - **Low**: readability, or duplication with no risk of drift today. Do it when you are already changing that code.
 
-Whoever opens an issue proposes a level with a one-line reason, in the Priority section of the issue form or in a comment. A maintainer sets the field when triaging. Only organization members can see the field, so the reason in the issue is what other contributors see. An issue that nobody has assessed has no priority until triage; there is no default level.
+### Effort
 
-When the situation changes, for example a blocker lands or a bug turns out to reach callers, change the field and say why in a comment.
+Effort is how much work an issue is: High, Medium or Low. It says nothing about importance or timing.
 
-## Sub-issues
+- **Low**: one small PR, about a day or less.
+- **Medium**: one PR of normal size, up to a few days.
+- **High**: more than one PR, or more than a week. Make it a parent issue with sub-issues, and give each sub-issue its own effort.
+
+### Sub-issues
 
 When one change is too big for one reviewable PR, split it with GitHub sub-issues.
 
