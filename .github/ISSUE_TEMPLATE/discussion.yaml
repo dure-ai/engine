@@ -1,0 +1,52 @@
+name: Discussion
+description: A question for the team to discuss and decide, such as a design choice or a proposal
+type: Discussion
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: The question to decide, in one or two sentences.
+    validations:
+      required: true
+
+  - type: textarea
+    id: background
+    attributes:
+      label: Background
+      description: >-
+        Why this needs deciding now. Link the design section, issues or PRs it comes from.
+        Name the design section as in [Design ref](https://github.com/dure-ai/engine/blob/main/CONTRIBUTING.md#design-ref).
+    validations:
+      required: true
+
+  - type: textarea
+    id: options
+    attributes:
+      label: Options considered
+      description: Each option and what it costs or rules out. Say which one you lean towards, if any.
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: criteria
+    attributes:
+      label: Judged on
+      description: What the decision should be judged on, such as correctness for callers, security, operating cost or how much it changes.
+    validations:
+      required: false
+
+  - type: textarea
+    id: priority
+    attributes:
+      label: Priority
+      description: >-
+        The level you propose (Urgent, High, Medium or Low) and one line on why.
+        See [Priority](https://github.com/dure-ai/engine/blob/main/CONTRIBUTING.md#priority).
+        A maintainer sets the Priority field when triaging. Leave this empty if you are not sure.
+      placeholder: e.g. High. The next store change cannot start until this is decided.
+    validations:
+      required: false
