@@ -1,0 +1,28 @@
+# Files that decide what CI runs and how; a maintainer other than the author must review changes to them.
+
+# Workflows, templates, dependabot config and this file.
+/.github/ @HJinS @Jh-jaehyuk @sunm2n
+
+# The Python version, dependencies, build backend and the pytest, ruff and basedpyright settings.
+/.python-version @HJinS @Jh-jaehyuk @sunm2n
+/pyproject.toml @HJinS @Jh-jaehyuk @sunm2n
+/uv.lock @HJinS @Jh-jaehyuk @sunm2n
+# Config files the same tools would read instead of, or in addition to, pyproject.toml.
+/uv.toml @HJinS @Jh-jaehyuk @sunm2n
+/pytest.ini @HJinS @Jh-jaehyuk @sunm2n
+/tox.ini @HJinS @Jh-jaehyuk @sunm2n
+/setup.cfg @HJinS @Jh-jaehyuk @sunm2n
+/ruff.toml @HJinS @Jh-jaehyuk @sunm2n
+/.ruff.toml @HJinS @Jh-jaehyuk @sunm2n
+/pyrightconfig.json @HJinS @Jh-jaehyuk @sunm2n
+
+# The Postgres service CI starts, an override file docker compose would merge into it, and the .env it reads.
+/compose*.yaml @HJinS @Jh-jaehyuk @sunm2n
+/compose*.yml @HJinS @Jh-jaehyuk @sunm2n
+/docker-compose*.yaml @HJinS @Jh-jaehyuk @sunm2n
+/docker-compose*.yml @HJinS @Jh-jaehyuk @sunm2n
+/.env @HJinS @Jh-jaehyuk @sunm2n
+
+# Code pytest runs before the tests: fixtures in any conftest.py and the tests package's __init__.py.
+conftest.py @HJinS @Jh-jaehyuk @sunm2n
+/tests/__init__.py @HJinS @Jh-jaehyuk @sunm2n
