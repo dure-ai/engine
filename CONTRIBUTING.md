@@ -12,7 +12,7 @@
 
 ## Issues
 
-Every issue has a type, labels, a priority and an effort, and a design reference when it is based on the design document. Whoever opens an issue proposes them, and a maintainer sets them when triaging. Priority and Effort are organization fields that only organization members can see, so write the level you propose and a one-line reason in the issue or in a comment; that reason is what other contributors see. An issue that nobody has assessed stays empty until triage; there are no default levels. When the situation changes, for example a blocker lands or a bug turns out to reach callers, change the field and say why in a comment.
+Every issue has a type, labels, a priority and an effort, and a design reference when it is based on the design document. Whoever opens an issue proposes them in the issue or in a comment, with a one-line reason for the priority, and a maintainer sets them when triaging. An issue that nobody has assessed stays empty until triage; there are no default levels. When the situation changes, for example a blocker lands or a bug turns out to reach callers, change the field and say why in a comment.
 
 ### Type
 
