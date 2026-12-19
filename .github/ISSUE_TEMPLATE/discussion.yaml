@@ -14,7 +14,9 @@ body:
     id: background
     attributes:
       label: Background
-      description: Why this needs deciding now. Link the design section, issues or PRs it comes from.
+      description: >-
+        Why this needs deciding now. Link the design section, issues or PRs it comes from.
+        Name the design section as in [Design ref](https://github.com/dure-ai/engine/blob/main/CONTRIBUTING.md#design-ref).
     validations:
       required: true
 

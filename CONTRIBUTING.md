@@ -12,7 +12,7 @@
 
 ## Issues
 
-Every issue has a type, labels, a priority and an effort. Whoever opens an issue proposes them, and a maintainer sets them when triaging. Priority and Effort are organization fields that only organization members can see, so write the level you propose and a one-line reason in the issue or in a comment; that reason is what other contributors see. An issue that nobody has assessed stays empty until triage; there are no default levels. When the situation changes, for example a blocker lands or a bug turns out to reach callers, change the field and say why in a comment.
+Every issue has a type, labels, a priority and an effort, and a design reference when it is based on the design document. Whoever opens an issue proposes them, and a maintainer sets them when triaging. Priority and Effort are organization fields that only organization members can see, so write the level you propose and a one-line reason in the issue or in a comment; that reason is what other contributors see. An issue that nobody has assessed stays empty until triage; there are no default levels. When the situation changes, for example a blocker lands or a bug turns out to reach callers, change the field and say why in a comment.
 
 ### Type
 
@@ -55,6 +55,10 @@ Effort is how much work an issue is: High, Medium or Low. It says nothing about 
 - **Low**: one small PR, about a day or less.
 - **Medium**: one PR of normal size, up to a few days.
 - **High**: more than one PR, or more than a week. Make it a parent issue with sub-issues, and give each sub-issue its own effort.
+
+### Design ref
+
+Design ref is the design document version and section the issue is based on, for example `v1.4 13.2`. Put the card id first when there is one (`E05 · v1.4 15`), and separate several sections with commas. An issue that is not based on the design, such as CI, tooling or a review follow-up with no design section, leaves it empty. Only organization members can see the field, so the issue body still names the design section. When a new design version moves the section, update the field.
 
 ### Sub-issues
 
