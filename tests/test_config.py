@@ -385,17 +385,36 @@ def test_settings_take_https_or_plain_http_to_a_loopback_host(make: MakeSettings
     [" https://api.upstage.ai/v1", "https://api.upstage.ai/v1\n", "https://api.upstage.ai/v1\t"],
     ids=["leading-space", "trailing-newline", "trailing-tab"],
 )
-def test_settings_refuse_a_base_url_with_surrounding_spaces_or_control_characters(
-    make: MakeSettings, base_url: str
-) -> None:
-    with pytest.raises(ValueError, match="surrounding spaces or control characters"):
+def test_settings_refuse_a_base_url_with_whitespace_around_it(make: MakeSettings, base_url: str) -> None:
+    with pytest.raises(ValueError, match="whitespace around it"):
         make(base_url=base_url)
 
 
 @pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
-def test_settings_refuse_a_port_that_is_not_a_number(make: MakeSettings) -> None:
-    with pytest.raises(ValueError, match="port that is not a number"):
-        make(base_url="https://api.upstage.ai:abc/v1")
+@pytest.mark.parametrize(
+    "base_url",
+    ["https://api.upstage.ai/\x00v1", "https://api\u200b.upstage.ai/v1", "https://api.upstage.ai/v1\u200b"],
+    ids=["control-inside", "zero-width-in-host", "zero-width-at-end"],
+)
+def test_settings_refuse_a_base_url_with_a_character_that_is_not_printable(make: MakeSettings, base_url: str) -> None:
+    with pytest.raises(ValueError, match="not printable"):
+        make(base_url=base_url)
+
+
+@pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
+@pytest.mark.parametrize(
+    ("base_url", "problem"),
+    [
+        ("https://api.upstage.ai:abc/v1", "port that is not a number"),
+        ("https://api.upstage.ai:99999/v1", "port that is out of the range 0 to 65535"),
+        ("http://[::1]:99999/v1", "port that is out of the range 0 to 65535"),
+        ("http://[::1]:x/v1", "port that is not a number"),
+    ],
+    ids=["letters", "too-large", "ipv6-too-large", "ipv6-letters"],
+)
+def test_settings_name_what_is_wrong_with_a_bad_port(make: MakeSettings, base_url: str, problem: str) -> None:
+    with pytest.raises(ValueError, match=problem):
+        make(base_url=base_url)
 
 
 @pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
