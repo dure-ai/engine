@@ -16,6 +16,7 @@ from dure_mem.infra.postgres.pool import Pool
 from dure_mem.infra.postgres.read_retry import runs_again
 from dure_mem.infra.postgres.repos import PgKnowledge, PgReleases
 from dure_mem.infra.postgres.session import Session, store_error
+from dure_mem.ports.store import note_write_committed
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +116,7 @@ class PgStore:
         _admit(caller, admin_review, internal_capability)
         with self._transaction(caller, admin_review, writing=True, internal_capability=internal_capability) as uow:
             yield uow
+        note_write_committed()
 
     @contextmanager
     def read_tx(self, caller: CallerPrincipal, *, admin_review: bool = False) -> Generator[PgUnitOfWork]:
@@ -126,7 +128,12 @@ class PgStore:
 
     def read[T](self, caller: CallerPrincipal, block: Callable[[PgUnitOfWork], T], *, admin_review: bool = False) -> T:
         """Run block in a read-only transaction and return what it returns. When the connection is lost, block runs
-        again on a new connection as read_retry.runs_again allows; the last failure is raised."""
+        again on a new connection as read_retry.runs_again allows; the last failure is raised.
+
+        A loss while the transaction starts counts too, although _connection has already tried the start twice:
+        read then checks out at most four connections, each wait bounded by the pool's checkout timeout. With the
+        pool's check at checkout, a start loss needs a connection to die between the check and the first
+        statement, so telling it apart in the rule would buy little."""
         runs = 1
         while True:
             try:

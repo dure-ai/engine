@@ -29,8 +29,9 @@ from starlette.requests import Request
 from dure_mem.adapters.mcp.auth import caller_of
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import Scope
-from dure_mem.errors import DureError, ErrorCode, StoreUnavailableError
+from dure_mem.errors import DureError, ErrorCode, LockTimeoutError, StoreUnavailableError
 from dure_mem.ports.audit import AuditPort, EntryRejection
+from dure_mem.ports.store import CallWrites, tool_call
 
 
 @dataclass(frozen=True)
@@ -131,6 +132,14 @@ class DureMCPServer(MCPServer):
         tool = next((t for t in await self.list_tools() if t.name == name), None)
         if tool is None:
             return await super().call_tool(name, arguments, context)  # unknown tool: the SDK's own error
+        with tool_call() as writes:
+            return await self._call_checked(tool, arguments, context, writes)
+
+    async def _call_checked(
+        self, tool: Tool, arguments: dict[str, object], context: Context | None, writes: CallWrites
+    ) -> CallToolResult | InputRequiredResult:
+        """Run the entry checks and then the tool, and turn what they raise into what the caller is told."""
+        name = tool.name
         try:
             await self._check_entry(tool, arguments, context)
             return await super().call_tool(name, arguments, context)
@@ -140,7 +149,7 @@ class DureMCPServer(MCPServer):
             # The tool crashed. A DureError it raised on purpose, or a store failure the caller may retry, gets the
             # envelope; anything else stays a server error, logged by the SDK, and the caller sees only that the
             # tool failed.
-            error = _tool_error(e.__cause__)
+            error = _tool_error(e.__cause__, writes)
             if error is None:
                 raise
             return _error_result(error)
@@ -180,15 +189,22 @@ class DureMCPServer(MCPServer):
         raise DureError(code, message)
 
 
-def _tool_error(failure: BaseException | None) -> DureError | None:
-    """The envelope error for what a tool raised, or None when the caller is only told that the tool failed. A
-    store failure that is not retryable stays a server error: after a write lost its connection, whether it
-    committed is unknown, and no error code says so."""
+def _tool_error(failure: BaseException | None, writes: CallWrites) -> DureError | None:
+    """The envelope error for what a tool raised, or None when the caller is only told that the tool failed.
+
+    A store failure gets a retryable code only when no write committed earlier in the call: sending the call again
+    would apply that write twice. A store failure that is not retryable stays a server error too: after a write lost
+    its connection, whether it committed is unknown, and no error code says so. A tool whose failure needs another
+    code, such as DELETE_FAILED for a lock timeout while deleting, raises that DureError itself."""
     match failure:
         case DureError():
             return failure
+        case _ if writes.committed:
+            return None
         case StoreUnavailableError(retryable=True):
             return DureError("STORE_UNAVAILABLE", "the database is unavailable; the same call may be sent again")
+        case LockTimeoutError():
+            return DureError("LOCK_TIMEOUT", "a lock wait timed out and nothing was written; the same call may be sent again")
         case _:
             return None
 
