@@ -37,7 +37,7 @@ English: [CONTRIBUTING.md](CONTRIBUTING.md). 영어 문서가 기준입니다. �
 - `area: ci`: 워크플로, `compose.yaml`, 빌드 설정입니다.
 - `area: docs`: README, 저장소 루트의 안내 문서, 이슈와 PR 템플릿입니다.
 
-상태 라벨은 영역 라벨에 더해 붙입니다. `needs decision`은 질문에 답이 나오기 전에는 시작할 수 없는 Task, Bug, Feature에 붙이며, 답이 나오면 뗍니다. 질문 자체가 할 일이라면 이 라벨 대신 Discussion 이슈로 엽니다. `good first issue`, `help wanted`, `question`, `duplicate`, `invalid`, `wontfix`는 GitHub에서 흔히 쓰는 뜻 그대로입니다.
+상태 라벨은 영역 라벨에 더해 붙입니다. `needs decision`은 질문에 답이 나오기 전에는 시작할 수 없는 Task, Bug, Feature에 붙이며, 답이 나오면 뗍니다. 질문 자체가 할 일이라면 이 라벨 대신 Discussion 이슈로 엽니다. `good first issue`, `help wanted`, `duplicate`, `invalid`, `wontfix`는 GitHub에서 흔히 쓰는 뜻 그대로입니다.
 
 ### 우선순위
 

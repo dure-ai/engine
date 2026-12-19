@@ -37,7 +37,7 @@ Labels say what an issue is about. Give an issue every area label it touches:
 - `area: ci`: the workflows, `compose.yaml` and the build setup.
 - `area: docs`: the README, the guides in the repository root, and the issue and PR templates.
 
-State labels go on top of the areas. `needs decision` marks a Task, Bug or Feature that cannot start until a question is answered; take it off once it is answered. A question that is itself the work is a Discussion issue instead. `good first issue`, `help wanted`, `question`, `duplicate`, `invalid` and `wontfix` mean what they usually mean on GitHub.
+State labels go on top of the areas. `needs decision` marks a Task, Bug or Feature that cannot start until a question is answered; take it off once it is answered. A question that is itself the work is a Discussion issue instead. `good first issue`, `help wanted`, `duplicate`, `invalid` and `wontfix` mean what they usually mean on GitHub.
 
 ### Priority
 
