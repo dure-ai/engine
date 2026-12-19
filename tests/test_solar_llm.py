@@ -12,8 +12,9 @@ import socket
 import ssl
 import threading
 import urllib.error
-from collections.abc import Iterator, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from collections.abc import Generator, Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from email.message import Message
@@ -26,10 +27,11 @@ from dure_mem.domain.gates import quote_span
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import LlmUnavailableError
-from dure_mem.infra.upstage import pricing, transport
+from dure_mem.infra.upstage import llm_client, pricing, transport
 from dure_mem.infra.upstage.fake import FakeLlm
 from dure_mem.infra.upstage.llm_client import ModelIdWarnings, SolarLlm
 from dure_mem.infra.upstage.pricing import PriceBand
+from dure_mem.infra.upstage.slots import CallSlots
 from dure_mem.infra.upstage.transport import HttpResponse, Transport, urllib_transport
 from dure_mem.ports.ledger import LedgerRow
 from dure_mem.ports.llm import (
@@ -1245,9 +1247,24 @@ def test_a_call_waiting_for_a_key_slot_holds_no_reservation():
     assert [f.exception(timeout=10) for f in futures] == [None, None]
 
 
-def test_a_call_that_waits_for_its_slot_across_a_price_change_is_priced_at_the_later_band():
+def test_a_call_that_waits_for_its_slot_across_a_price_change_is_priced_at_the_later_band(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """The band is read once the call holds its slots, not when it is built: a call queued before PROMO_END and sent
     after it is reserved, charged and logged at the list price."""
+    asked_for_slots = threading.Semaphore(0)
+
+    class SignallingSlots(CallSlots):
+        """Signals each call that asks for its slots. Anything a call reads before its slots is read by then."""
+
+        @override
+        @contextmanager
+        def hold(self, org_id: str) -> Generator[None]:
+            asked_for_slots.release()
+            with super().hold(org_id):
+                yield
+
+    monkeypatch.setattr(llm_client, "CallSlots", SignallingSlots)
     before, after = pricing.PROMO_END - timedelta(seconds=1), pricing.PROMO_END
     now = [before]
     first_sent = threading.Event()
@@ -1272,8 +1289,10 @@ def test_a_call_that_waits_for_its_slot_across_a_price_change_is_priced_at_the_l
     )
     (first,) = start_calls(llm, ["org-a"])
     assert first_sent.wait(5)
+    assert asked_for_slots.acquire(timeout=5)  # the first call, which got its slots and is being sent
     (second,) = start_calls(llm, ["org-a"])
-    assert not wait([second], timeout=0.2).done  # the second call waits for org-a's slot
+    # The second call has asked for org-a's slot, which the first call holds until release_first.
+    assert asked_for_slots.acquire(timeout=5)
     now[0] = after  # the price changes while it waits
     release_first.set()
     assert [first.exception(timeout=10), second.exception(timeout=10)] == [None, None]
