@@ -350,7 +350,7 @@ def test_a_surrogate_in_a_later_text_fails_before_any_batch_is_sent():
     script = Script(echo)
     solar, rows, _ = embedder(script, batch_size=1)
     with pytest.raises(SurrogateError) as e:
-        solar.embed_passages(["text 0", "private note \ud83d"], scope=SCOPE)
+        solar.embed_passages(["text 0", "text 1", "private note \ud83d"], scope=SCOPE)
     assert "private" not in repr(e.value.args)
     assert (script.sent, rows) == ([], [])
 
