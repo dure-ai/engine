@@ -6,11 +6,12 @@ import math
 import re
 import threading
 import urllib.error
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from typing import cast
+from datetime import UTC, datetime, timedelta
+from typing import cast, override
 
 import pytest
 
@@ -768,6 +769,70 @@ def test_an_embedding_waiting_for_a_key_slot_holds_no_reservation():
     assert budget.reserved_usd == pytest.approx(one_request)
     gate.release.set()
     assert [f.exception(timeout=10) for f in futures] == [None, None]
+
+
+def test_a_request_that_waits_for_its_slot_across_a_price_change_is_priced_at_the_later_band(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The band is read once the request holds its slots, not when it is built: a request queued before a price change
+    and sent after it is reserved, charged and logged at the later band."""
+    change = NOW + timedelta(hours=1)
+    monkeypatch.setattr(
+        embedder_module,
+        "EMBED_PRICES",
+        (PriceBand("early", None, change, 0.02, 0.0, 0.0), PriceBand("late", change, None, 0.20, 0.0, 0.0)),
+    )
+    asked_for_slots = threading.Semaphore(0)
+
+    class SignallingSlots(CallSlots):
+        """Signals each request that asks for its slots. Anything a request reads before its slots is read by then."""
+
+        @override
+        @contextmanager
+        def hold(self, org_id: str) -> Generator[None]:
+            asked_for_slots.release()
+            with super().hold(org_id):
+                yield
+
+    now = [change - timedelta(seconds=1)]
+    first_sent = threading.Event()
+    release_first = threading.Event()
+    budget = BudgetGuard(None)
+    reserved_at_send: list[float] = []
+    rows: list[LedgerRow] = []
+
+    def transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        reserved_at_send.append(budget.reserved_usd)
+        if not first_sent.is_set():
+            first_sent.set()
+            assert release_first.wait(5)
+        return ok([unit(0)], model=QUERY, usage={"prompt_tokens": 1000})
+
+    solar = SolarEmbedder(
+        EmbedSettings("test-key"),
+        budget=budget,
+        slots=SignallingSlots(per_org=1, per_key=8),
+        prompt_hmac=PROMPT_HMAC,
+        ledger=rows.append,
+        transport=transport,
+        clock=lambda: now[0],
+    )
+    (first,) = start_queries(solar, ["org-a"])
+    assert first_sent.wait(5)
+    assert asked_for_slots.acquire(timeout=5)  # the first request, which got its slots and is being sent
+    (second,) = start_queries(solar, ["org-a"])
+    # The second request has asked for org-a's slot, which the first request holds until release_first.
+    assert asked_for_slots.acquire(timeout=5)
+    now[0] = change  # the price changes while it waits
+    release_first.set()
+    assert [first.exception(timeout=10), second.exception(timeout=10)] == [None, None]
+    # Both requests send the same text, and the first has settled by the time the second is sent, so each reading
+    # is one request's reservation: the second at ten times the first's price.
+    assert reserved_at_send[1] == pytest.approx(reserved_at_send[0] * 10)
+    assert [(row.price_table_id, row.estimated_usd) for row in rows] == [
+        ("early", pytest.approx(1000 * 0.02 / 1e6)),
+        ("late", pytest.approx(1000 * 0.20 / 1e6)),
+    ]
 
 
 def test_a_slow_ledger_write_does_not_hold_the_key_slot():

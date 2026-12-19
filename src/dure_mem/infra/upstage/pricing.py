@@ -2,7 +2,7 @@
 
 import logging
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -180,3 +180,30 @@ class BudgetGuard:
             held.settled = True
             self._reserved -= held.estimate_usd
             self._spent += actual_usd
+
+
+@dataclass(frozen=True)
+class Held:
+    """The price band a paid call is billed at and its reservation at that band, taken together."""
+
+    band: PriceBand
+    reservation: Reservation
+
+
+@contextmanager
+def reserve_at_current_band(
+    budget: BudgetGuard,
+    clock: Callable[[], datetime],
+    reservation: Usage,
+    prices: tuple[PriceBand, ...] | None = None,
+) -> Generator[Held]:
+    """Reads the band in force now, from prices as price_at reads them, and holds reservation's cost at that band on
+    budget until the block exits.
+
+    Every Upstage client enters it once the call holds its slots. A call can wait for its slots behind other calls and
+    their 429 waits, across a price change, so the band is read only then; the call's reservation, its charge and its
+    ledger row all use the band yielded here.
+    """
+    band = price_at(clock(), prices)
+    with budget.reserve(cost_usd(band, reservation)) as held:
+        yield Held(band, held)
