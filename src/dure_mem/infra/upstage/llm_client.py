@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import LlmUnavailableError
+from dure_mem.infra.upstage import pricing
 from dure_mem.infra.upstage.answers import content_object, extract_result, judge_result
 from dure_mem.infra.upstage.ledger_write import PendingRow, ledger_after
 from dure_mem.infra.upstage.model_ids import ModelIdWarnings
@@ -168,7 +169,8 @@ class SolarLlm:
         with (
             ledger_after(self._ledger, "LLM") as pending,
             self._slots.hold(scope.org_id),
-            reserve_at_current_band(self._budget, self._clock, request.reservation) as held,
+            # pricing.PRICES, not a bound name, so the table in force at call time is read, as price_at does.
+            reserve_at_current_band(self._budget, self._clock, request.reservation, prices=pricing.PRICES) as held,
         ):
             outcome = send(self._post(request.body), read=read_chat_200, sleep=self._sleep, clock=self._clock)
             answer, meta = self._bill(request, held, pending, outcome)

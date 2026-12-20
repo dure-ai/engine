@@ -194,16 +194,18 @@ class Held:
 def reserve_at_current_band(
     budget: BudgetGuard,
     clock: Callable[[], datetime],
-    reservation: Usage,
-    prices: tuple[PriceBand, ...] | None = None,
+    estimate: Usage,
+    *,
+    prices: tuple[PriceBand, ...],
 ) -> Generator[Held]:
-    """Reads the band in force now, from prices as price_at reads them, and holds reservation's cost at that band on
-    budget until the block exits.
+    """Reads the band in force now from prices, and holds estimate's cost at that band on budget until the block exits.
+
+    prices has no default, so each client names its own table and none is priced at another's rates by omission.
 
     Every Upstage client enters it once the call holds its slots. A call can wait for its slots behind other calls and
     their 429 waits, across a price change, so the band is read only then; the call's reservation, its charge and its
     ledger row all use the band yielded here.
     """
     band = price_at(clock(), prices)
-    with budget.reserve(cost_usd(band, reservation)) as held:
-        yield Held(band, held)
+    with budget.reserve(cost_usd(band, estimate)) as reservation:
+        yield Held(band, reservation)

@@ -256,7 +256,7 @@ class SolarEmbedder:
         with (
             ledger_after(self._ledger, "Embedding") as pending,
             self._slots.hold(scope.org_id),
-            reserve_at_current_band(self._budget, self._clock, request.reservation, EMBED_PRICES) as held,
+            reserve_at_current_band(self._budget, self._clock, request.reservation, prices=EMBED_PRICES) as held,
         ):
             outcome = send(
                 self._post(request.body),
