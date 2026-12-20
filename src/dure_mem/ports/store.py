@@ -76,7 +76,9 @@ class StorePort(Protocol):
     lost inside the block of write_tx, or at its commit, raises one that is not retryable, and the block is never
     run again. Reads go through read, the one place that runs a read again.
 
-    The store calls its WriteCommitted once a write_tx has committed.
+    The store calls its WriteCommitted once a write_tx has committed. Only writes made through write_tx count: a
+    ledger row written on its own connection does not, so a call whose read is retried after a paid model call may
+    make that model call again. That call gets its own ledger row; no row is written twice.
     """
 
     def write_tx(
