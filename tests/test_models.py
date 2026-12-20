@@ -36,8 +36,9 @@ def test_valid_caller_principal_is_built() -> None:
 
 
 # (field, value, the NameRule's message). Blank, padded and unprintable ids, ids that are not NFC, ids with a
-# character that prints as nothing and ids that start with a combining mark are refused for every id field;
-# reserved values (in any letter case) and the ':' separator for principal and team ids.
+# character that prints as nothing, ids that start with a combining mark, ids that are not lowercase, ids that are
+# not NFKC and ids with a conjoining Hangul jamo are refused for every id field; reserved values (in any letter
+# case, named as reserved before the lowercase rule) and the ':' separator for principal and team ids.
 CALLER_ID_CASES = [
     ("org_id", "", "org id must not be blank"),
     ("org_id", " o1", "org id must not have surrounding spaces, got ' o1'"),
@@ -45,6 +46,9 @@ CALLER_ID_CASES = [
     ("org_id", "cafe\u0301", "org id must be in Unicode normalization form NFC, got 'cafe\\u0301'"),
     ("org_id", "o1\ufe0f", "org id must not contain a character that prints as nothing, got 'o1\\ufe0f'"),
     ("org_id", "\u0301o1", "org id must not start with a combining mark, got '\\u0301o1'"),
+    ("org_id", "O1", "org id must be lowercase, got 'O1'"),
+    ("org_id", "o\u2460", "org id must be in Unicode normalization form NFKC, got 'o\\u2460'"),
+    ("org_id", "o\ua960", "org id must not contain a conjoining Hangul jamo, got 'o\\ua960'"),
     ("principal_id", " ", "principal id must not be blank"),
     ("principal_id", " p1 ", "principal id must not have surrounding spaces, got ' p1 '"),
     ("principal_id", "p\x001", "principal id must be printable, got 'p\\x001'"),
@@ -55,6 +59,9 @@ CALLER_ID_CASES = [
     ("principal_id", "cafe\u0301", "principal id must be in Unicode normalization form NFC, got 'cafe\\u0301'"),
     ("principal_id", "\u3164", "principal id must not contain a character that prints as nothing, got '\\u3164'"),
     ("principal_id", "\u0301p1", "principal id must not start with a combining mark, got '\\u0301p1'"),
+    ("principal_id", "P1", "principal id must be lowercase, got 'P1'"),
+    ("principal_id", "\uff50\uff11", "principal id must be in Unicode normalization form NFKC, got '\\uff50\\uff11'"),
+    ("principal_id", "\u1100", "principal id must not contain a conjoining Hangul jamo, got '\\u1100'"),
     ("team_id", "", "team id must not be blank"),
     ("team_id", "t1\n", "team id must be printable, got 't1\\n'"),
     ("team_id", " t1", "team id must not have surrounding spaces, got ' t1'"),
@@ -63,6 +70,9 @@ CALLER_ID_CASES = [
     ("team_id", "\u1103\u116e", "team id must be in Unicode normalization form NFC, got '\\u1103\\u116e'"),
     ("team_id", "t1\u2800", "team id must not contain a character that prints as nothing, got 't1\\u2800'"),
     ("team_id", "\u0903t1", "team id must not start with a combining mark, got '\\u0903t1'"),
+    ("team_id", "T1", "team id must be lowercase, got 'T1'"),
+    ("team_id", "t\u00b9", "team id must be in Unicode normalization form NFKC, got 't\\xb9'"),
+    ("team_id", "t\u11a8", "team id must not contain a conjoining Hangul jamo, got 't\\u11a8'"),
 ]
 
 
