@@ -333,12 +333,21 @@ def test_org_seed_matches_only_the_same_principals(current: set[tuple[str, str, 
         ("cafe\u0301", "core", "member", "NFC"),
         ("dave", "\u1103\u116e\u1105\u1166", "member", "NFC"),
         ("\u212b", "core", "member", "NFC"),
+        ("\u3164", "core", "member", "prints as nothing"),
+        ("ada\u3164", "core", "member", "prints as nothing"),
+        ("ada\ufe0f", "core", "member", "prints as nothing"),
+        ("\u2800", "core", "member", "prints as nothing"),
+        ("dave", "core\u3164", "member", "prints as nothing"),
+        ("\u0301ada", "core", "member", "combining mark"),
+        ("dave", "\u0903core", "member", "combining mark"),
         ("dave", "core", "superadmin", "role"),
     ],
     ids=[
         "blank-id", "empty-team", "id-spaces", "team-spaces", "nul", "tab", "newline",
         "id-wildcard", "id-seed", "id-engine", "id-seed-capitalised", "id-engine-upper", "team-wildcard",
-        "id-colon", "team-colon", "id-decomposed", "team-decomposed-hangul", "id-angstrom-sign", "role",
+        "id-colon", "team-colon", "id-decomposed", "team-decomposed-hangul", "id-angstrom-sign",
+        "id-hangul-filler", "id-after-hangul-filler", "id-after-variation-selector", "id-braille-blank",
+        "team-after-hangul-filler", "id-leading-mark", "team-leading-spacing-mark", "role",
     ],
 )
 def test_principal_record_refuses_unusable_values(principal_id: str, team_id: str, role: str, problem: str) -> None:
@@ -348,6 +357,20 @@ def test_principal_record_refuses_unusable_values(principal_id: str, team_id: st
 
 def test_principal_record_allows_a_reserved_word_inside_a_name() -> None:
     assert PrincipalRecord("seeder", "engine-team", "member").principal_id == "seeder"
+
+
+# The first and last code point of each run that prints as nothing yet passes isprintable(): the
+# Default_Ignorable_Code_Point characters of Unicode 16.0.0 that are letters or marks, and U+2800.
+PRINTS_AS_NOTHING_ENDS = [
+    0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180D, 0x180F, 0x2800, 0x3164, 0xFE00, 0xFE0F, 0xFFA0,
+    0xE0100, 0xE01EF,
+]
+
+
+@pytest.mark.parametrize("code_point", PRINTS_AS_NOTHING_ENDS, ids=[f"U+{cp:04X}" for cp in PRINTS_AS_NOTHING_ENDS])
+def test_principal_record_refuses_a_character_that_prints_as_nothing(code_point: int) -> None:
+    with pytest.raises(ValueError, match="principal id must not contain a character that prints as nothing"):
+        _ = PrincipalRecord(f"ada{chr(code_point)}", "core", "member")
 
 
 # x with an acute accent has no single code point, so the mark stays in NFC. The compatibility jamo is NFC too:
@@ -643,8 +666,8 @@ NAMING_COMMANDS = {
 @pytest.mark.parametrize("command", list(NAMING_COMMANDS))
 @pytest.mark.parametrize(
     "principal_id",
-    ["engine", "Seed", "a:b", "cafe\u0301"],
-    ids=["reserved", "reserved-capitalised", "colon", "decomposed"],
+    ["engine", "Seed", "a:b", "cafe\u0301", "ada\u3164", "\u0301ada"],
+    ids=["reserved", "reserved-capitalised", "colon", "decomposed", "prints-as-nothing", "leading-mark"],
 )
 def test_commands_that_name_a_principal_reach_a_stored_id_the_rules_now_refuse(
     db: DbUnderTest, capsys: pytest.CaptureFixture[str], principal_id: str, command: str
@@ -859,8 +882,10 @@ def test_an_org_the_operator_seeds_is_usable_by_its_callers(
         ("acme ", "org id must not have surrounding spaces, got 'acme '"),
         ("ac\tme", "org id must be printable, got 'ac\\tme'"),
         ("cafe\u0301", "org id must be in Unicode normalization form NFC, got 'cafe\\u0301'"),
+        ("\u3164", "org id must not contain a character that prints as nothing, got '\\u3164'"),
+        ("\u0301acme", "org id must not start with a combining mark, got '\\u0301acme'"),
     ],
-    ids=["blank", "padded", "unprintable", "decomposed"],
+    ids=["blank", "padded", "unprintable", "decomposed", "prints-as-nothing", "leading-mark"],
 )
 def test_the_operator_and_its_callers_refuse_an_org_id_with_one_message(
     db: DbUnderTest, capsys: pytest.CaptureFixture[str], org_id: str, problem: str
@@ -943,6 +968,11 @@ UNUSABLE_ARGUMENTS = {
     "add-principal-decomposed": _add(principal="cafe\u0301"),
     "add-team-decomposed": _add(team="cafe\u0301"),
     "add-org-decomposed": _add(org="cafe\u0301"),
+    "add-principal-hangul-filler": _add(principal="\u3164"),
+    "add-principal-variation-selector": _add(principal="ada\ufe0f"),
+    "add-principal-leading-mark": _add(principal="\u0301ada"),
+    "add-team-hangul-filler": _add(team="core\u3164"),
+    "add-org-hangul-filler": _add(org="acme\u3164"),
     "add-role": _add(role="owner"),
     "set-role-role": ("principal", "set-role", "--org", "acme", "--principal", "bob", "--role", "owner"),
     "list-principal-tab": ("token", "list", "--org", "acme", "--principal", "bob\tx"),
@@ -959,6 +989,9 @@ UNUSABLE_ARGUMENTS = {
     "seed-admin-decomposed": _seed(admin="cafe\u0301"),
     "seed-team-decomposed": _seed(team="cafe\u0301"),
     "seed-member-decomposed": _seed("ada", "core", "cafe\u0301:core:member"),
+    "seed-admin-hangul-filler": _seed(admin="ada\u3164"),
+    "seed-team-leading-mark": _seed(team="\u0301core"),
+    "seed-member-variation-selector": _seed("ada", "core", "bob\ufe0f:core:member"),
 }
 
 

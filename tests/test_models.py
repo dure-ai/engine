@@ -35,13 +35,16 @@ def test_valid_caller_principal_is_built() -> None:
     assert caller.principal_id == "p1"
 
 
-# (field, value, the NameRule's message). Blank, padded and unprintable ids and ids that are not NFC are refused
-# for every id field; reserved values (in any letter case) and the ':' separator for principal and team ids.
+# (field, value, the NameRule's message). Blank, padded and unprintable ids, ids that are not NFC, ids with a
+# character that prints as nothing and ids that start with a combining mark are refused for every id field;
+# reserved values (in any letter case) and the ':' separator for principal and team ids.
 CALLER_ID_CASES = [
     ("org_id", "", "org id must not be blank"),
     ("org_id", " o1", "org id must not have surrounding spaces, got ' o1'"),
     ("org_id", "o\t1", "org id must be printable, got 'o\\t1'"),
     ("org_id", "cafe\u0301", "org id must be in Unicode normalization form NFC, got 'cafe\\u0301'"),
+    ("org_id", "o1\ufe0f", "org id must not contain a character that prints as nothing, got 'o1\\ufe0f'"),
+    ("org_id", "\u0301o1", "org id must not start with a combining mark, got '\\u0301o1'"),
     ("principal_id", " ", "principal id must not be blank"),
     ("principal_id", " p1 ", "principal id must not have surrounding spaces, got ' p1 '"),
     ("principal_id", "p\x001", "principal id must be printable, got 'p\\x001'"),
@@ -50,12 +53,16 @@ CALLER_ID_CASES = [
     ("principal_id", "Engine", "principal id 'Engine' is reserved"),
     ("principal_id", "p:1", "principal id must not contain ':', got 'p:1'"),
     ("principal_id", "cafe\u0301", "principal id must be in Unicode normalization form NFC, got 'cafe\\u0301'"),
+    ("principal_id", "\u3164", "principal id must not contain a character that prints as nothing, got '\\u3164'"),
+    ("principal_id", "\u0301p1", "principal id must not start with a combining mark, got '\\u0301p1'"),
     ("team_id", "", "team id must not be blank"),
     ("team_id", "t1\n", "team id must be printable, got 't1\\n'"),
     ("team_id", " t1", "team id must not have surrounding spaces, got ' t1'"),
     ("team_id", "*", "team id '*' is reserved"),
     ("team_id", "t:1", "team id must not contain ':', got 't:1'"),
     ("team_id", "\u1103\u116e", "team id must be in Unicode normalization form NFC, got '\\u1103\\u116e'"),
+    ("team_id", "t1\u2800", "team id must not contain a character that prints as nothing, got 't1\\u2800'"),
+    ("team_id", "\u0903t1", "team id must not start with a combining mark, got '\\u0903t1'"),
 ]
 
 
