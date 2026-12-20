@@ -66,7 +66,9 @@ are kept in process memory, so a second process would double both, and each proc
 pool. Restarting it is the host's job, for example with systemd. Exit status 2 means a setting or the database
 role is wrong, which a restart cannot fix: the unit does not restart on it, and an operator has to look at the
 journal. Exit status 3 is a database that is not reachable yet, as after a reboot where Postgres starts later than
-the engine, or during a short outage: the unit restarts on it, every 5 seconds.
+the engine, or during a short outage: the unit restarts on it, every 5 seconds. A wrong password or database name in
+`DURE_DB_URL` also ends in exit status 3, because the engine cannot tell it apart from a server that is still
+starting. If the unit keeps restarting, read the journal (`journalctl -u dure-mem`) for the reason.
 
 ```ini
 # /etc/systemd/system/dure-mem.service
@@ -111,7 +113,8 @@ header nobody thought of passes through.
    (`/etc/nginx/conf.d/default.conf`, or `/etc/nginx/sites-enabled/default` on Debian and Ubuntu). The template is
    the default server on ports 80 and 443: plain HTTP gets no answer under any name, TLS under any name but the
    engine's, or by IP address, is refused in the handshake, and a request that names the engine in the handshake
-   but another host in its `Host` header gets no answer. A default site left in place would still answer its own
+   but another host in its `Host` header gets no answer over HTTP/1.1 (444) and 421 Misdirected Request over
+   HTTP/2. Neither logs its query string. A default site left in place would still answer its own
    name over plain HTTP and log whole request lines.
 2. Replace `mem.example.com` and the certificate paths. Get the certificate the way the host gets others, for example
    with certbot using the DNS or TLS-ALPN challenge: the template does not serve port 80, so the HTTP challenge does

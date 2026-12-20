@@ -103,7 +103,7 @@ exit status:
   0  stopped
   {EXIT_SETUP}  usage error, a missing or invalid setting, or a role that is not dure_app; starting again does not help
   {EXIT_DB_UNAVAILABLE}  the database could not be reached, or the role check could not run; starting again later may
-     succeed
+     succeed, but a wrong password or database name also ends here, so check the log if it keeps failing
 """
 
 
