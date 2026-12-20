@@ -184,10 +184,12 @@ def test_a_row_whose_record_is_being_deleted_is_kept_without_it(
     assert row["record_id"] is None
 
 
-def test_a_row_waits_for_a_delete_of_its_record_that_rolls_back(pool: Pool, fresh_db: DbUnderTest) -> None:
+def test_a_row_waits_for_a_delete_of_its_record_that_rolls_back(fresh_db: DbUnderTest) -> None:
     """The record stays, so the row keeps it."""
     record_id = raw_record(fresh_db)
-    with psycopg.connect(fresh_db.migrator_url) as deleter:
+    # A lock_timeout far above the sleep, so a slow machine does not end the wait before the rollback.
+    patient = replace(TEST_SETTINGS, lock_timeout_s=5.0)
+    with open_test_pool(fresh_db.app_url, patient) as pool, psycopg.connect(fresh_db.migrator_url) as deleter:
         _ = deleter.execute("DELETE FROM raw_records WHERE record_id = %s", (record_id,))
         writer = threading.Thread(target=pg_ledger_sink(pool), args=(replace(ROW, record_id=record_id),))
         writer.start()
