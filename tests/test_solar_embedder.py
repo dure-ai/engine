@@ -17,7 +17,6 @@ import pytest
 from dure_mem.config import EMBED_MAX_REQUEST_TOKENS, EmbedSettings, LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import SurrogateError, embed_text_hmac, hmac_sha256
-from dure_mem.domain.vectors import FLOAT32_MAX
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.hash_embedder import HashEmbedder, hash_vector
 from dure_mem.infra.upstage import embedder as embedder_module
@@ -475,6 +474,8 @@ def test_an_answer_from_another_model_is_recorded_under_that_model_and_warned_on
         (ok([unit(0), [*unit(0)[:-1], -1e39]]), "embedding 1 value 1023 is not a number float32 can hold"),
         (ok([unit(0), [0.0] * EMBEDDING_DIM]), "embedding 1 is all zeros once stored as float32"),
         (ok([unit(0), [1e-50] * EMBEDDING_DIM]), "embedding 1 is all zeros once stored as float32"),
+        (ok([unit(0), [1e-30] * EMBEDDING_DIM]), "embedding 1 has a squared length outside float32's normal range"),
+        (ok([unit(0), [1e18] * EMBEDDING_DIM]), "embedding 1 has a squared length outside float32's normal range"),
         (HttpResponse(200, {}, b"[" * 200_000), "envelope: RecursionError"),
     ],
     ids=[
@@ -493,6 +494,8 @@ def test_an_answer_from_another_model_is_recorded_under_that_model_and_warned_on
         "past-float32-negative",
         "zero",
         "zero-as-float32",
+        "too-short-to-compare",
+        "too-long-to-compare",
         "too-deep",
     ],
 )
@@ -506,13 +509,6 @@ def test_an_unreadable_answer_fails_as_invalid_response_and_is_still_charged(res
     (row,) = rows
     assert row.usd_is_estimate
     assert budget.spent_usd == row.estimated_usd > 0
-
-
-def test_a_vector_holding_the_float32_maximum_is_taken():
-    vector = [FLOAT32_MAX, -FLOAT32_MAX, *([0.0] * (EMBEDDING_DIM - 2))]
-    solar, _, _ = embedder(Script(ok([vector], model=QUERY)))
-    got, _ = solar.embed_query("q", scope=SCOPE)
-    assert got == tuple(vector)
 
 
 def test_a_nan_in_a_vector_is_unreadable():
