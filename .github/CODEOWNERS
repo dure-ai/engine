@@ -26,3 +26,8 @@
 # Code pytest runs before the tests: fixtures in any conftest.py and the tests package's __init__.py.
 conftest.py @HJinS @Jh-jaehyuk @sunm2n
 /tests/__init__.py @HJinS @Jh-jaehyuk @sunm2n
+
+# Not CI, but the same risk: Claude Code runs the hooks in the project settings, and the MCP servers in
+# .mcp.json once approved, on the machine of whoever opens the branch to review it.
+/.claude/ @HJinS @Jh-jaehyuk @sunm2n
+/.mcp.json @HJinS @Jh-jaehyuk @sunm2n
