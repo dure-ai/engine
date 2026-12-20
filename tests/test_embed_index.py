@@ -1,6 +1,9 @@
 """Migration 002, embed_cache, the revision index written at confirm, nearest-neighbour search and the startup check
 that stored vectors belong to the configured model."""
 
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import LiteralString, get_args
 
 import psycopg
@@ -23,7 +26,7 @@ from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.embedder import EMBEDDING_DIM, Vector
 from dure_mem.ports.store import LineageInput
 from tests.db import DbUnderTest
-from tests.store_db import Seeded, add_release, add_revision, caller, current_release
+from tests.store_db import TEST_SETTINGS, Seeded, add_release, add_revision, caller, current_release, open_store
 
 KEY = b"k" * 32
 OTHER_MODEL = "other-embedding-1024"
@@ -271,6 +274,44 @@ def test_a_revision_is_indexed_once(store: PgStore, seeded: Seeded) -> None:
     assert caught.value.reason == "already_indexed"
 
 
+def wait_until_an_app_session_waits_for_a_lock(db: DbUnderTest) -> None:
+    for _ in range(200):
+        (waiting,) = migrator_rows(
+            db,
+            "SELECT count(*) FROM pg_stat_activity"
+            " WHERE usename = 'dure_app' AND datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        if waiting[0]:
+            return
+        time.sleep(0.05)
+    pytest.fail("no app session waited for a lock")
+
+
+def index_in_its_own_transaction(store: PgStore, revision_id: int, text: str) -> None:
+    with store.write_tx(caller()) as uow:
+        uow.revision_index.write_at_confirm(
+            revision_id, model=HASH_MODEL, text_hmac=hmac_of(text), terms=index_terms(text)
+        )
+
+
+def test_a_confirm_that_races_another_waits_and_sees_the_revision_indexed(seeded: Seeded) -> None:
+    """Confirms of one org also queue on the release pointer; both writes here skip it, so only write_at_confirm's
+    own row lock keeps the second from passing the already_indexed check and failing later on revision_terms."""
+    revision = seeded.revisions[BOB]
+    with open_store(seeded.db.app_url, replace(TEST_SETTINGS, lock_timeout_s=10.0)) as (store, _):
+        cache(store, BOB, FREEZE)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with store.write_tx(caller()) as uow:
+                uow.revision_index.write_at_confirm(
+                    revision, model=HASH_MODEL, text_hmac=hmac_of(FREEZE), terms=index_terms(FREEZE)
+                )
+                racing = executor.submit(index_in_its_own_transaction, store, revision, FREEZE)
+                wait_until_an_app_session_waits_for_a_lock(seeded.db)
+            with pytest.raises(RevisionNotIndexableError) as caught:
+                racing.result(timeout=10)
+    assert caught.value.reason == "already_indexed"
+
+
 @pytest.mark.parametrize("scope", [CAROL, GLOBEX_BOB], ids=["other-member", "other-org"])
 def test_a_hidden_revision_is_not_indexed(store: PgStore, seeded: Seeded, scope: ScopeRef) -> None:
     with pytest.raises(RevisionNotIndexableError) as caught:
@@ -408,12 +449,21 @@ def test_nearest_refuses_a_query_the_store_cannot_compare(store: PgStore, query:
 
 
 def test_nearest_breaks_a_tie_by_revision_id(store: PgStore, seeded: Seeded) -> None:
-    for scope in (TEAM_A, BOB):
-        cache(store, scope, FREEZE)
-        confirm(store, seeded.revisions[scope], FREEZE)
-    with store.read_tx(caller()) as uow:
-        found = uow.revision_search.nearest(hash_vector(FREEZE), uow.releases.current_id(), model=HASH_MODEL, k=10)
-    assert [n.revision_id for n in found] == sorted([seeded.revisions[BOB], seeded.revisions[TEAM_A]])
+    """Eight revisions with the same vector come back in id order for every k.
+
+    With a LIMIT below the number of rows, Postgres sorts with a top-N heapsort, which does not keep tied rows in the
+    order they arrive; without the tie-break k=2 and k=3 come back out of order here.
+    """
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        release = current_release(conn, "acme-org")
+        tied = [seeded.revisions[BOB], *(add_revision(conn, BOB, from_release=release) for _ in range(7))]
+    cache(store, BOB, FREEZE)
+    for revision in tied:
+        confirm(store, revision, FREEZE)
+    for k in range(1, len(tied) + 1):
+        with store.read_tx(caller()) as uow:
+            found = uow.revision_search.nearest(hash_vector(FREEZE), uow.releases.current_id(), model=HASH_MODEL, k=k)
+        assert [n.revision_id for n in found] == sorted(tied)[:k], f"k={k}"
 
 
 def test_nearest_searches_the_release_it_is_given(store: PgStore, seeded: Seeded) -> None:
