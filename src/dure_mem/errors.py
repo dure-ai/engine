@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import ClassVar, Literal
+from typing import Literal, assert_never
 
 # What the pipeline does next depends on the reason, so it is a closed set.
 LlmFailureReason = Literal["budget_exceeded", "llm_rate_limited", "llm_error", "invalid_response"]
@@ -95,15 +95,22 @@ class RevisionNotIndexableError(StoreError):
     one as done). The transaction cannot commit. It is a StoreError, so a caller that also catches StoreError catches
     this one first; otherwise already_indexed would be handled like a database failure."""
 
-    _MESSAGES: ClassVar[dict[IndexReason, str]] = {
-        "missing": "the revision to index does not exist or the caller may not see it",
-        "not_active": "only an active revision is indexed",
-        "already_indexed": "the revision is already indexed",
-    }
-
     def __init__(self, reason: IndexReason) -> None:
-        super().__init__(self._MESSAGES[reason])
+        super().__init__(_index_message(reason))
         self.reason: IndexReason = reason
+
+
+def _index_message(reason: IndexReason) -> str:
+    # A match over the closed set: the type checker reports a reason added to IndexReason without a message here.
+    match reason:
+        case "missing":
+            return "the revision to index does not exist or the caller may not see it"
+        case "not_active":
+            return "only an active revision is indexed"
+        case "already_indexed":
+            return "the revision is already indexed"
+        case _:
+            assert_never(reason)
 
 
 class IndexInputMissingError(StoreError):

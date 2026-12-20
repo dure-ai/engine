@@ -4,7 +4,7 @@ that stored vectors belong to the configured model."""
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from typing import LiteralString, get_args
+from typing import LiteralString
 
 import psycopg
 import pytest
@@ -16,7 +16,6 @@ from dure_mem.errors import (
     CommitRefusedError,
     EmbeddingModelError,
     IndexInputMissingError,
-    IndexReason,
     RevisionNotIndexableError,
     StoreAccessError,
 )
@@ -508,9 +507,3 @@ def test_the_model_check_names_each_other_model_and_its_count(store: PgStore, se
     assert dict(caught.value.counts) == {OTHER_MODEL: 2}
     assert OTHER_MODEL in str(caught.value)
     assert HASH_MODEL in str(caught.value)
-
-
-def test_every_reason_a_revision_cannot_be_indexed_has_its_message() -> None:
-    # The table is typed by reason, so a key that is not a reason fails the type check; a missing one fails here.
-    for reason in get_args(IndexReason.__value__):
-        assert str(RevisionNotIndexableError(reason))
