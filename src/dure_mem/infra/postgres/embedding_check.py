@@ -20,7 +20,10 @@ _OTHER_MODELS = (
 
 def verify_embedding_model(conn: Connection, passage_model: str) -> None:
     """Raise EmbeddingModelError when a revision's vector belongs to a model other than passage_model. A database
-    with no vectors passes. A database failure leaves as a StoreError."""
+    with no vectors passes. A database failure leaves as a StoreError.
+
+    It runs one read on conn and does not end the transaction that read opens on a connection not in autocommit;
+    the caller commits or rolls it back."""
     try:
         with conn.cursor(row_factory=dict_row) as cur:
             rows = cur.execute(_OTHER_MODELS, (passage_model,)).fetchall()

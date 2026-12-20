@@ -5,8 +5,9 @@
 -- compare like with like and lets the startup check refuse a server whose configured model differs from the stored
 -- ones. It is also where a later model change can find the rows to embed again.
 --
--- It assumes no revision has a vector yet, as after 001 alone: with one, ADD CONSTRAINT fails after ADD COLUMN has
--- applied, and the vectors must be cleared or given their model first.
+-- It assumes no revision has a vector yet, as after 001 alone: with one, ADD CONSTRAINT fails, and the vectors must
+-- be cleared or given their model first. apply_migrations runs every file in one transaction, so the failure rolls
+-- back ADD COLUMN too; run by hand with psql, ADD COLUMN stays applied.
 ALTER TABLE knowledge_revisions ADD COLUMN IF NOT EXISTS emb_model text CHECK (emb_model <> '');
 
 DO $$

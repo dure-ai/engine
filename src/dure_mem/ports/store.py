@@ -61,7 +61,10 @@ class EmbedCache(Protocol):
     Both methods raise StoreAccessError, refusing the commit, when the caller may not see scope.
     """
 
-    def get(self, scope: ScopeRef, model: str, text_hmac: bytes) -> Vector | None: ...
+    def get(self, scope: ScopeRef, model: str, text_hmac: bytes) -> Vector | None:
+        """The vector stored for the key, or None. pgvector stores each value as a float32, so the values come back
+        rounded to float32, not as the doubles given to put."""
+        ...
 
     def put(
         self, scope: ScopeRef, model: str, text_hmac: bytes, emb: Vector, *, lineage: Sequence[LineageInput]
