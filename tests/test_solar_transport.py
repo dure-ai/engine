@@ -1,4 +1,4 @@
-"""The 429 retry wait, a 200 whose reader raises, and plain http that skips the proxy."""
+"""The 429 retry wait, a 200 whose reader raises, plain http that skips the proxy, and no redirect followed."""
 
 import http.server
 import logging
@@ -6,12 +6,14 @@ import os
 import subprocess
 import sys
 import threading
+import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import override
+from typing import cast, override
 
 import pytest
 
+from dure_mem.infra.upstage import transport
 from dure_mem.infra.upstage.transport import (
     HttpResponse,
     Unreadable,
@@ -134,3 +136,12 @@ def test_plain_http_to_a_loopback_host_does_not_go_through_a_proxy():
     assert done.stdout.strip() == "200"
     assert api_seen == ["Bearer k"]
     assert proxy_seen == []
+
+
+@pytest.mark.parametrize("name", ["_OPENER", "_DIRECT_OPENER"])
+def test_each_opener_follows_no_redirect(name: str):
+    """The redirect tests' servers are plain http, so they reach only _DIRECT_OPENER; _OPENER is the one that carries
+    the key to the real API."""
+    handlers = cast("list[object]", vars(getattr(transport, name))["handlers"])
+    redirect_handlers = [type(h).__name__ for h in handlers if isinstance(h, urllib.request.HTTPRedirectHandler)]
+    assert redirect_handlers == ["_NoRedirect"]

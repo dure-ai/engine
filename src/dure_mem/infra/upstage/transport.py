@@ -68,12 +68,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _opener(*handlers: urllib.request.BaseHandler) -> urllib.request.OpenerDirector:
+    """An opener with handlers that never follows a redirect, as urllib does on its own."""
+    return urllib.request.build_opener(_NoRedirect, *handlers)
+
+
 # urllib rather than http.client: urllib reads HTTPS_PROXY, and a team server may reach the API only through a
-# proxy. urllib also follows redirects on its own, which is why _NoRedirect is needed.
-_OPENER = urllib.request.build_opener(_NoRedirect)
+# proxy.
+_OPENER = _opener()
 # Plain http only ever goes to a loopback test server (check_endpoint), and through a proxy the key would reach the
 # proxy unencrypted, so it goes direct whatever http_proxy says.
-_DIRECT_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+_DIRECT_OPENER = _opener(urllib.request.ProxyHandler({}))
 
 
 def urllib_transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
