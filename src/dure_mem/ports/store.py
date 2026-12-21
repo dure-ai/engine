@@ -77,8 +77,8 @@ class StorePort(Protocol):
     run again. Reads go through read, the one place that runs a read again.
 
     The store calls its WriteCommitted once a write_tx has committed. Only writes made through write_tx count: a
-    ledger row written on its own connection does not, so a call whose read is retried after a paid model call may
-    make that model call again. That call gets its own ledger row; no row is written twice.
+    ledger row written on its own connection does not, so a tool call that is sent again after a paid model call
+    makes that model call again. That call gets its own ledger row; no row is written twice.
     """
 
     def write_tx(

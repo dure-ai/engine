@@ -2,6 +2,7 @@
 store up to the error a tool caller sees."""
 
 import threading
+import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -16,9 +17,11 @@ from psycopg_pool import ConnectionPool
 from dure_mem.adapters.mcp.call_writes import note_write_committed
 from dure_mem.adapters.mcp.entry import READ, TOOL_RULES, DureMCPServer
 from dure_mem.adapters.mcp.server import MCP_PATH, create_app
+from dure_mem.config import PoolSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import (
     ConnectionLostError,
+    DureError,
     LockTimeoutError,
     StoreError,
     StoreUnavailableError,
@@ -29,7 +32,7 @@ from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.store import UnitOfWork
 from tests.auth_world import MemoryAudit, World
 from tests.db import DbUnderTest
-from tests.store_db import Seeded, caller, pointer_locked, terminate_app_connections
+from tests.store_db import Seeded, caller, open_store, pointer_locked, terminate_app_connections
 from tests.untyped import JsonObject, json_list, json_object
 
 # What bob (acme-org, team-a) sees: the org bucket, his team's bucket and his own.
@@ -121,6 +124,34 @@ def test_a_read_that_loses_its_connection_runs_again_on_a_new_connection(seeded:
     assert seen == sorted(seeded.revisions[scope] for scope in BOB_SEES)
     assert len(runs.backends) == 2
     assert runs.backends[0] != runs.backends[1]
+
+
+def test_a_read_run_again_is_logged(seeded: Seeded, store: PgStore, caplog: pytest.LogCaptureFixture) -> None:
+    _ = store.read(caller(), read_visible(seeded.db, Runs(), lose_on=first_run))
+
+    assert [r.getMessage() for r in caplog.records if r.name == "dure_mem.infra.postgres.uow"] == [
+        "a read lost its connection (run 1); running it again on a new connection"
+    ]
+
+
+def test_a_read_that_stalls_past_the_idle_timeout_runs_once_and_is_not_retryable(seeded: Seeded) -> None:
+    # The server ends the session because the block sat idle in its transaction. A second run would stall the same
+    # way, so it is not run again, and the caller is not told to resend.
+    settings = PoolSettings(min_size=1, max_size=2, checkout_timeout_s=2.0, idle_in_transaction_timeout_s=0.2)
+    ran: list[int] = []
+
+    def stall(uow: UnitOfWork) -> object:
+        ran.append(1)
+        release = uow.releases.current_id()
+        time.sleep(0.5)
+        return uow.knowledge.list_visible(release, limit=10)
+
+    with open_store(seeded.db.app_url, settings) as (store, _), pytest.raises(StoreUnavailableError) as caught:
+        _ = store.read(caller(), stall)
+
+    assert caught.value.sqlstate == "25P03"
+    assert caught.value.retryable is False
+    assert ran == [1]
 
 
 def test_a_read_that_keeps_its_connection_runs_once(seeded: Seeded, store: PgStore) -> None:
@@ -245,7 +276,7 @@ def test_only_a_read_that_lost_its_connection_runs_again_and_only_once(
 
 # What a tool caller sees.
 
-TOOLS = ("read_revisions", "lock_release", "write_then_read", "write_then_lock")
+TOOLS = ("read_revisions", "lock_release", "write_then_read", "write_then_lock", "write_then_refuse")
 
 
 @dataclass
@@ -290,6 +321,12 @@ def build_mcp(store: PgStore, db: DbUnderTest, pause: Pause) -> DureMCPServer:
     def write_then_lock(ctx: Context) -> dict[str, int]:
         commit_a_write()
         return lock_release(ctx)
+
+    @mcp.tool()
+    def write_then_refuse(ctx: Context) -> dict[str, int]:
+        """Commit a write, then answer with a code of the tool's own choosing."""
+        commit_a_write()
+        raise DureError("STALE_CHANGE_SET", "the proposal changed", new_change_set_id=7)
 
     return mcp
 
@@ -389,6 +426,42 @@ def test_a_tool_that_wrote_and_then_timed_out_on_a_lock_is_not_told_to_retry(
 
     assert server_error_text(result) == "Error executing tool write_then_lock"
     assert logged_tool_failures(caplog) == [LockTimeoutError]
+
+
+def test_a_dure_error_a_tool_raises_keeps_its_code_after_a_committed_write(tool_client: TestClient, world: World) -> None:
+    result = call_tool(tool_client, world, "write_then_refuse", {})
+
+    assert envelope(result) == {
+        "error_code": "STALE_CHANGE_SET",
+        "message": "the proposal changed",
+        "retryable": True,
+        "details": {"new_change_set_id": 7, "retry_after_s": None, "field": None},
+    }
+
+
+def entry_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "dure_mem.adapters.mcp.entry"]
+
+
+def test_a_store_failure_answered_with_store_unavailable_is_logged(
+    tool_client: TestClient, world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    _ = call_tool(tool_client, world, "read_revisions", {"losses": 2})
+
+    assert entry_warnings(caplog) == [
+        "tool read_revisions failed with ConnectionLostError (sqlstate 57P01); the caller gets STORE_UNAVAILABLE"
+    ]
+
+
+def test_a_store_failure_answered_with_lock_timeout_is_logged(
+    tool_client: TestClient, world: World, seeded: Seeded, caplog: pytest.LogCaptureFixture
+) -> None:
+    with pointer_locked(seeded.db.migrator_url, "acme-org"):
+        _ = call_tool(tool_client, world, "lock_release", {})
+
+    assert entry_warnings(caplog) == [
+        "tool lock_release failed with LockTimeoutError (sqlstate 55P03); the caller gets LOCK_TIMEOUT"
+    ]
 
 
 def test_a_write_in_one_call_does_not_change_the_answer_of_a_concurrent_call(

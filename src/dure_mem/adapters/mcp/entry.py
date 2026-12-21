@@ -6,6 +6,7 @@ inside each tool, not here.
 """
 
 import json
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -30,8 +31,10 @@ from dure_mem.adapters.mcp.auth import caller_of
 from dure_mem.adapters.mcp.call_writes import CallWrites, tool_call
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import Scope
-from dure_mem.errors import DureError, ErrorCode, LockTimeoutError, StoreUnavailableError
+from dure_mem.errors import DureError, ErrorCode, LockTimeoutError, StoreError, StoreUnavailableError
 from dure_mem.ports.audit import AuditPort, EntryRejection
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -149,9 +152,19 @@ class DureMCPServer(MCPServer):
             # The tool crashed. A DureError it raised on purpose, or a store failure the caller may retry, gets the
             # envelope; anything else stays a server error, logged by the SDK, and the caller sees only that the
             # tool failed.
-            error = _tool_error(e.__cause__, writes)
+            failure = e.__cause__
+            error = _tool_error(failure, writes)
             if error is None:
                 raise
+            if isinstance(failure, StoreError):
+                # The SDK logs only the failures it raises; this one reaches the caller as an envelope instead.
+                logger.warning(
+                    "tool %s failed with %s (sqlstate %s); the caller gets %s",
+                    name,
+                    type(failure).__name__,
+                    failure.sqlstate,
+                    error.error_code,
+                )
             return _error_result(error)
         except ToolError as e:
             # Only the SDK's own argument validation is the caller's fault.
