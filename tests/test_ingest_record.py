@@ -532,11 +532,13 @@ def test_suppressions_of_a_scope_the_caller_cannot_see_are_not_read(store: PgSto
         _ = uow.suppressions.suppressed_quotes(OTHER_TEAM, [quote_norm_hmac(KEY.secret, QUOTE)])
 
 
-def test_another_teams_record_cannot_be_marked(store: PgStore) -> None:
-    record_id = admitted(service(store).record(writer("carol"), TEXT)).record_id  # team-b
+def test_another_teams_record_cannot_be_marked(seeded: Seeded, store: PgStore) -> None:
+    lease = admitted(service(store).record(writer("carol"), TEXT)).lease  # team-b
 
-    with pytest.raises(StoreError), store.write_tx(writer("bob")) as uow:
-        uow.records.mark_judged(record_id)
+    with store.write_tx(writer("bob")) as uow:
+        held = uow.records.mark_judged(lease)
+
+    assert (held, rows(seeded, "SELECT ingest_status FROM raw_records")) == (False, [("collected",)])
 
 
 # Under a REPEATABLE READ server default
@@ -723,3 +725,144 @@ def test_a_nul_character_is_an_invalid_argument(
         _ = service(store).record(writer(), text, external_doc_id=external_doc_id)
 
     assert (refused.value.error_code, refused.value.field, record_count(seeded)) == ("INVALID_ARGUMENT", field, 0)
+
+
+# A request that outlived its lease
+
+
+class Overtaken(FakeLlm):
+    """Plays the slow first request. While its extraction runs, its lease runs out and a second request for the same
+    text takes the record over and finishes; only then does this extraction return."""
+
+    def __init__(self, seeded: Seeded, second: IngestService) -> None:
+        super().__init__(claims=[claim()])
+        self._seeded: Seeded = seeded
+        self._second: IngestService = second
+        self.second_result: RecordOutcome | Admitted | None = None
+
+    @override
+    def extract_claims(
+        self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
+    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
+        expire_leases(self._seeded)
+        self.second_result = self._second.record(writer(), TEXT)
+        return super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+
+
+def overtaken(seeded: Seeded, store: PgStore) -> Overtaken:
+    return Overtaken(seeded, service(store, FakeLlm(claims=[claim()])))
+
+
+class Gate(FakeLlm):
+    """An extraction that signals when it starts, waits until released, then answers as FakeLlm(**answer) would."""
+
+    def __init__(self, answer: FakeLlm) -> None:
+        super().__init__()
+        self._answer: FakeLlm = answer
+        self.started: threading.Event = threading.Event()
+        self.release: threading.Event = threading.Event()
+
+    @override
+    def extract_claims(
+        self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
+    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
+        self.started.set()
+        assert self.release.wait(10)
+        return self._answer.extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+
+
+def late_first_request(
+    seeded: Seeded, store: PgStore, first: FakeLlm, second: FakeLlm
+) -> tuple[RecordOutcome | Admitted, RecordOutcome | Admitted]:
+    """The first request stalls in extraction; its lease runs out and the second takes the record over. While the
+    second is still extracting, the first returns late and tries to write. Returns (first, second)."""
+    a, b = Gate(first), Gate(second)
+    results: dict[str, RecordOutcome | Admitted] = {}
+
+    def run(name: str, llm: Gate) -> None:
+        results[name] = service(store, llm).record(writer(), TEXT)
+
+    first_thread = threading.Thread(target=run, args=("first", a))
+    first_thread.start()
+    assert a.started.wait(10)
+    expire_leases(seeded)
+    second_thread = threading.Thread(target=run, args=("second", b))
+    second_thread.start()
+    assert b.started.wait(10)
+    a.release.set()
+    first_thread.join(10)
+    b.release.set()
+    second_thread.join(10)
+    return results["first"], results["second"]
+
+
+def test_a_late_llm_failure_does_not_overwrite_the_request_that_took_over(seeded: Seeded, store: PgStore) -> None:
+    late, second = late_first_request(
+        seeded, store, FakeLlm(fail_with="invalid_response"), FakeLlm(claims=[claim(quote="Not in it.")])
+    )
+
+    assert (outcome(late).reason, outcome(second).outcome) == (None, "no_change")
+    assert rows(seeded, "SELECT ingest_status, last_error_code FROM raw_records") == [("judged", None)]
+
+
+def test_a_late_no_change_does_not_overwrite_the_request_that_took_over(seeded: Seeded, store: PgStore) -> None:
+    late, second = late_first_request(
+        seeded, store, FakeLlm(claims=[claim(quote="Not in it.")]), FakeLlm(fail_with="llm_rate_limited")
+    )
+
+    assert (outcome(late).outcome, outcome(second).reason) == ("queued_for_judging", "llm_rate_limited")
+    assert rows(seeded, "SELECT ingest_status, last_error_code FROM raw_records") == [
+        ("judging_pending", "llm_rate_limited")
+    ]
+
+
+def test_a_late_request_is_not_handed_to_judging_while_another_holds_the_record(seeded: Seeded, store: PgStore) -> None:
+    late, second = late_first_request(seeded, store, FakeLlm(claims=[claim()]), FakeLlm(claims=[claim()]))
+
+    assert (isinstance(late, Admitted), isinstance(second, Admitted)) == (False, True)
+
+
+def test_a_request_that_lost_its_lease_is_not_handed_to_judging(seeded: Seeded, store: PgStore) -> None:
+    first_llm = overtaken(seeded, store)
+
+    late = service(store, first_llm).record(writer(), TEXT)
+
+    assert (isinstance(late, Admitted), isinstance(first_llm.second_result, Admitted)) == (False, True)
+
+
+def test_the_request_handed_to_judging_holds_the_current_lease(seeded: Seeded, store: PgStore) -> None:
+    first_llm = overtaken(seeded, store)
+    _ = service(store, first_llm).record(writer(), TEXT)
+    holder = first_llm.second_result
+    assert isinstance(holder, Admitted)
+
+    with store.write_tx(writer()) as uow:
+        held = uow.records.mark_judged(holder.lease)
+
+    assert held is True
+
+
+def test_a_lease_that_was_renewed_is_no_longer_held(store: PgStore) -> None:
+    current = admitted(service(store).record(writer(), TEXT)).lease
+    with store.write_tx(writer()) as uow:
+        renewed = uow.records.renew(current)
+    assert renewed is not None
+
+    with store.write_tx(writer()) as uow:
+        held = (uow.records.mark_judged(current), uow.records.mark_judging_pending(current, "llm_error"))
+
+    assert held == (False, False)
+
+
+def test_an_expired_lease_nobody_took_over_still_finishes(seeded: Seeded, store: PgStore) -> None:
+    lease = admitted(service(store).record(writer(), TEXT)).lease
+    expire_leases(seeded)
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        row = conn.execute("SELECT next_retry_at FROM raw_records").fetchone()
+    assert row is not None
+    expired = replace(lease, until=row[0])
+
+    with store.write_tx(writer()) as uow:
+        held = uow.records.mark_judged(expired)
+
+    assert held is True

@@ -3,6 +3,7 @@ as bind parameters. Every write names the caller's own org and principal, taken 
 
 import json
 from collections.abc import Collection, Sequence
+from datetime import datetime
 
 from psycopg import sql
 
@@ -11,7 +12,7 @@ from dure_mem.domain.models import KnowledgeRevision, ScopeRef
 from dure_mem.errors import ErrorCode, LlmFailureReason, StoreAccessError, StoreError
 from dure_mem.infra.postgres.session import Query, Row, Session
 from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRejection
-from dure_mem.ports.store import LiveRecord, NewRecord
+from dure_mem.ports.store import Lease, LiveRecord, NewRecord
 
 # The SQL form of domain.access.can_see_scope. It is written apart from that function on purpose:
 # tests/test_access_contract.py compares the two for every caller and scope.
@@ -222,7 +223,7 @@ class PgRecords:
                 case _:
                     return None
 
-    def add(self, record: NewRecord) -> int:
+    def add(self, record: NewRecord) -> Lease:
         with self._session.guarded():
             _require_visible(self._session, record.scope)
             if record.author_principal_id != self._session.caller.principal_id:
@@ -239,11 +240,12 @@ class PgRecords:
                     "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, external_doc_id,"
                     + " author_principal_id, content_hmac, hmac_key_id, next_retry_at)"
                     + " VALUES (%(org)s, %(scope_type)s, %(owner)s, 'mcp_record', %(external_doc_id)s,"
-                    + " %(author)s, %(content_hmac)s, %(key_id)s, {lease}) RETURNING record_id"
+                    + " %(author)s, %(content_hmac)s, %(key_id)s, {lease}) RETURNING record_id, next_retry_at"
                 ).format(lease=_LEASE_END),
                 params,
             )
             record_id: int = rows[0]["record_id"]
+            until: datetime = rows[0]["next_retry_at"]
             _ = self._session.fetch(
                 sql.SQL(
                     "INSERT INTO record_blobs (record_id, org_id, scope_type, owner_id, raw_text)"
@@ -251,48 +253,50 @@ class PgRecords:
                 ),
                 {**_scope_params(record.scope), "record_id": record_id, "text": record.text},
             )
-            return record_id
+            return Lease(record_id, until)
 
-    def mark_judging_pending(self, record_id: int, reason: LlmFailureReason) -> None:
-        retry_at = sql.SQL("NULL") if reason == "invalid_response" else _FIRST_RETRY
-        self._set_status(
-            record_id,
-            sql.SQL("ingest_status = 'judging_pending', last_error_code = %(reason)s, next_retry_at = {}").format(
-                retry_at
-            ),
-            {"reason": reason},
-        )
-
-    def take_over(self, record_id: int) -> None:
+    def take_over(self, record_id: int) -> Lease:
         with self._session.guarded():
             scope, params = _scope_filter(self._session)
             query = sql.SQL(
                 "UPDATE raw_records SET next_retry_at = {lease} WHERE record_id = %(record_id)s AND {scope}"
                 + " AND ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())"
-                + " RETURNING record_id"
+                + " RETURNING next_retry_at"
             ).format(lease=_LEASE_END, scope=scope)
-            if not self._session.fetch(query, {**params, "record_id": record_id}):
-                raise StoreError("no collected record with an expired lease and this id is visible to the caller")
+            match self._session.fetch(query, {**params, "record_id": record_id}):
+                case [row]:
+                    return Lease(record_id, row["next_retry_at"])
+                case _:
+                    raise StoreError("no collected record with an expired lease and this id is visible to the caller")
 
-    def mark_judged(self, record_id: int, *, no_change_reasons: Sequence[str] = ()) -> None:
-        self._set_status(
-            record_id,
-            sql.SQL(
-                "ingest_status = 'judged', next_retry_at = NULL,"
-                + " provenance = provenance || jsonb_build_object('no_change_reasons', %(reasons)s::jsonb)"
-            ),
-            {"reasons": json.dumps(list(no_change_reasons))},
+    def renew(self, lease: Lease) -> Lease | None:
+        rows = self._update_leased(lease, sql.SQL("next_retry_at = {}").format(_LEASE_END), {})
+        return Lease(lease.record_id, rows[0]["next_retry_at"]) if rows else None
+
+    def mark_judging_pending(self, lease: Lease, reason: LlmFailureReason) -> bool:
+        retry_at = sql.SQL("NULL") if reason == "invalid_response" else _FIRST_RETRY
+        assignments = sql.SQL(
+            "ingest_status = 'judging_pending', last_error_code = %(reason)s, next_retry_at = {}"
+        ).format(retry_at)
+        return bool(self._update_leased(lease, assignments, {"reason": reason}))
+
+    def mark_judged(self, lease: Lease, *, no_change_reasons: Sequence[str] = ()) -> bool:
+        assignments = sql.SQL(
+            "ingest_status = 'judged', next_retry_at = NULL,"
+            + " provenance = provenance || jsonb_build_object('no_change_reasons', %(reasons)s::jsonb)"
         )
+        return bool(self._update_leased(lease, assignments, {"reasons": json.dumps(list(no_change_reasons))}))
 
-    def _set_status(self, record_id: int, assignments: Query, extra: dict[str, object]) -> None:
+    def _update_leased(self, lease: Lease, assignments: Query, extra: dict[str, object]) -> list[Row]:
+        """Update the record only while lease is the one it holds. An expired lease that nobody has taken over
+        still matches: its request may finish, as long as no other request has started on the record."""
         with self._session.guarded():
             scope, params = _scope_filter(self._session)
             query = sql.SQL(
                 "UPDATE raw_records SET {assignments} WHERE record_id = %(record_id)s AND {scope}"
-                + " AND ingest_status = 'collected' RETURNING record_id"
+                + " AND ingest_status = 'collected' AND next_retry_at = %(until)s RETURNING next_retry_at"
             ).format(assignments=assignments, scope=scope)
-            if not self._session.fetch(query, {**params, **extra, "record_id": record_id}):
-                raise StoreError("no collected record with this id is visible to the caller")
+            return self._session.fetch(query, {**params, **extra, "record_id": lease.record_id, "until": lease.until})
 
 
 class PgSuppressions:

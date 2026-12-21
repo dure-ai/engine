@@ -3,6 +3,7 @@
 from collections.abc import Collection, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal, Protocol
 
 from dure_mem.domain.models import (
@@ -61,6 +62,17 @@ class LiveRecord:
     no_change_reasons: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class Lease:
+    """A request's hold on a collected record. until is both when the hold runs out and the hold's identity: every
+    lease is taken in its own transaction at its own now(), so a request whose lease was taken over no longer
+    matches the record and its writes change nothing. The time limit on a request does not stop its work, so this
+    is what keeps a late request from overwriting the one that took over."""
+
+    record_id: int
+    until: datetime
+
+
 class RecordWriter(Protocol):
     """raw_records and record_blobs. Every method refuses a scope the caller may not see with StoreAccessError, and
     a record id the caller may not see with StoreError."""
@@ -77,24 +89,31 @@ class RecordWriter(Protocol):
         """The oldest record of this text in this scope that is neither discarded nor tombstoned."""
         ...
 
-    def add(self, record: NewRecord) -> int:
+    def add(self, record: NewRecord) -> Lease:
         """Store the metadata in raw_records and the text in record_blobs, as source_kind mcp_record and status
-        collected, leased to this request. Returns the record id."""
+        collected, leased to this request."""
         ...
 
-    def take_over(self, record_id: int) -> None:
+    def take_over(self, record_id: int) -> Lease:
         """Lease a collected record whose lease has expired to this request. Raises StoreError when the record is
         not collected, its lease is still held, or the caller may not see it."""
         ...
 
-    def mark_judging_pending(self, record_id: int, reason: LlmFailureReason) -> None:
-        """A collected record whose LLM call failed. Every reason but invalid_response is due for a retry in a
-        minute; invalid_response gives the same answer again, so it waits for an admin."""
+    def renew(self, lease: Lease) -> Lease | None:
+        """A fresh lease on the same record, or None when the lease is no longer held: another request took the
+        record over, or it is no longer collected. Taken before judging starts, so that only the holder judges."""
         ...
 
-    def mark_judged(self, record_id: int, *, no_change_reasons: Sequence[str] = ()) -> None:
-        """A collected record whose judging has ended. no_change_reasons are the gate's drop reasons of a record
-        that ended with no candidate left, kept so that the same text sent again gets the same answer."""
+    def mark_judging_pending(self, lease: Lease, reason: LlmFailureReason) -> bool:
+        """A leased record whose LLM call failed. Every reason but invalid_response is due for a retry in a minute;
+        invalid_response gives the same answer again, so it waits for an admin. False, changing nothing, when the
+        lease is no longer held."""
+        ...
+
+    def mark_judged(self, lease: Lease, *, no_change_reasons: Sequence[str] = ()) -> bool:
+        """A leased record whose judging has ended. no_change_reasons are the gate's drop reasons of a record that
+        ended with no candidate left, kept so that the same text sent again gets the same answer. False, changing
+        nothing, when the lease is no longer held."""
         ...
 
 

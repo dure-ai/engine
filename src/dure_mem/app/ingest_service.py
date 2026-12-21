@@ -8,7 +8,7 @@ knowledge is the next step; record() hands them over as an Admitted.
 """
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, TypeIs, get_args
 
 from dure_mem.domain.access import WRITE_SCOPE, own_scope, role_may_write
@@ -18,7 +18,7 @@ from dure_mem.domain.text_norm import content_hmac, fold_whitespace, nfc, quote_
 from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError
 from dure_mem.ports.audit import AuditPort
 from dure_mem.ports.llm import Condition, ExtractedClaimDraft, LlmPort, Verdict
-from dure_mem.ports.store import LiveRecord, NewRecord, StorePort
+from dure_mem.ports.store import Lease, LiveRecord, NewRecord, StorePort
 
 TOOL = "memory_record"
 MAX_TEXT_CHARS = 65536
@@ -166,14 +166,18 @@ class GatedCandidate:
 
 @dataclass(frozen=True)
 class Admitted:
-    """A stored record with candidates left to judge. The record stays collected, leased to this request, until
-    judging ends."""
+    """A stored record with candidates left to judge. The record stays collected until judging ends; judging writes
+    its result with lease, and writes nothing once another request has taken the record over."""
 
-    record_id: int
+    lease: Lease
     scope: ScopeRef
     text: str
     candidates: tuple[GatedCandidate, ...]
     unclaimed_sentences: tuple[str, ...]
+
+    @property
+    def record_id(self) -> int:
+        return self.lease.record_id
 
 
 class IngestService:
@@ -193,52 +197,63 @@ class IngestService:
         SUPPRESSED_CONTENT for a text that was deleted from this scope. A refused call stores nothing.
         """
         scope = self._target(caller, scope_type)
-        stored = nfc(text)
-        if not fold_whitespace(stored):
-            raise DureError("INVALID_ARGUMENT", "the text is blank", field="text")
-        # Postgres text cannot hold NUL, so the insert would fail as a server error rather than a refusal.
-        if "\x00" in stored:
-            raise DureError("INVALID_ARGUMENT", "the text contains a NUL character", field="text")
-        if external_doc_id is not None and "\x00" in external_doc_id:
-            raise DureError("INVALID_ARGUMENT", "external_doc_id contains a NUL character", field="external_doc_id")
-        if len(stored) > MAX_TEXT_CHARS:
-            raise DureError("INVALID_ARGUMENT", f"the text is longer than {MAX_TEXT_CHARS} characters", field="text")
-        digest = content_hmac(self._key.secret, stored)
+        stored = _checked_text(text, external_doc_id)
+        claimed = self._claim(
+            caller, NewRecord(scope, caller.principal_id, b"", self._key.key_id, stored, external_doc_id)
+        )
+        if isinstance(claimed, RecordOutcome):
+            return claimed
+        return self._extract_and_gate(caller, claimed, scope, stored)
 
+    def _claim(self, caller: CallerPrincipal, record: NewRecord) -> Lease | RecordOutcome:
+        """Under the content lock: refuse a deleted text, answer for a text that a live record holds, and otherwise
+        lease a record to this request, a new one or one whose lease ran out."""
+        record = replace(record, content_hmac=content_hmac(self._key.secret, record.text))
         with self._store.write_tx(caller) as uow:
-            uow.records.lock_content(scope, digest)
-            if uow.records.is_tombstoned(scope, digest):
+            uow.records.lock_content(record.scope, record.content_hmac)
+            if uow.records.is_tombstoned(record.scope, record.content_hmac):
                 raise DureError(
                     "SUPPRESSED_CONTENT", "this text was deleted from this scope and cannot be recorded again"
                 )
-            existing = uow.records.find_live(scope, digest)
+            existing = uow.records.find_live(record.scope, record.content_hmac)
             if existing is None:
-                record_id = uow.records.add(
-                    NewRecord(scope, caller.principal_id, digest, self._key.key_id, stored, external_doc_id)
-                )
-            elif existing.lease_expired:
+                return uow.records.add(record)
+            if existing.lease_expired:
                 # The request that stored it stopped before judging ended; this one carries on in its place.
-                record_id = existing.record_id
-                uow.records.take_over(record_id)
-            else:
-                return _answer_for(existing)
+                return uow.records.take_over(existing.record_id)
+            return _answer_for(existing)
 
+    def _extract_and_gate(
+        self, caller: CallerPrincipal, lease: Lease, scope: ScopeRef, text: str
+    ) -> RecordOutcome | Admitted:
+        """Every write here goes through lease, so a request that another took the record over from writes nothing
+        and does not go on to judging."""
+        record_id = lease.record_id
         try:
-            drafts, unclaimed, _ = self._llm.extract_claims(
-                stored, previous_text=None, scope=scope, record_id=record_id
-            )
+            drafts, unclaimed, _ = self._llm.extract_claims(text, previous_text=None, scope=scope, record_id=record_id)
         except LlmUnavailableError as e:
             with self._store.write_tx(caller) as uow:
-                uow.records.mark_judging_pending(record_id, e.reason)
-            return RecordOutcome("queued_for_judging", record_id, reason=_QUEUED_REASON[e.reason])
+                held = uow.records.mark_judging_pending(lease, e.reason)
+            return (
+                RecordOutcome("queued_for_judging", record_id, reason=_QUEUED_REASON[e.reason])
+                if held
+                else _taken_over(record_id)
+            )
 
-        kept, dropped = self._gate(caller, scope, stored, drafts)
-        if not kept:
-            reasons = tuple(dict.fromkeys(dropped))
-            with self._store.write_tx(caller) as uow:
-                uow.records.mark_judged(record_id, no_change_reasons=reasons)
-            return RecordOutcome("no_change", record_id, reasons=reasons)
-        return Admitted(record_id, scope, stored, tuple(kept), tuple(unclaimed))
+        kept, dropped = self._gate(caller, scope, text, drafts)
+        reasons = tuple(dict.fromkeys(dropped))
+        with self._store.write_tx(caller) as uow:
+            if kept:
+                renewed = uow.records.renew(lease)
+                held = renewed is not None
+            else:
+                renewed = None
+                held = uow.records.mark_judged(lease, no_change_reasons=reasons)
+        if not held:
+            return _taken_over(record_id)
+        if renewed is not None:
+            return Admitted(renewed, scope, text, tuple(kept), tuple(unclaimed))
+        return RecordOutcome("no_change", record_id, reasons=reasons)
 
     def _target(self, caller: CallerPrincipal, scope_type: str) -> ScopeRef:
         if not _is_scope_type(scope_type):
@@ -278,6 +293,27 @@ class IngestService:
 
 def _is_scope_type(value: str) -> TypeIs[ScopeType]:
     return value in get_args(ScopeType)
+
+
+def _checked_text(text: str, external_doc_id: str | None) -> str:
+    """The text as stored (NFC), or INVALID_ARGUMENT for a text that is blank or too long, or for NUL in either
+    argument: Postgres text cannot hold NUL, so the insert would fail as a server error rather than a refusal."""
+    stored = nfc(text)
+    if not fold_whitespace(stored):
+        raise DureError("INVALID_ARGUMENT", "the text is blank", field="text")
+    if "\x00" in stored:
+        raise DureError("INVALID_ARGUMENT", "the text contains a NUL character", field="text")
+    if external_doc_id is not None and "\x00" in external_doc_id:
+        raise DureError("INVALID_ARGUMENT", "external_doc_id contains a NUL character", field="external_doc_id")
+    if len(stored) > MAX_TEXT_CHARS:
+        raise DureError("INVALID_ARGUMENT", f"the text is longer than {MAX_TEXT_CHARS} characters", field="text")
+    return stored
+
+
+def _taken_over(record_id: int) -> RecordOutcome:
+    """The answer of a request that outlived its lease: another request took the record over and is judging it, so
+    this one wrote nothing and has nothing of its own to report."""
+    return RecordOutcome("queued_for_judging", record_id)
 
 
 def _answer_for(existing: LiveRecord) -> RecordOutcome:
