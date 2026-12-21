@@ -4,7 +4,7 @@ the set of principals a seed creates, and the refusals of the registry commands.
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from dure_mem.domain.tokens import ROLES, Role
@@ -42,6 +42,42 @@ _COMPATIBILITY_JAMO = re.compile("[\u3131-\u3163\u3165-\u318e]")
 # The conjoining jamo. NFC leaves them only where they form no modern syllable, and a lone one prints like the
 # compatibility jamo the rule keeps: U+1100 like U+3131.
 _CONJOINING_JAMO = re.compile("[\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff]")
+
+
+@dataclass(frozen=True)
+class _IdRule:
+    """A rule only a new id must meet: whether text holds to it, and the refusal when it does not, a str.format
+    template of kind and text. Where the text could print as another id would, the template shows its code points
+    with !a."""
+
+    holds: Callable[[str], bool]
+    message: str
+
+
+def _nfkc_between_compatibility_jamo(text: str) -> bool:
+    # Each run between compatibility jamo on its own: NFKC of the whole text would also join them into a syllable
+    # (ㄱㅏ into 가).
+    return all(unicodedata.is_normalized("NFKC", run) for run in _COMPATIBILITY_JAMO.split(text))
+
+
+# In the order they are checked, so the refusal names the first rule broken. NameRule says why each is there.
+_NEW_ID_RULES = (
+    _IdRule(
+        lambda text: unicodedata.is_normalized("NFC", text),
+        "{kind} must be in Unicode normalization form NFC, got {text!a}",
+    ),
+    _IdRule(_PRINTS_AS_NOTHING.isdisjoint, "{kind} must not contain a character that prints as nothing, got {text!a}"),
+    _IdRule(
+        lambda text: not unicodedata.category(text[0]).startswith("M"),
+        "{kind} must not start with a combining mark, got {text!a}",
+    ),
+    _IdRule(lambda text: text == text.lower(), "{kind} must be lowercase, got {text!r}"),
+    _IdRule(_nfkc_between_compatibility_jamo, "{kind} must be in Unicode normalization form NFKC, got {text!a}"),
+    _IdRule(
+        lambda text: _CONJOINING_JAMO.search(text) is None,
+        "{kind} must not contain a conjoining Hangul jamo, got {text!a}",
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -101,24 +137,11 @@ class NameRule:
             return problem
         return None
 
-    # One early return per rule, as in problem().
-    def _new_id_problem(self, text: str) -> str | None:  # noqa: PLR0911
-        """The first problem among the rules that a name only looked up skips. Where the text could print as
-        another id would, the message shows its code points with !a."""
-        if not unicodedata.is_normalized("NFC", text):
-            return f"{self.kind} must be in Unicode normalization form NFC, got {text!a}"
-        if not _PRINTS_AS_NOTHING.isdisjoint(text):
-            return f"{self.kind} must not contain a character that prints as nothing, got {text!a}"
-        if unicodedata.category(text[0]).startswith("M"):
-            return f"{self.kind} must not start with a combining mark, got {text!a}"
-        if text != text.lower():
-            return f"{self.kind} must be lowercase, got {text!r}"
-        # Each run between compatibility jamo on its own: NFKC of the whole text would also join them into a
-        # syllable (ㄱㅏ into 가).
-        if not all(unicodedata.is_normalized("NFKC", run) for run in _COMPATIBILITY_JAMO.split(text)):
-            return f"{self.kind} must be in Unicode normalization form NFKC, got {text!a}"
-        if _CONJOINING_JAMO.search(text) is not None:
-            return f"{self.kind} must not contain a conjoining Hangul jamo, got {text!a}"
+    def _new_id_problem(self, text: str) -> str | None:
+        """The refusal of the first rule in _NEW_ID_RULES that text breaks, or None."""
+        for rule in _NEW_ID_RULES:
+            if not rule.holds(text):
+                return rule.message.format(kind=self.kind, text=text)
         return None
 
 
