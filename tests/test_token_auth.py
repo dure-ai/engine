@@ -19,8 +19,9 @@ from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.server import create_app
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.principals import PrincipalRecord
-from dure_mem.domain.tokens import IssuedToken
-from dure_mem.ports.tokens import TokenRecord
+from dure_mem.domain.tokens import IssuedToken, Scope
+from dure_mem.errors import StoreUnavailableError
+from dure_mem.ports.tokens import TokenMatch
 from tests.auth_world import NOW, MemoryAudit, MemoryTokenStore, World
 from tests.untyped import untyped_caller
 
@@ -37,11 +38,25 @@ def test_valid_token_gives_identity_from_the_token_row_and_the_principals_regist
     assert caller == CallerPrincipal("org-1", "alice", "team-a", "reviewer", "human", frozenset({"memory:read"}))
 
 
+REVIEWER_SCOPES: frozenset[Scope] = frozenset({"memory:read", "memory:write:team", "memory:decide", "memory:retract"})
+
+
+def test_a_token_within_its_role_cap_keeps_all_its_scopes(world: World):
+    token = world.issue(kind="human", scopes=REVIEWER_SCOPES)
+    assert world.verifier.verify([f"Bearer {token}"]).scopes == REVIEWER_SCOPES
+
+
+def test_a_demotion_takes_the_scopes_above_the_new_cap_from_the_next_request(world: World):
+    token = world.issue(kind="human", scopes=REVIEWER_SCOPES)
+    world.store.add_principal("org-1", PrincipalRecord("alice", "team-a", "member"))
+    assert world.verifier.verify([f"Bearer {token}"]).scopes == {"memory:read", "memory:write:team"}
+
+
 def test_store_keys_tokens_by_their_digest_only(world: World):
     token = world.issue()
-    row = world.store.find_token(IssuedToken.digest_of(token))
-    assert row is not None
-    assert token not in repr(row)
+    match = world.store.find_token(IssuedToken.digest_of(token))
+    assert match is not None
+    assert token not in repr(match)
 
 
 def test_an_issued_token_keeps_its_plaintext_out_of_its_repr():
@@ -103,12 +118,10 @@ class CountingStore:
         self.inner: MemoryTokenStore = inner
         self.lookups: int = 0
 
-    def find_token(self, token_hash: bytes) -> TokenRecord | None:
+    def find_token(self, token_hash: bytes) -> TokenMatch | None:
         self.lookups += 1
         return self.inner.find_token(token_hash)
 
-    def find_principal(self, org_id: str, principal_id: str) -> PrincipalRecord | None:
-        return self.inner.find_principal(org_id, principal_id)
 
 
 def test_an_overlong_token_is_refused_before_the_store_is_asked(world: World):
@@ -222,11 +235,9 @@ def test_the_security_log_never_holds_token_text(world: World, caplog: pytest.Lo
 
 
 class BrokenStore:
-    def find_token(self, token_hash: bytes) -> TokenRecord | None:
+    def find_token(self, token_hash: bytes) -> TokenMatch | None:
         raise RuntimeError('connection to server at "db.internal" failed')
 
-    def find_principal(self, org_id: str, principal_id: str) -> PrincipalRecord | None:
-        raise AssertionError("not reached")
 
 
 def test_a_failing_token_store_is_a_generic_500_and_a_security_log_entry(
@@ -237,6 +248,37 @@ def test_a_failing_token_store_is_a_generic_500_and_a_security_log_entry(
     response = TestClient(app_with_whoami(world)).get("/whoami", headers={"Authorization": "Bearer dure_x"})
     assert response.status_code == 500
     assert response.json() == {"error": "internal"}
+    [record] = caplog.records
+    assert record.exc_info is not None
+
+
+class BusyStore:
+    def __init__(self, retryable: bool) -> None:
+        self.retryable: bool = retryable
+
+    def find_token(self, token_hash: bytes) -> TokenMatch | None:
+        raise StoreUnavailableError("no database connection became free in time", retryable=self.retryable)
+
+
+def test_a_busy_token_store_is_a_503_and_one_warning_without_a_traceback(
+    world: World, caplog: pytest.LogCaptureFixture
+):
+    caplog.set_level(logging.WARNING, logger="dure_mem.security")
+    world.verifier.store = BusyStore(retryable=True)
+    response = TestClient(app_with_whoami(world)).get("/whoami", headers={"Authorization": "Bearer dure_x"})
+    assert (response.status_code, response.json()) == (503, {"error": "unavailable"})
+    [record] = caplog.records
+    assert (record.levelno, record.exc_info) == (logging.WARNING, None)
+    assert record.getMessage() == "auth check unavailable: no database connection became free in time path='/whoami'"
+
+
+def test_a_lost_connection_that_cannot_be_retried_stays_a_500_with_a_traceback(
+    world: World, caplog: pytest.LogCaptureFixture
+):
+    caplog.set_level(logging.ERROR, logger="dure_mem.security")
+    world.verifier.store = BusyStore(retryable=False)
+    response = TestClient(app_with_whoami(world)).get("/whoami", headers={"Authorization": "Bearer dure_x"})
+    assert (response.status_code, response.json()) == (500, {"error": "internal"})
     [record] = caplog.records
     assert record.exc_info is not None
 
@@ -267,13 +309,11 @@ class SlowStore:
         self.entered: threading.Event = threading.Event()
         self.release: threading.Event = threading.Event()
 
-    def find_token(self, token_hash: bytes) -> TokenRecord | None:
+    def find_token(self, token_hash: bytes) -> TokenMatch | None:
         self.entered.set()
         _ = self.release.wait(3)
         return self.inner.find_token(token_hash)
 
-    def find_principal(self, org_id: str, principal_id: str) -> PrincipalRecord | None:
-        return self.inner.find_principal(org_id, principal_id)
 
 
 def test_a_slow_token_store_does_not_hold_up_other_requests(world: World):
