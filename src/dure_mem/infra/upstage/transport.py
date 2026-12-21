@@ -69,7 +69,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _opener(*handlers: urllib.request.BaseHandler) -> urllib.request.OpenerDirector:
-    """An opener with handlers that never follows a redirect, as urllib does on its own."""
+    """An opener with handlers that follows no redirect, unlike urllib's default."""
     return urllib.request.build_opener(_NoRedirect, *handlers)
 
 
