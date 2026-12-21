@@ -162,7 +162,10 @@ class PgStore:
     def _connection(self, writing: bool) -> Generator[Connection]:
         """A pooled connection with its transaction started. It goes back to the pool when the block ends,
         however it ends, including while the transaction is starting."""
-        mode = "SET TRANSACTION READ WRITE" if writing else "SET TRANSACTION READ ONLY"
+        # A write runs in READ COMMITTED whatever the server's default. Under REPEATABLE READ the snapshot is taken by
+        # the first statement, before any lock wait, so a write that waited for a lock (the content lock of
+        # memory_record, the release pointer) would not see what the lock's previous holder committed.
+        mode = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE" if writing else "SET TRANSACTION READ ONLY"
         for attempt in range(1, _START_ATTEMPTS + 1):
             conn = self._checkout()
             try:

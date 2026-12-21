@@ -1,6 +1,6 @@
 """The store port: every query runs in a unit of work bound to an authenticated caller."""
 
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Literal, Protocol
@@ -50,9 +50,15 @@ class NewRecord:
 
 @dataclass(frozen=True)
 class LiveRecord:
+    """lease_expired: a collected record whose request stopped before judging ended (a crash, or a database error
+    after the record committed), so the next request for the same text takes it over. no_change_reasons: what
+    mark_judged stored for a record that ended with no candidate left."""
+
     record_id: int
     status: LiveStatus
     last_error_code: str | None
+    lease_expired: bool
+    no_change_reasons: tuple[str, ...]
 
 
 class RecordWriter(Protocol):
@@ -73,7 +79,12 @@ class RecordWriter(Protocol):
 
     def add(self, record: NewRecord) -> int:
         """Store the metadata in raw_records and the text in record_blobs, as source_kind mcp_record and status
-        collected. Returns the record id."""
+        collected, leased to this request. Returns the record id."""
+        ...
+
+    def take_over(self, record_id: int) -> None:
+        """Lease a collected record whose lease has expired to this request. Raises StoreError when the record is
+        not collected, its lease is still held, or the caller may not see it."""
         ...
 
     def mark_judging_pending(self, record_id: int, reason: LlmFailureReason) -> None:
@@ -81,8 +92,9 @@ class RecordWriter(Protocol):
         minute; invalid_response gives the same answer again, so it waits for an admin."""
         ...
 
-    def mark_judged(self, record_id: int) -> None:
-        """A collected record whose judging has ended."""
+    def mark_judged(self, record_id: int, *, no_change_reasons: Sequence[str] = ()) -> None:
+        """A collected record whose judging has ended. no_change_reasons are the gate's drop reasons of a record
+        that ended with no candidate left, kept so that the same text sent again gets the same answer."""
         ...
 
 

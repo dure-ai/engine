@@ -2,7 +2,7 @@
 as bind parameters. Every write names the caller's own org and principal, taken from the session."""
 
 import json
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 
 from psycopg import sql
 
@@ -162,8 +162,21 @@ def _content_lock_key(scope: ScopeRef, content_hmac: bytes) -> str:
     return json.dumps(["raw_records.content", scope.org_id, scope.scope_type, scope.owner_id, content_hmac.hex()])
 
 
+# While a request works on a collected record, next_retry_at holds the end of its lease. The lease outlasts any
+# request (the request time limit defaults to 120 s), so a record whose lease has run out was left by a request that
+# stopped before judging ended, and the next request for the same text takes it over.
+_LEASE_END = sql.SQL("now() + interval '10 minutes'")
+
 # A failure other than invalid_response is retried by the judging retry job; the first try is due a minute later.
 _FIRST_RETRY = sql.SQL("now() + interval '1 minute'")
+
+
+def _strings(value: object) -> tuple[str, ...]:
+    """A JSON array of strings as a tuple; anything else, such as a missing key, as no strings."""
+    if not isinstance(value, list):
+        return ()
+    items: list[object] = value  # pyright: ignore[reportUnknownVariableType]
+    return tuple(item for item in items if isinstance(item, str))
 
 
 class PgRecords:
@@ -190,12 +203,22 @@ class PgRecords:
         with self._session.guarded():
             _require_visible(self._session, scope)
             query = sql.SQL(
-                "SELECT record_id, ingest_status, last_error_code FROM raw_records WHERE {}"
+                "SELECT record_id, ingest_status, last_error_code,"
+                + " (ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())) AS expired,"
+                + " provenance -> 'no_change_reasons' AS no_change_reasons"
+                + " FROM raw_records WHERE {}"
                 + " AND ingest_status IN ('collected', 'judging_pending', 'judged') ORDER BY record_id LIMIT 1"
             ).format(_SAME_CONTENT)
             match self._session.fetch(query, {**_scope_params(scope), "content_hmac": content_hmac}):
                 case [row]:
-                    return LiveRecord(row["record_id"], row["ingest_status"], row["last_error_code"])
+                    reasons: object = row["no_change_reasons"]
+                    return LiveRecord(
+                        row["record_id"],
+                        row["ingest_status"],
+                        row["last_error_code"],
+                        lease_expired=row["expired"],
+                        no_change_reasons=_strings(reasons),
+                    )
                 case _:
                     return None
 
@@ -214,10 +237,10 @@ class PgRecords:
             rows = self._session.fetch(
                 sql.SQL(
                     "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, external_doc_id,"
-                    + " author_principal_id, content_hmac, hmac_key_id)"
+                    + " author_principal_id, content_hmac, hmac_key_id, next_retry_at)"
                     + " VALUES (%(org)s, %(scope_type)s, %(owner)s, 'mcp_record', %(external_doc_id)s,"
-                    + " %(author)s, %(content_hmac)s, %(key_id)s) RETURNING record_id"
-                ),
+                    + " %(author)s, %(content_hmac)s, %(key_id)s, {lease}) RETURNING record_id"
+                ).format(lease=_LEASE_END),
                 params,
             )
             record_id: int = rows[0]["record_id"]
@@ -240,8 +263,26 @@ class PgRecords:
             {"reason": reason},
         )
 
-    def mark_judged(self, record_id: int) -> None:
-        self._set_status(record_id, sql.SQL("ingest_status = 'judged', next_retry_at = NULL"), {})
+    def take_over(self, record_id: int) -> None:
+        with self._session.guarded():
+            scope, params = _scope_filter(self._session)
+            query = sql.SQL(
+                "UPDATE raw_records SET next_retry_at = {lease} WHERE record_id = %(record_id)s AND {scope}"
+                + " AND ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())"
+                + " RETURNING record_id"
+            ).format(lease=_LEASE_END, scope=scope)
+            if not self._session.fetch(query, {**params, "record_id": record_id}):
+                raise StoreError("no collected record with an expired lease and this id is visible to the caller")
+
+    def mark_judged(self, record_id: int, *, no_change_reasons: Sequence[str] = ()) -> None:
+        self._set_status(
+            record_id,
+            sql.SQL(
+                "ingest_status = 'judged', next_retry_at = NULL,"
+                + " provenance = provenance || jsonb_build_object('no_change_reasons', %(reasons)s::jsonb)"
+            ),
+            {"reasons": json.dumps(list(no_change_reasons))},
+        )
 
     def _set_status(self, record_id: int, assignments: Query, extra: dict[str, object]) -> None:
         with self._session.guarded():

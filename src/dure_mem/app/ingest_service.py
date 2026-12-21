@@ -1,7 +1,9 @@
 """memory_record up to judging: store the text once, extract candidates and keep those whose quotes are in it.
 
 The record is stored and committed before the LLM is called, so no transaction waits on the network, and a failed
-call leaves the record in judging_pending rather than losing it. Judging the kept candidates against current
+call leaves the record in judging_pending rather than losing it. While a request works on a collected record it holds
+a lease on it; a request that stops before judging ends, with a crash or a database error after the record committed,
+leaves the lease to run out, and the next request for the same text takes the record over. Judging the kept candidates against current
 knowledge is the next step; record() hands them over as an Admitted.
 """
 
@@ -164,7 +166,8 @@ class GatedCandidate:
 
 @dataclass(frozen=True)
 class Admitted:
-    """A stored record with candidates left to judge. The record stays collected until judging ends."""
+    """A stored record with candidates left to judge. The record stays collected, leased to this request, until
+    judging ends."""
 
     record_id: int
     scope: ScopeRef
@@ -193,6 +196,11 @@ class IngestService:
         stored = nfc(text)
         if not fold_whitespace(stored):
             raise DureError("INVALID_ARGUMENT", "the text is blank", field="text")
+        # Postgres text cannot hold NUL, so the insert would fail as a server error rather than a refusal.
+        if "\x00" in stored:
+            raise DureError("INVALID_ARGUMENT", "the text contains a NUL character", field="text")
+        if external_doc_id is not None and "\x00" in external_doc_id:
+            raise DureError("INVALID_ARGUMENT", "external_doc_id contains a NUL character", field="external_doc_id")
         if len(stored) > MAX_TEXT_CHARS:
             raise DureError("INVALID_ARGUMENT", f"the text is longer than {MAX_TEXT_CHARS} characters", field="text")
         digest = content_hmac(self._key.secret, stored)
@@ -204,11 +212,16 @@ class IngestService:
                     "SUPPRESSED_CONTENT", "this text was deleted from this scope and cannot be recorded again"
                 )
             existing = uow.records.find_live(scope, digest)
-            if existing is not None:
+            if existing is None:
+                record_id = uow.records.add(
+                    NewRecord(scope, caller.principal_id, digest, self._key.key_id, stored, external_doc_id)
+                )
+            elif existing.lease_expired:
+                # The request that stored it stopped before judging ended; this one carries on in its place.
+                record_id = existing.record_id
+                uow.records.take_over(record_id)
+            else:
                 return _answer_for(existing)
-            record_id = uow.records.add(
-                NewRecord(scope, caller.principal_id, digest, self._key.key_id, stored, external_doc_id)
-            )
 
         try:
             drafts, unclaimed, _ = self._llm.extract_claims(
@@ -221,9 +234,10 @@ class IngestService:
 
         kept, dropped = self._gate(caller, scope, stored, drafts)
         if not kept:
+            reasons = tuple(dict.fromkeys(dropped))
             with self._store.write_tx(caller) as uow:
-                uow.records.mark_judged(record_id)
-            return RecordOutcome("no_change", record_id, reasons=tuple(dict.fromkeys(dropped)))
+                uow.records.mark_judged(record_id, no_change_reasons=reasons)
+            return RecordOutcome("no_change", record_id, reasons=reasons)
         return Admitted(record_id, scope, stored, tuple(kept), tuple(unclaimed))
 
     def _target(self, caller: CallerPrincipal, scope_type: str) -> ScopeRef:
@@ -276,7 +290,7 @@ def _answer_for(existing: LiveRecord) -> RecordOutcome:
             )
             return RecordOutcome("queued_for_judging", existing.record_id, reason=reason)
         case "collected":
-            # Another request stored it and is judging it now. Nothing has failed, so there is no reason to give.
+            # Another request holds its lease and is judging it now. Nothing has failed, so there is no reason.
             return RecordOutcome("queued_for_judging", existing.record_id)
         case "judged":
-            return RecordOutcome("no_change", existing.record_id)
+            return RecordOutcome("no_change", existing.record_id, reasons=existing.no_change_reasons)

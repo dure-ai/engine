@@ -1,6 +1,7 @@
 """memory_record up to judging, against the database: storing a text once, refusals, the quote gate and LLM failure."""
 
 import threading
+import time
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import replace
@@ -8,8 +9,10 @@ from typing import override
 
 import psycopg
 import pytest
+from psycopg import sql
 
 from dure_mem.app.ingest_service import Admitted, IngestService, RecordOutcome
+from dure_mem.config import PoolSettings
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac
 from dure_mem.domain.tokens import Scope
@@ -21,9 +24,10 @@ from dure_mem.ports.llm import (
     ExtractedClaimDraft,
     LlmCallMeta,
 )
-from dure_mem.ports.store import NewRecord
+from dure_mem.ports.store import LiveRecord, NewRecord
 from tests.auth_world import MemoryAudit
-from tests.store_db import Seeded, caller
+from tests.db import DbUnderTest
+from tests.store_db import Seeded, caller, open_store
 
 KEY = HmacKey("test-key-1", b"k" * 32)
 TEXT = "Deploys stop on Thursdays. Hotfixes are the exception."
@@ -533,3 +537,189 @@ def test_another_teams_record_cannot_be_marked(store: PgStore) -> None:
 
     with pytest.raises(StoreError), store.write_tx(writer("bob")) as uow:
         uow.records.mark_judged(record_id)
+
+
+# Under a REPEATABLE READ server default
+
+
+LONG_LOCKS = PoolSettings(min_size=2, max_size=2, checkout_timeout_s=5.0, lock_timeout_s=5.0)
+
+
+def default_to_repeatable_read(db: DbUnderTest) -> None:
+    with psycopg.connect(db.migrator_url, autocommit=True) as conn:
+        _ = conn.execute(
+            sql.SQL("ALTER DATABASE {} SET default_transaction_isolation TO 'repeatable read'").format(
+                sql.Identifier(db.name)
+            )
+        )
+
+
+def wait_for_advisory_lock_wait(db: DbUnderTest) -> None:
+    with psycopg.connect(db.migrator_url, autocommit=True) as conn:
+        for _ in range(250):
+            row = conn.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND wait_event = 'advisory'", [db.name]
+            ).fetchone()
+            if row is not None and row[0] == 1:
+                return
+            time.sleep(0.02)
+    raise AssertionError("the second transaction never waited for the content lock")
+
+
+def test_a_write_that_waited_for_the_content_lock_sees_the_record_its_holder_committed(fresh_db: DbUnderTest) -> None:
+    default_to_repeatable_read(fresh_db)
+    scope = ScopeRef("acme-org", "team", "team-a")
+    digest = content_hmac(KEY.secret, TEXT)
+    found: list[LiveRecord | None] = []
+
+    with open_store(fresh_db.app_url, LONG_LOCKS) as (pg, _):
+
+        def second() -> None:
+            with pg.write_tx(writer()) as uow:
+                uow.records.lock_content(scope, digest)
+                found.append(uow.records.find_live(scope, digest))
+
+        waiter = threading.Thread(target=second)
+        with pg.write_tx(writer()) as uow:
+            uow.records.lock_content(scope, digest)
+            _ = uow.records.add(NewRecord(scope, "bob", digest, KEY.key_id, TEXT, None))
+            waiter.start()
+            wait_for_advisory_lock_wait(fresh_db)
+        waiter.join()
+
+    assert [record is not None for record in found] == [True]
+
+
+def test_concurrent_submissions_store_one_record_under_repeatable_read(fresh_db: DbUnderTest) -> None:
+    default_to_repeatable_read(fresh_db)
+    start = threading.Barrier(2)
+    ids: list[int] = []
+
+    with open_store(fresh_db.app_url, LONG_LOCKS) as (pg, _):
+        ingest = service(pg)
+
+        def submit() -> None:
+            _ = start.wait()
+            ids.append(ingest.record(writer(), TEXT).record_id)
+
+        threads = [threading.Thread(target=submit) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    with psycopg.connect(fresh_db.migrator_url) as conn:
+        stored = conn.execute("SELECT count(*) FROM raw_records").fetchone()
+    assert (stored, len(set(ids))) == ((1,), 1)
+
+
+# A request that stops after its record committed
+
+
+class Crashing(FakeLlm):
+    """Fails the first extraction with an error that is not an LLM failure, as a bug or a lost process would."""
+
+    def __init__(self) -> None:
+        super().__init__(claims=[claim(quote="Deploys stop on Fridays.")])
+        self.crashed: bool = False
+
+    @override
+    def extract_claims(
+        self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
+    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
+        if not self.crashed:
+            self.crashed = True
+            raise RuntimeError("crash")
+        return super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+
+
+def crash_once(ingest: IngestService) -> None:
+    with pytest.raises(RuntimeError):
+        _ = ingest.record(writer(), TEXT)
+
+
+def expire_leases(seeded: Seeded) -> None:
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        _ = conn.execute("UPDATE raw_records SET next_retry_at = now() - interval '1 second'")
+
+
+def test_a_record_left_by_a_stopped_request_keeps_its_lease(seeded: Seeded, store: PgStore) -> None:
+    crash_once(service(store, Crashing()))
+
+    found = rows(seeded, "SELECT ingest_status, next_retry_at > now() FROM raw_records")
+    assert found == [("collected", True)]
+
+
+def test_the_same_text_within_the_lease_waits_for_the_first_request(store: PgStore) -> None:
+    llm = Crashing()
+    ingest = service(store, llm)
+    crash_once(ingest)
+
+    again = outcome(ingest.record(writer(), TEXT))
+
+    assert (again.outcome, again.reason, [kind for kind, _ in llm.calls]) == ("queued_for_judging", None, [])
+
+
+def test_the_same_text_after_the_lease_ran_out_takes_the_record_over(seeded: Seeded, store: PgStore) -> None:
+    ingest = service(store, Crashing())
+    crash_once(ingest)
+    first = rows(seeded, "SELECT record_id FROM raw_records")
+    expire_leases(seeded)
+
+    again = outcome(ingest.record(writer(), TEXT))
+
+    assert ([(again.record_id,)], again.outcome, record_count(seeded)) == (first, "no_change", 1)
+
+
+def test_a_taken_over_record_finishes_judging(seeded: Seeded, store: PgStore) -> None:
+    ingest = service(store, Crashing())
+    crash_once(ingest)
+    expire_leases(seeded)
+
+    _ = ingest.record(writer(), TEXT)
+
+    assert rows(seeded, "SELECT ingest_status, next_retry_at FROM raw_records") == [("judged", None)]
+
+
+def test_a_record_whose_lease_is_held_cannot_be_taken_over(store: PgStore) -> None:
+    record_id = admitted(service(store).record(writer(), TEXT)).record_id
+
+    with pytest.raises(StoreError), store.write_tx(writer()) as uow:
+        uow.records.take_over(record_id)
+
+
+# The same text gets the same answer
+
+
+def test_the_same_text_again_gets_the_first_answers_drop_reasons(seeded: Seeded, store: PgStore) -> None:
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        _ = conn.execute(
+            "INSERT INTO suppressed_hmacs (org_id, scope_type, owner_id, quote_norm_hmac, hmac_key_id, reason)"
+            " VALUES ('acme-org', 'team', 'team-a', %s, %s, 'retracted')",
+            [quote_norm_hmac(KEY.secret, QUOTE), KEY.key_id],
+        )
+    ingest = service(store, FakeLlm(claims=[claim(quote="Deploys stop on Fridays."), claim()]))
+    first = outcome(ingest.record(writer(), TEXT))
+
+    again = outcome(ingest.record(writer(), TEXT))
+
+    assert (first.reasons, again.outcome, again.reasons) == (
+        ("quote_not_found", "suppressed_quote"),
+        "no_change",
+        ("quote_not_found", "suppressed_quote"),
+    )
+
+
+# NUL
+
+
+@pytest.mark.parametrize(
+    ("text", "external_doc_id", "field"), [("Deploys\x00stop.", None, "text"), (TEXT, "doc\x00", "external_doc_id")]
+)
+def test_a_nul_character_is_an_invalid_argument(
+    seeded: Seeded, store: PgStore, text: str, external_doc_id: str | None, field: str
+) -> None:
+    with pytest.raises(DureError) as refused:
+        _ = service(store).record(writer(), text, external_doc_id=external_doc_id)
+
+    assert (refused.value.error_code, refused.value.field, record_count(seeded)) == ("INVALID_ARGUMENT", field, 0)
