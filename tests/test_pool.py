@@ -2,19 +2,16 @@
 
 import logging
 import math
-import signal
 import threading
 import time
 import traceback
-from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import replace
-from types import FrameType
 
 import psycopg
 import pytest
 from psycopg import conninfo
-from psycopg_pool import PoolTimeout
+from psycopg_pool import ConnectionPool, PoolTimeout
 
 from dure_mem.config import DbSettings, DbUrl, OperatorSettings, PoolSettings
 from dure_mem.errors import DbConnectError, LockTimeoutError, StoreUnavailableError
@@ -331,22 +328,6 @@ def test_open_pool_refuses_an_open_wait_that_is_not_a_finite_number_above_0(open
         _ = open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=0.2), open_wait_s=open_wait_s)
 
 
-def _interrupt(_signum: int, _frame: FrameType | None) -> None:
-    raise KeyboardInterrupt
-
-
-@contextmanager
-def _interrupted_after(seconds: float) -> Generator[None]:
-    """Raise KeyboardInterrupt in this thread after seconds, as Ctrl-C would."""
-    previous = signal.signal(signal.SIGALRM, _interrupt)
-    try:
-        _ = signal.setitimer(signal.ITIMER_REAL, seconds)
-        yield
-    finally:
-        _ = signal.setitimer(signal.ITIMER_REAL, 0)
-        _ = signal.signal(signal.SIGALRM, previous)
-
-
 def _threads_started_since(before: set[threading.Thread]) -> list[str]:
     return [thread.name for thread in threading.enumerate() if thread not in before]
 
@@ -362,9 +343,15 @@ def test_an_open_past_the_platform_wait_limit_leaves_no_pool_thread_running() ->
     assert _threads_started_since(before) == []
 
 
-def test_an_interrupted_open_leaves_no_pool_thread_running() -> None:
+def test_an_interrupted_open_leaves_no_pool_thread_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The open starts the pool's threads and then waits, so an interrupt raised by the wait, as Ctrl-C would
+    # raise it, finds them running. Raising it from the wait leaves the process's signal handlers and timers alone.
+    def interrupted_wait(_pool: object, timeout: float = 30.0) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ConnectionPool, "wait", interrupted_wait)
     before = set(threading.enumerate())
-    with _interrupted_after(0.2), pytest.raises(KeyboardInterrupt) as caught:
+    with pytest.raises(KeyboardInterrupt) as caught:
         _ = open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=5.0))
 
     assert caught.value.__traceback__ is not None
