@@ -16,7 +16,7 @@ from dure_mem.config import DbSettings, DbUrl, OperatorSettings, PoolSettings
 from dure_mem.errors import DbConnectError, LockTimeoutError, StoreUnavailableError
 from dure_mem.infra.postgres.pool import open_pool
 from tests.db import DbUnderTest
-from tests.store_db import Seeded, caller, open_store, pointer_locked
+from tests.store_db import Seeded, caller, open_store, open_test_pool, pointer_locked
 
 SECRET = "s3cret-Pa55word-xyz"
 # Nothing listens on port 1, so every connection attempt is refused and the open waits until it gives up.
@@ -103,7 +103,7 @@ def test_pool_settings_accept_the_server_timeouts_at_their_limits(overrides: dic
 
 
 def test_every_pool_connection_has_the_server_timeouts(fresh_db: DbUnderTest) -> None:
-    pool = open_pool(fresh_db.app_url, PoolSettings(min_size=2, max_size=2))
+    pool = open_test_pool(fresh_db.app_url, PoolSettings(min_size=2, max_size=2))
     names = ("lock_timeout", "statement_timeout", "idle_in_transaction_session_timeout")
     try:
         with pool.connection() as first, pool.connection() as second:
@@ -120,7 +120,7 @@ def test_every_pool_connection_has_the_server_timeouts(fresh_db: DbUnderTest) ->
 
 def test_a_statement_past_statement_timeout_fails(seeded: Seeded) -> None:
     settings = PoolSettings(min_size=1, max_size=1, lock_timeout_s=0.1, statement_timeout_s=0.2)
-    pool = open_pool(seeded.db.app_url, settings)
+    pool = open_test_pool(seeded.db.app_url, settings)
     try:
         with pytest.raises(psycopg.errors.QueryCanceled), pool.connection() as conn:
             _ = conn.execute("SELECT pg_sleep(2)")
@@ -188,7 +188,7 @@ def test_settings_refuse_a_password_that_is_not_utf8_without_echoing_it(
 
 def test_every_pool_connection_has_tcp_keepalives(fresh_db: DbUnderTest) -> None:
     # A dead network path would otherwise leave a socket read blocked with no limit.
-    pool = open_pool(fresh_db.app_url, PoolSettings(min_size=1, max_size=1))
+    pool = open_test_pool(fresh_db.app_url, PoolSettings(min_size=1, max_size=1))
     try:
         with pool.connection() as conn:
             params = conn.info.get_parameters()
