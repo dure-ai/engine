@@ -7,7 +7,7 @@
 1. **Start from an issue.** Pick one or open one with the bug, feature or task form. A follow-up that comes out of a review is a task.
 2. **Branch from `main`.** Name the branch `type/short-name`, for example `feat/evidence-engine`.
    If your branch is stacked on another branch that is not merged yet, move it after that one is squash-merged: `git rebase --onto origin/main <base-branch> <your-branch>`. The squash commit on `main` replaces the base branch's commits, so changing the PR base alone leaves them in your PR.
-3. **Open a pull request** and fill in the template. Link the issue with `Fixes #123`, or `Part of #123` when the PR does not finish it.
+3. **Open a pull request** and fill in the template. Link the issue with `Fixes #123`, or `Part of #123` when the PR does not finish it. Dependabot's PRs are exempt.
 4. **Merge by squash** once CI passes and a reviewer approves. The branch is deleted automatically.
 
 ## Pull requests
@@ -33,6 +33,22 @@ uv run basedpyright     # type check
 ```
 
 Run these before you push.
+
+### Database
+
+The supported PostgreSQL versions are 17 and 18, with pgvector 0.8.7. CI runs the tests on both. `compose.yaml` starts 18 by default; set `DURE_PG_TAG=0.8.7-pg17` for 17, and `DURE_PG_PORT` if port 5432 is taken.
+
+```bash
+docker compose pull                                # fetch the current image for the tag
+docker compose up -d --wait --renew-anon-volumes   # start PostgreSQL on an empty database and wait until it is ready
+DURE_TEST_DB_URL=postgresql://dure_migrator:dure_migrator@127.0.0.1:${DURE_PG_PORT:-5432}/dure uv run pytest -n auto
+```
+
+Without `DURE_TEST_DB_URL` the database tests are skipped, or fail when `CI` is set.
+
+Pull the image again after each PostgreSQL minor release. The tag, such as `0.8.7-pg18`, stays the same when the server inside it is updated, and `docker compose up` keeps using the image you pulled before.
+
+The image keeps its data directory in an anonymous volume, and `docker compose up` carries that volume over when it recreates the container, so the old data survives a new image. `--renew-anon-volumes` gives the new container a fresh volume, so every start, including one after a pull or a change of `DURE_PG_TAG`, begins with an empty database. Leave the flag out to keep data across a restart; the tests do not need it, because they create their own databases.
 
 Follow the code conventions in [CONVENTIONS.md](CONVENTIONS.md). Reviews refer to them.
 
