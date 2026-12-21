@@ -1,0 +1,37 @@
+name: CodeQL
+
+# Advanced setup, because default setup cannot leave out tests/; the paths to skip are in the config file.
+# Default setup must stay off in the repository settings: while it is on, GitHub rejects this workflow's upload.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "27 3 * * 1"
+
+permissions: {}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, actions]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          # Both languages are analysed from source; nothing needs building.
+          build-mode: none
+          config-file: ./.github/codeql/codeql-config.yml
+      - uses: github/codeql-action/analyze@v4
+        with:
+          # The category default setup used, so the alerts it raised, open or dismissed, carry over.
+          category: /language:${{ matrix.language }}
