@@ -10,6 +10,9 @@
 # Config files the same tools would read instead of, or in addition to, pyproject.toml.
 /uv.toml @HJinS @Jh-jaehyuk @sunm2n
 /pytest.ini @HJinS @Jh-jaehyuk @sunm2n
+/.pytest.ini @HJinS @Jh-jaehyuk @sunm2n
+/pytest.toml @HJinS @Jh-jaehyuk @sunm2n
+/.pytest.toml @HJinS @Jh-jaehyuk @sunm2n
 /tox.ini @HJinS @Jh-jaehyuk @sunm2n
 /setup.cfg @HJinS @Jh-jaehyuk @sunm2n
 /ruff.toml @HJinS @Jh-jaehyuk @sunm2n
@@ -31,3 +34,7 @@ conftest.py @HJinS @Jh-jaehyuk @sunm2n
 # .mcp.json once approved, on the machine of whoever opens the branch to review it.
 /.claude/ @HJinS @Jh-jaehyuk @sunm2n
 /.mcp.json @HJinS @Jh-jaehyuk @sunm2n
+
+# Instructions that agents working in this repository follow; a reviewer decides changes to them.
+/AGENTS.md @HJinS @Jh-jaehyuk @sunm2n
+/CLAUDE.md @HJinS @Jh-jaehyuk @sunm2n
