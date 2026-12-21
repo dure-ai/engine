@@ -1,0 +1,535 @@
+"""memory_record up to judging, against the database: storing a text once, refusals, the quote gate and LLM failure."""
+
+import threading
+import unicodedata
+from collections.abc import Sequence
+from dataclasses import replace
+from typing import override
+
+import psycopg
+import pytest
+
+from dure_mem.app.ingest_service import Admitted, IngestService, RecordOutcome
+from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
+from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac
+from dure_mem.domain.tokens import Scope
+from dure_mem.errors import DureError, LlmFailureReason, StoreAccessError, StoreError
+from dure_mem.infra.postgres.uow import PgStore
+from dure_mem.infra.upstage.fake import FakeLlm
+from dure_mem.ports.llm import (
+    Condition,
+    ExtractedClaimDraft,
+    LlmCallMeta,
+)
+from dure_mem.ports.store import NewRecord
+from tests.auth_world import MemoryAudit
+from tests.store_db import Seeded, caller
+
+KEY = HmacKey("test-key-1", b"k" * 32)
+TEXT = "Deploys stop on Thursdays. Hotfixes are the exception."
+QUOTE = "Deploys stop on Thursdays."
+ALL_WRITES: frozenset[Scope] = frozenset(
+    {"memory:read", "memory:write:personal", "memory:write:team", "memory:write:org"}
+)
+
+
+def writer(principal: str = "bob", scopes: frozenset[Scope] = ALL_WRITES) -> CallerPrincipal:
+    return replace(caller(principal=principal), scopes=scopes)
+
+
+def claim(quote: str = QUOTE, conditions: Sequence[Condition] = ()) -> ExtractedClaimDraft:
+    return ExtractedClaimDraft(claim_text="No deploys on Thursday", quote_text=quote, conditions=tuple(conditions))
+
+
+def service(store: PgStore, llm: object | None = None, audit: MemoryAudit | None = None) -> IngestService:
+    return IngestService(store, llm or FakeLlm(claims=[claim()]), audit or MemoryAudit(), KEY)  # pyright: ignore[reportArgumentType]
+
+
+def rows(seeded: Seeded, query: str, params: Sequence[object] = ()) -> list[tuple[object, ...]]:
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        return conn.execute(query, params).fetchall()  # pyright: ignore[reportArgumentType]
+
+
+def record_count(seeded: Seeded) -> int:
+    return len(rows(seeded, "SELECT record_id FROM raw_records"))
+
+
+def admitted(result: RecordOutcome | Admitted) -> Admitted:
+    assert isinstance(result, Admitted)
+    return result
+
+
+def outcome(result: RecordOutcome | Admitted) -> RecordOutcome:
+    assert isinstance(result, RecordOutcome)
+    return result
+
+
+# Storing the text
+
+
+def test_the_text_is_stored_in_record_blobs(seeded: Seeded, store: PgStore) -> None:
+    record_id = admitted(service(store).record(writer(), TEXT)).record_id
+
+    assert rows(seeded, "SELECT raw_text FROM record_blobs WHERE record_id = %s", [record_id]) == [(TEXT,)]
+
+
+def test_raw_records_holds_the_content_hmac_and_no_text(seeded: Seeded, store: PgStore) -> None:
+    record_id = admitted(service(store).record(writer(), TEXT)).record_id
+
+    stored = rows(seeded, "SELECT to_jsonb(r)::text, content_hmac FROM raw_records r WHERE record_id = %s", [record_id])
+    assert len(stored) == 1
+    row_json, digest = stored[0]
+    assert bytes(digest) == content_hmac(KEY.secret, TEXT)  # pyright: ignore[reportArgumentType]
+    assert "Thursdays" not in str(row_json)
+
+
+def test_the_record_names_the_caller_as_author_in_the_callers_team_scope(seeded: Seeded, store: PgStore) -> None:
+    record_id = admitted(service(store).record(writer("bob"), TEXT)).record_id
+
+    found = rows(
+        seeded,
+        "SELECT org_id, scope_type, owner_id, author_principal_id, source_kind, hmac_key_id, ingest_status"
+        " FROM raw_records WHERE record_id = %s",
+        [record_id],
+    )
+    assert found == [("acme-org", "team", "team-a", "bob", "mcp_record", "test-key-1", "collected")]
+
+
+def test_a_personal_record_goes_to_the_callers_own_personal_scope(store: PgStore) -> None:
+    result = admitted(service(store).record(writer("bob"), TEXT, scope_type="personal"))
+
+    assert result.scope == ScopeRef("acme-org", "personal", "bob")
+
+
+def test_the_external_doc_id_is_kept_with_the_record(seeded: Seeded, store: PgStore) -> None:
+    record_id = admitted(service(store).record(writer(), TEXT, external_doc_id="doc-7")).record_id
+
+    assert rows(seeded, "SELECT external_doc_id FROM raw_records WHERE record_id = %s", [record_id]) == [("doc-7",)]
+
+
+def test_decomposed_hangul_is_stored_in_nfc(seeded: Seeded, store: PgStore) -> None:
+    text = "배포는 목요일에 멈춘다."
+    llm = FakeLlm(claims=[claim(quote=text)])
+
+    record_id = admitted(service(store, llm).record(writer(), unicodedata.normalize("NFD", text))).record_id
+
+    assert rows(seeded, "SELECT raw_text FROM record_blobs WHERE record_id = %s", [record_id]) == [(text,)]
+
+
+def test_a_composed_quote_is_found_in_decomposed_hangul_input(store: PgStore) -> None:
+    text = "배포는 목요일에 멈춘다."
+    llm = FakeLlm(claims=[claim(quote=text)])
+
+    result = admitted(service(store, llm).record(writer(), unicodedata.normalize("NFD", text)))
+
+    assert [(c.quote_start, c.quote_end) for c in result.candidates] == [(0, len(text))]
+
+
+# One record per text
+
+
+def test_the_same_text_again_returns_the_same_record(store: PgStore) -> None:
+    ingest = service(store)
+    first = admitted(ingest.record(writer(), TEXT)).record_id
+
+    again = outcome(ingest.record(writer(), TEXT))
+
+    assert again.record_id == first
+
+
+def test_the_same_text_again_stores_no_second_record(seeded: Seeded, store: PgStore) -> None:
+    ingest = service(store)
+    _ = ingest.record(writer(), TEXT)
+
+    _ = ingest.record(writer(), TEXT)
+
+    assert record_count(seeded) == 1
+
+
+def test_the_same_text_in_another_scope_is_another_record(seeded: Seeded, store: PgStore) -> None:
+    ingest = service(store)
+    _ = ingest.record(writer(), TEXT, scope_type="team")
+
+    _ = ingest.record(writer(), TEXT, scope_type="personal")
+
+    assert record_count(seeded) == 2
+
+
+def test_the_same_text_while_it_is_being_judged_is_queued_without_a_reason(store: PgStore) -> None:
+    ingest = service(store)
+    first = admitted(ingest.record(writer(), TEXT)).record_id  # stays collected: judging is not run here
+
+    again = outcome(ingest.record(writer(), TEXT))
+
+    assert (again.outcome, again.record_id, again.reason) == ("queued_for_judging", first, None)
+
+
+def test_concurrent_submissions_of_one_text_store_one_record(seeded: Seeded, store: PgStore) -> None:
+    ingest = service(store)
+    start = threading.Barrier(4)
+    ids: list[int] = []
+    errors: list[BaseException] = []
+
+    def submit() -> None:
+        try:
+            _ = start.wait()
+            ids.append(ingest.record(writer(), TEXT).record_id)
+        except BaseException as e:  # noqa: BLE001  # reported by the assertion below
+            errors.append(e)
+
+    threads = [threading.Thread(target=submit) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert (errors, record_count(seeded), len(set(ids))) == ([], 1, 1)
+
+
+def test_a_discarded_text_sent_again_is_a_new_record(seeded: Seeded, store: PgStore) -> None:
+    ingest = service(store)
+    first = admitted(ingest.record(writer(), TEXT)).record_id
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        _ = conn.execute("UPDATE raw_records SET ingest_status = 'discarded' WHERE record_id = %s", [first])
+
+    again = admitted(ingest.record(writer(), TEXT))
+
+    assert again.record_id != first
+
+
+# Refusals
+
+
+def tombstone(seeded: Seeded, scope: ScopeRef, text: str) -> None:
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        _ = conn.execute(
+            "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, content_hmac, hmac_key_id,"
+            " ingest_status, tombstoned_at, tombstoned_by, tombstone_reason)"
+            " VALUES (%s, %s, %s, 'mcp_record', %s, %s, 'tombstoned', now(), 'alice', 'pii_request')",
+            [scope.org_id, scope.scope_type, scope.owner_id, content_hmac(KEY.secret, text), KEY.key_id],
+        )
+
+
+def test_a_deleted_text_is_refused_as_suppressed_content(seeded: Seeded, store: PgStore) -> None:
+    tombstone(seeded, ScopeRef("acme-org", "team", "team-a"), TEXT)
+
+    with pytest.raises(DureError) as refused:
+        _ = service(store).record(writer(), TEXT)
+
+    assert refused.value.error_code == "SUPPRESSED_CONTENT"
+
+
+def test_a_refused_deleted_text_stores_nothing(seeded: Seeded, store: PgStore) -> None:
+    tombstone(seeded, ScopeRef("acme-org", "team", "team-a"), TEXT)
+
+    with pytest.raises(DureError):
+        _ = service(store).record(writer(), TEXT)
+
+    assert rows(seeded, "SELECT count(*) FROM record_blobs") == [(0,)]
+
+
+def test_a_deleted_text_does_not_block_the_same_text_in_another_scope(seeded: Seeded, store: PgStore) -> None:
+    tombstone(seeded, ScopeRef("acme-org", "team", "team-b"), TEXT)
+
+    result = service(store).record(writer(), TEXT)
+
+    assert isinstance(result, Admitted)
+
+
+def test_a_member_writing_to_org_is_refused_with_permission_denied(store: PgStore) -> None:
+    with pytest.raises(DureError) as refused:
+        _ = service(store).record(writer("bob"), TEXT, scope_type="org")
+
+    assert refused.value.error_code == "PERMISSION_DENIED"
+
+
+def test_a_refused_org_write_is_audited_as_rejected_role(store: PgStore) -> None:
+    audit = MemoryAudit()
+
+    with pytest.raises(DureError):
+        _ = service(store, audit=audit).record(writer("bob"), TEXT, scope_type="org")
+
+    assert [(r.tool, r.result, r.error_code) for r in audit.rows] == [
+        ("memory_record", "rejected_role", "PERMISSION_DENIED")
+    ]
+
+
+def test_an_admin_may_write_to_org(store: PgStore) -> None:
+    result = admitted(service(store).record(writer("alice"), TEXT, scope_type="org"))
+
+    assert result.scope == ScopeRef("acme-org", "org", "*")
+
+
+def test_a_token_without_the_scopes_write_scope_is_refused(store: PgStore) -> None:
+    team_only: frozenset[Scope] = frozenset({"memory:write:team"})
+
+    with pytest.raises(DureError) as refused:
+        _ = service(store).record(writer(scopes=team_only), TEXT, scope_type="personal")
+
+    assert refused.value.error_code == "INSUFFICIENT_SCOPE"
+
+
+def test_a_missing_write_scope_is_audited_as_rejected_scope(store: PgStore) -> None:
+    audit = MemoryAudit()
+    team_only: frozenset[Scope] = frozenset({"memory:write:team"})
+
+    with pytest.raises(DureError):
+        _ = service(store, audit=audit).record(writer(scopes=team_only), TEXT, scope_type="personal")
+
+    assert [(r.result, r.error_code) for r in audit.rows] == [("rejected_scope", "INSUFFICIENT_SCOPE")]
+
+
+def test_a_refused_write_stores_nothing(seeded: Seeded, store: PgStore) -> None:
+    with pytest.raises(DureError):
+        _ = service(store).record(writer("bob"), TEXT, scope_type="org")
+
+    assert record_count(seeded) == 0
+
+
+def test_an_unknown_scope_type_is_an_invalid_argument(store: PgStore) -> None:
+    with pytest.raises(DureError) as refused:
+        _ = service(store).record(writer(), TEXT, scope_type="global")
+
+    assert (refused.value.error_code, refused.value.field) == ("INVALID_ARGUMENT", "scope")
+
+
+def test_a_blank_text_is_an_invalid_argument(store: PgStore) -> None:
+    with pytest.raises(DureError) as refused:
+        _ = service(store).record(writer(), " \n\u3000")
+
+    assert (refused.value.error_code, refused.value.field) == ("INVALID_ARGUMENT", "text")
+
+
+def test_a_text_over_the_limit_is_an_invalid_argument(store: PgStore) -> None:
+    with pytest.raises(DureError) as refused:
+        _ = service(store).record(writer(), "a" * 65537)
+
+    assert (refused.value.error_code, refused.value.field) == ("INVALID_ARGUMENT", "text")
+
+
+# The quote gate
+
+
+def test_a_candidate_whose_quote_is_not_in_the_text_is_dropped(store: PgStore) -> None:
+    llm = FakeLlm(claims=[claim(quote="Deploys stop on Fridays.")])
+
+    result = outcome(service(store, llm).record(writer(), TEXT))
+
+    assert (result.outcome, result.reasons) == ("no_change", ("quote_not_found",))
+
+
+def test_a_record_with_every_candidate_dropped_is_judged(seeded: Seeded, store: PgStore) -> None:
+    llm = FakeLlm(claims=[claim(quote="Deploys stop on Fridays.")])
+
+    record_id = service(store, llm).record(writer(), TEXT).record_id
+
+    assert rows(seeded, "SELECT ingest_status FROM raw_records WHERE record_id = %s", [record_id]) == [("judged",)]
+
+
+def test_a_dropped_candidate_is_never_judged(store: PgStore) -> None:
+    llm = FakeLlm(claims=[claim(quote="Deploys stop on Fridays.")])
+
+    _ = service(store, llm).record(writer(), TEXT)
+
+    assert [kind for kind, _ in llm.calls] == ["extract"]
+
+
+def test_a_quote_that_differs_only_in_spacing_is_not_found(store: PgStore) -> None:
+    llm = FakeLlm(claims=[claim(quote="Deploys  stop on Thursdays.")])
+
+    result = outcome(service(store, llm).record(writer(), TEXT))
+
+    assert result.reasons == ("quote_not_found",)
+
+
+def test_a_suppressed_quote_is_dropped(seeded: Seeded, store: PgStore) -> None:
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        _ = conn.execute(
+            "INSERT INTO suppressed_hmacs (org_id, scope_type, owner_id, quote_norm_hmac, hmac_key_id, reason)"
+            " VALUES ('acme-org', 'team', 'team-a', %s, %s, 'retracted')",
+            [quote_norm_hmac(KEY.secret, QUOTE), KEY.key_id],
+        )
+
+    result = outcome(service(store).record(writer(), TEXT))
+
+    assert result.reasons == ("suppressed_quote",)
+
+
+def test_a_quote_suppressed_in_another_scope_is_kept(seeded: Seeded, store: PgStore) -> None:
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        _ = conn.execute(
+            "INSERT INTO suppressed_hmacs (org_id, scope_type, owner_id, quote_norm_hmac, hmac_key_id, reason)"
+            " VALUES ('acme-org', 'team', 'team-b', %s, %s, 'retracted')",
+            [quote_norm_hmac(KEY.secret, QUOTE), KEY.key_id],
+        )
+
+    result = admitted(service(store).record(writer(), TEXT))
+
+    assert len(result.candidates) == 1
+
+
+def test_a_kept_candidate_carries_its_offsets_in_the_stored_text(store: PgStore) -> None:
+    llm = FakeLlm(claims=[claim(quote="Hotfixes are the exception.")])
+
+    result = admitted(service(store, llm).record(writer(), TEXT))
+
+    kept = result.candidates[0]
+    assert result.text[kept.quote_start : kept.quote_end] == "Hotfixes are the exception."
+
+
+def test_a_kept_candidate_carries_its_quote_hmac(store: PgStore) -> None:
+    result = admitted(service(store).record(writer(), TEXT))
+
+    assert result.candidates[0].quote_norm_hmac == quote_norm_hmac(KEY.secret, QUOTE)
+
+
+def test_a_candidate_with_an_unquoted_condition_is_kept_and_marked(store: PgStore) -> None:
+    invented = Condition("unless", "the release manager agrees", "unless the release manager agrees")
+    llm = FakeLlm(claims=[claim(conditions=[invented])])
+
+    result = admitted(service(store, llm).record(writer(), TEXT))
+
+    assert [c.conditions_quoted for c in result.candidates] == [False]
+
+
+def test_a_candidate_whose_conditions_are_quoted_passes(store: PgStore) -> None:
+    quoted = Condition("except", "hotfixes", "Hotfixes are the exception.")
+    llm = FakeLlm(claims=[claim(conditions=[quoted])])
+
+    result = admitted(service(store, llm).record(writer(), TEXT))
+
+    assert [c.conditions_quoted for c in result.candidates] == [True]
+
+
+def test_a_text_with_no_claims_is_no_change_with_no_reasons(store: PgStore) -> None:
+    result = outcome(service(store, FakeLlm()).record(writer(), TEXT))
+
+    assert (result.outcome, result.reasons) == ("no_change", ())
+
+
+# LLM failure
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("llm_error", "llm_unavailable"),
+        ("invalid_response", "llm_unavailable"),
+        ("llm_rate_limited", "llm_rate_limited"),
+        ("budget_exceeded", "budget_exceeded"),
+    ],
+)
+def test_an_llm_failure_queues_the_record_with_its_reason(
+    store: PgStore, failure: LlmFailureReason, reason: str
+) -> None:
+    result = outcome(service(store, FakeLlm(fail_with=failure)).record(writer(), TEXT))
+
+    assert (result.outcome, result.reason) == ("queued_for_judging", reason)
+
+
+def test_an_llm_failure_leaves_the_record_judging_pending(seeded: Seeded, store: PgStore) -> None:
+    record_id = service(store, FakeLlm(fail_with="llm_rate_limited")).record(writer(), TEXT).record_id
+
+    found = rows(
+        seeded,
+        "SELECT ingest_status, last_error_code, next_retry_at IS NOT NULL FROM raw_records WHERE record_id = %s",
+        [record_id],
+    )
+    assert found == [("judging_pending", "llm_rate_limited", True)]
+
+
+def test_an_invalid_response_is_not_scheduled_for_a_timed_retry(seeded: Seeded, store: PgStore) -> None:
+    record_id = service(store, FakeLlm(fail_with="invalid_response")).record(writer(), TEXT).record_id
+
+    assert rows(seeded, "SELECT next_retry_at FROM raw_records WHERE record_id = %s", [record_id]) == [(None,)]
+
+
+def test_an_llm_failure_keeps_the_text(seeded: Seeded, store: PgStore) -> None:
+    record_id = service(store, FakeLlm(fail_with="llm_error")).record(writer(), TEXT).record_id
+
+    assert rows(seeded, "SELECT raw_text FROM record_blobs WHERE record_id = %s", [record_id]) == [(TEXT,)]
+
+
+def test_an_llm_failure_never_proceeds_to_judging(store: PgStore) -> None:
+    llm = FakeLlm(claims=[claim()], fail_with="llm_error")
+
+    _ = service(store, llm).record(writer(), TEXT)
+
+    assert [kind for kind, _ in llm.calls] == ["extract"]
+
+
+def test_the_same_text_after_an_llm_failure_answers_with_the_same_reason(store: PgStore) -> None:
+    ingest = service(store, FakeLlm(fail_with="budget_exceeded"))
+    first = ingest.record(writer(), TEXT).record_id
+
+    again = outcome(ingest.record(writer(), TEXT))
+
+    assert (again.outcome, again.record_id, again.reason) == ("queued_for_judging", first, "budget_exceeded")
+
+
+class CommittedCheckingLlm(FakeLlm):
+    """Reads raw_records from another connection while extract runs, to see whether the record is committed."""
+
+    def __init__(self, migrator_url: str) -> None:
+        super().__init__(claims=[claim()])
+        self._url: str = migrator_url
+        self.seen: int | None = None
+
+    @override
+    def extract_claims(
+        self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
+    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
+        with psycopg.connect(self._url) as conn:
+            row = conn.execute("SELECT count(*) FROM raw_records WHERE record_id = %s", [record_id]).fetchone()
+            self.seen = None if row is None else int(row[0])
+        return super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+
+
+def test_the_record_is_committed_before_the_llm_is_called(seeded: Seeded, store: PgStore) -> None:
+    llm = CommittedCheckingLlm(seeded.db.migrator_url)
+
+    _ = service(store, llm).record(writer(), TEXT)
+
+    assert llm.seen == 1
+
+
+# The repositories themselves refuse other scopes
+
+
+OTHER_TEAM = ScopeRef("acme-org", "team", "team-b")
+OTHER_ORG = ScopeRef("globex-org", "team", "team-a")
+
+
+@pytest.mark.parametrize("scope", [OTHER_TEAM, OTHER_ORG])
+def test_a_record_cannot_be_added_to_a_scope_the_caller_cannot_see(store: PgStore, scope: ScopeRef) -> None:
+    record = NewRecord(scope, "bob", content_hmac(KEY.secret, TEXT), KEY.key_id, TEXT, None)
+
+    with pytest.raises(StoreAccessError), store.write_tx(writer()) as uow:
+        _ = uow.records.add(record)
+
+
+def test_a_record_cannot_name_another_author(store: PgStore) -> None:
+    record = NewRecord(
+        ScopeRef("acme-org", "team", "team-a"), "alice", content_hmac(KEY.secret, TEXT), KEY.key_id, TEXT, None
+    )
+
+    with pytest.raises(StoreAccessError), store.write_tx(writer("bob")) as uow:
+        _ = uow.records.add(record)
+
+
+@pytest.mark.parametrize("scope", [OTHER_TEAM, OTHER_ORG])
+def test_duplicates_in_a_scope_the_caller_cannot_see_are_not_looked_up(store: PgStore, scope: ScopeRef) -> None:
+    with pytest.raises(StoreAccessError), store.read_tx(writer()) as uow:
+        _ = uow.records.find_live(scope, content_hmac(KEY.secret, TEXT))
+
+
+def test_suppressions_of_a_scope_the_caller_cannot_see_are_not_read(store: PgStore) -> None:
+    with pytest.raises(StoreAccessError), store.read_tx(writer()) as uow:
+        _ = uow.suppressions.suppressed_quotes(OTHER_TEAM, [quote_norm_hmac(KEY.secret, QUOTE)])
+
+
+def test_another_teams_record_cannot_be_marked(store: PgStore) -> None:
+    record_id = admitted(service(store).record(writer("carol"), TEXT)).record_id  # team-b
+
+    with pytest.raises(StoreError), store.write_tx(writer("bob")) as uow:
+        uow.records.mark_judged(record_id)

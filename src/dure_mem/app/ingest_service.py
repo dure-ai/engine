@@ -1,0 +1,282 @@
+"""memory_record up to judging: store the text once, extract candidates and keep those whose quotes are in it.
+
+The record is stored and committed before the LLM is called, so no transaction waits on the network, and a failed
+call leaves the record in judging_pending rather than losing it. Judging the kept candidates against current
+knowledge is the next step; record() hands them over as an Admitted.
+"""
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Literal, TypeIs, get_args
+
+from dure_mem.domain.access import WRITE_SCOPE, own_scope, role_may_write
+from dure_mem.domain.gates import conditions_quoted, quote_span
+from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef, ScopeType
+from dure_mem.domain.text_norm import content_hmac, fold_whitespace, nfc, quote_norm_hmac
+from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError
+from dure_mem.ports.audit import AuditPort
+from dure_mem.ports.llm import Condition, ExtractedClaimDraft, LlmPort, Verdict
+from dure_mem.ports.store import LiveRecord, NewRecord, StorePort
+
+TOOL = "memory_record"
+MAX_TEXT_CHARS = 65536
+
+Outcome = Literal["auto_approved", "needs_decision", "dedup_attached", "queued_for_judging", "no_change"]
+# Why a record waits for judging. The LLM's failure reasons are folded into the three a caller can act on.
+QueuedReason = Literal["llm_unavailable", "llm_rate_limited", "budget_exceeded"]
+# Why a candidate was dropped before judging. no_change lists these in reasons.
+DropReason = Literal["quote_not_found", "suppressed_quote"]
+
+_QUEUED_REASON: dict[LlmFailureReason, QueuedReason] = {
+    "budget_exceeded": "budget_exceeded",
+    "llm_rate_limited": "llm_rate_limited",
+    "llm_error": "llm_unavailable",
+    "invalid_response": "llm_unavailable",
+}
+
+
+@dataclass(frozen=True)
+class CandidateView:
+    """One row of the claim and quote table a needs_decision answer shows."""
+
+    claim_id: int
+    claim_text: str
+    quote_text: str
+    conditions: tuple[Condition, ...]
+    verdict: Verdict
+    confidence: float
+    inconsistency: str | None
+    target_revision_id: int | None
+    target_quote_text: str | None
+
+
+@dataclass(frozen=True)
+class RecordOutcome:
+    """The memory_record answer. Every key is present in every outcome; which hold a value depends on the outcome,
+    and construction refuses any other combination."""
+
+    outcome: Outcome
+    record_id: int
+    reason: str | None = None
+    reasons: tuple[str, ...] = ()
+    change_set_id: int | None = None
+    release_id: int | None = None
+    diff_hash: str | None = None
+    effective_confidence: float | None = None
+    threshold_used: float | None = None
+    candidates: tuple[CandidateView, ...] = ()
+
+    def __post_init__(self) -> None:
+        if problems := _OUTCOME_RULES[self.outcome](self):
+            raise ValueError(f"invalid {self.outcome} outcome: " + "; ".join(problems))
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "outcome": self.outcome,
+            "reason": self.reason,
+            "reasons": list(self.reasons),
+            "record_id": self.record_id,
+            "change_set_id": self.change_set_id,
+            "release_id": self.release_id,
+            "diff_hash": self.diff_hash,
+            "effective_confidence": self.effective_confidence,
+            "threshold_used": self.threshold_used,
+            "candidates": [_candidate_json(c) for c in self.candidates],
+        }
+
+
+def _confirmed_problems(o: RecordOutcome) -> list[str]:
+    return [
+        *(
+            ["needs release_id, effective_confidence and threshold_used"]
+            if None in (o.release_id, o.effective_confidence, o.threshold_used)
+            else []
+        ),
+        *(
+            ["carries no proposal and no reason"]
+            if (o.change_set_id, o.diff_hash, o.reason) != (None, None, None) or o.reasons
+            else []
+        ),
+    ]
+
+
+def _decision_problems(o: RecordOutcome) -> list[str]:
+    return [
+        *(
+            ["needs change_set_id, diff_hash, effective_confidence and candidates"]
+            if None in (o.change_set_id, o.diff_hash, o.effective_confidence) or not o.candidates
+            else []
+        ),
+        *(["needs a reason that reasons also lists"] if o.reason is None or o.reason not in o.reasons else []),
+        *(["has no release yet"] if o.release_id is not None else []),
+    ]
+
+
+def _plain_problems(o: RecordOutcome) -> list[str]:
+    """dedup_attached, queued_for_judging and no_change: a record and at most a reason or the drop reasons."""
+    scores = (o.change_set_id, o.diff_hash, o.release_id, o.effective_confidence, o.threshold_used)
+    return [
+        *(
+            ["carries no proposal, release, scores or candidates"]
+            if any(v is not None for v in scores) or o.candidates
+            else []
+        ),
+        *(["carries no reason"] if o.outcome != "queued_for_judging" and o.reason is not None else []),
+        *(["lists no reasons"] if o.outcome != "no_change" and o.reasons else []),
+    ]
+
+
+_OUTCOME_RULES: dict[Outcome, Callable[[RecordOutcome], list[str]]] = {
+    "auto_approved": _confirmed_problems,
+    "needs_decision": _decision_problems,
+    "dedup_attached": _plain_problems,
+    "queued_for_judging": _plain_problems,
+    "no_change": _plain_problems,
+}
+
+
+def _candidate_json(candidate: CandidateView) -> dict[str, object]:
+    return {
+        "claim_id": candidate.claim_id,
+        "claim_text": candidate.claim_text,
+        "quote_text": candidate.quote_text,
+        "conditions": [{"key": c.key, "value": c.value, "quote_text": c.quote_text} for c in candidate.conditions],
+        "verdict": candidate.verdict,
+        "confidence": candidate.confidence,
+        "inconsistency": candidate.inconsistency,
+        "target_revision_id": candidate.target_revision_id,
+        "target_quote_text": candidate.target_quote_text,
+    }
+
+
+@dataclass(frozen=True)
+class GatedCandidate:
+    """A candidate whose quote is in the text and not suppressed. quote_start and quote_end index the stored text.
+    conditions_quoted is False when a condition's quote is not in the text: the candidate is still judged, so a
+    person sees what it would change, but it fails the gate (gate_failed)."""
+
+    draft: ExtractedClaimDraft
+    quote_start: int
+    quote_end: int
+    quote_norm_hmac: bytes
+    conditions_quoted: bool
+
+
+@dataclass(frozen=True)
+class Admitted:
+    """A stored record with candidates left to judge. The record stays collected until judging ends."""
+
+    record_id: int
+    scope: ScopeRef
+    text: str
+    candidates: tuple[GatedCandidate, ...]
+    unclaimed_sentences: tuple[str, ...]
+
+
+class IngestService:
+    def __init__(self, store: StorePort, llm: LlmPort, audit: AuditPort, key: HmacKey) -> None:
+        self._store: StorePort = store
+        self._llm: LlmPort = llm
+        self._audit: AuditPort = audit
+        self._key: HmacKey = key
+
+    def record(
+        self, caller: CallerPrincipal, text: str, *, scope_type: str = "team", external_doc_id: str | None = None
+    ) -> RecordOutcome | Admitted:
+        """Store text once in caller's own scope of scope_type and run it up to judging.
+
+        Raises DureError: INVALID_ARGUMENT for an unknown scope type or a text that is blank or too long,
+        INSUFFICIENT_SCOPE or PERMISSION_DENIED (both audited) for a scope the caller may not write, and
+        SUPPRESSED_CONTENT for a text that was deleted from this scope. A refused call stores nothing.
+        """
+        scope = self._target(caller, scope_type)
+        stored = nfc(text)
+        if not fold_whitespace(stored):
+            raise DureError("INVALID_ARGUMENT", "the text is blank", field="text")
+        if len(stored) > MAX_TEXT_CHARS:
+            raise DureError("INVALID_ARGUMENT", f"the text is longer than {MAX_TEXT_CHARS} characters", field="text")
+        digest = content_hmac(self._key.secret, stored)
+
+        with self._store.write_tx(caller) as uow:
+            uow.records.lock_content(scope, digest)
+            if uow.records.is_tombstoned(scope, digest):
+                raise DureError(
+                    "SUPPRESSED_CONTENT", "this text was deleted from this scope and cannot be recorded again"
+                )
+            existing = uow.records.find_live(scope, digest)
+            if existing is not None:
+                return _answer_for(existing)
+            record_id = uow.records.add(
+                NewRecord(scope, caller.principal_id, digest, self._key.key_id, stored, external_doc_id)
+            )
+
+        try:
+            drafts, unclaimed, _ = self._llm.extract_claims(
+                stored, previous_text=None, scope=scope, record_id=record_id
+            )
+        except LlmUnavailableError as e:
+            with self._store.write_tx(caller) as uow:
+                uow.records.mark_judging_pending(record_id, e.reason)
+            return RecordOutcome("queued_for_judging", record_id, reason=_QUEUED_REASON[e.reason])
+
+        kept, dropped = self._gate(caller, scope, stored, drafts)
+        if not kept:
+            with self._store.write_tx(caller) as uow:
+                uow.records.mark_judged(record_id)
+            return RecordOutcome("no_change", record_id, reasons=tuple(dict.fromkeys(dropped)))
+        return Admitted(record_id, scope, stored, tuple(kept), tuple(unclaimed))
+
+    def _target(self, caller: CallerPrincipal, scope_type: str) -> ScopeRef:
+        if not _is_scope_type(scope_type):
+            raise DureError("INVALID_ARGUMENT", f"scope must be one of {get_args(ScopeType)}", field="scope")
+        kind = scope_type
+        if WRITE_SCOPE[kind] not in caller.scopes:
+            self._audit.record_entry_rejection(caller, TOOL, "rejected_scope", "INSUFFICIENT_SCOPE")
+            raise DureError("INSUFFICIENT_SCOPE", f"writing to the {kind} scope needs {WRITE_SCOPE[kind]}")
+        if not role_may_write(caller.role, kind):
+            self._audit.record_entry_rejection(caller, TOOL, "rejected_role", "PERMISSION_DENIED")
+            raise DureError("PERMISSION_DENIED", f"the {caller.role} role may not write to the {kind} scope")
+        return own_scope(caller, kind)
+
+    def _gate(
+        self, caller: CallerPrincipal, scope: ScopeRef, text: str, drafts: Sequence[ExtractedClaimDraft]
+    ) -> tuple[list[GatedCandidate], list[DropReason]]:
+        dropped: list[DropReason] = []
+        found: list[tuple[ExtractedClaimDraft, tuple[int, int]]] = []
+        for draft in drafts:
+            span = quote_span(text, draft.quote_text)
+            if span is None:
+                dropped.append("quote_not_found")
+            else:
+                found.append((draft, span))
+        hmacs = [quote_norm_hmac(self._key.secret, draft.quote_text) for draft, _ in found]
+        with self._store.read_tx(caller) as uow:
+            suppressed = uow.suppressions.suppressed_quotes(scope, hmacs)
+        kept: list[GatedCandidate] = []
+        for (draft, (start, end)), digest in zip(found, hmacs, strict=True):
+            if digest in suppressed:
+                dropped.append("suppressed_quote")
+                continue
+            quoted = conditions_quoted(text, [c.quote_text for c in draft.conditions])
+            kept.append(GatedCandidate(draft, start, end, digest, quoted))
+        return kept, dropped
+
+
+def _is_scope_type(value: str) -> TypeIs[ScopeType]:
+    return value in get_args(ScopeType)
+
+
+def _answer_for(existing: LiveRecord) -> RecordOutcome:
+    """The answer to a text this scope already holds: the record's own state, not a second record."""
+    match existing.status:
+        case "judging_pending":
+            reason = next(
+                (queued for failure, queued in _QUEUED_REASON.items() if failure == existing.last_error_code),
+                "llm_unavailable",
+            )
+            return RecordOutcome("queued_for_judging", existing.record_id, reason=reason)
+        case "collected":
+            # Another request stored it and is judging it now. Nothing has failed, so there is no reason to give.
+            return RecordOutcome("queued_for_judging", existing.record_id)
+        case "judged":
+            return RecordOutcome("no_change", existing.record_id)

@@ -1,13 +1,22 @@
 """The store port: every query runs in a unit of work bound to an authenticated caller."""
 
+from collections.abc import Collection
 from contextlib import AbstractContextManager
-from typing import Protocol
+from dataclasses import dataclass
+from typing import Literal, Protocol
 
 from dure_mem.domain.models import (
     CallerPrincipal,
     InternalCapability,
     KnowledgeRevision,
+    ScopeRef,
 )
+from dure_mem.errors import LlmFailureReason
+
+# The raw_records.ingest_status values of a record that a new submission of the same text answers with, rather
+# than storing the text again. A discarded record is judged again when its text comes back, and a tombstoned one
+# refuses the text.
+LiveStatus = Literal["collected", "judging_pending", "judged"]
 
 
 class ReleaseReader(Protocol):
@@ -24,6 +33,63 @@ class KnowledgeReader(Protocol):
 
     def get(self, revision_id: int, release_id: int) -> KnowledgeRevision | None:
         """None both when the revision does not exist and when the caller may not see it."""
+        ...
+
+
+@dataclass(frozen=True)
+class NewRecord:
+    """A record to store. text is the NFC form the quote offsets index; content_hmac is computed from it."""
+
+    scope: ScopeRef
+    author_principal_id: str
+    content_hmac: bytes
+    hmac_key_id: str
+    text: str
+    external_doc_id: str | None
+
+
+@dataclass(frozen=True)
+class LiveRecord:
+    record_id: int
+    status: LiveStatus
+    last_error_code: str | None
+
+
+class RecordWriter(Protocol):
+    """raw_records and record_blobs. Every method refuses a scope the caller may not see with StoreAccessError, and
+    a record id the caller may not see with StoreError."""
+
+    def lock_content(self, scope: ScopeRef, content_hmac: bytes) -> None:
+        """Take the transaction-scoped advisory lock for this text in this scope, so that two requests carrying the
+        same text check for each other and store one record. A wait longer than lock_timeout raises
+        LockTimeoutError."""
+        ...
+
+    def is_tombstoned(self, scope: ScopeRef, content_hmac: bytes) -> bool: ...
+
+    def find_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
+        """The oldest record of this text in this scope that is neither discarded nor tombstoned."""
+        ...
+
+    def add(self, record: NewRecord) -> int:
+        """Store the metadata in raw_records and the text in record_blobs, as source_kind mcp_record and status
+        collected. Returns the record id."""
+        ...
+
+    def mark_judging_pending(self, record_id: int, reason: LlmFailureReason) -> None:
+        """A collected record whose LLM call failed. Every reason but invalid_response is due for a retry in a
+        minute; invalid_response gives the same answer again, so it waits for an admin."""
+        ...
+
+    def mark_judged(self, record_id: int) -> None:
+        """A collected record whose judging has ended."""
+        ...
+
+
+class SuppressionReader(Protocol):
+    def suppressed_quotes(self, scope: ScopeRef, quote_hmacs: Collection[bytes]) -> frozenset[bytes]:
+        """Those of quote_hmacs that suppressed_hmacs holds for this scope. Refuses a scope the caller may not see
+        with StoreAccessError."""
         ...
 
 
@@ -44,6 +110,12 @@ class UnitOfWork(Protocol):
 
     @property
     def knowledge(self) -> KnowledgeReader: ...
+
+    @property
+    def records(self) -> RecordWriter: ...
+
+    @property
+    def suppressions(self) -> SuppressionReader: ...
 
     @property
     def admin_review(self) -> bool:

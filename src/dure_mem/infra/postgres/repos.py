@@ -1,12 +1,17 @@
 """Repositories. Every read applies the caller's scope filter and takes the request's pinned release id, both
 as bind parameters. Every write names the caller's own org and principal, taken from the session."""
 
+import json
+from collections.abc import Collection
+
 from psycopg import sql
 
+from dure_mem.domain.access import can_see_scope
 from dure_mem.domain.models import KnowledgeRevision, ScopeRef
-from dure_mem.errors import ErrorCode, StoreError
+from dure_mem.errors import ErrorCode, LlmFailureReason, StoreAccessError, StoreError
 from dure_mem.infra.postgres.session import Query, Row, Session
 from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRejection
+from dure_mem.ports.store import LiveRecord, NewRecord
 
 # The SQL form of domain.access.can_see_scope. It is written apart from that function on purpose:
 # tests/test_access_contract.py compares the two for every caller and scope.
@@ -132,3 +137,137 @@ class PgAuditLog:
                 "error_code": error_code,
             }
             _ = self._session.fetch(_AUDIT_INSERT, params)
+
+
+def _require_visible(session: Session, scope: ScopeRef) -> None:
+    """Refuse a scope the caller may not see. Writes are never widened by admin review."""
+    if not can_see_scope(session.caller, scope):
+        raise StoreAccessError("the scope is not one the caller may see")
+
+
+def _scope_params(scope: ScopeRef) -> dict[str, str]:
+    return {"org": scope.org_id, "scope_type": scope.scope_type, "owner": scope.owner_id}
+
+
+_SAME_SCOPE = sql.SQL("org_id = %(org)s AND scope_type = %(scope_type)s AND owner_id = %(owner)s")
+_SAME_CONTENT = sql.SQL("{} AND content_hmac = %(content_hmac)s").format(_SAME_SCOPE)
+
+# hashtextextended maps the key to the bigint the lock takes. Two keys that collide only wait for each other.
+_LOCK_CONTENT = sql.SQL("SELECT pg_advisory_xact_lock(hashtextextended(%(key)s, 0)) IS NULL AS locked")
+
+
+def _content_lock_key(scope: ScopeRef, content_hmac: bytes) -> str:
+    # A JSON array cannot be read two ways, whatever characters the ids hold. The first item keeps these keys apart
+    # from any other advisory lock the engine takes.
+    return json.dumps(["raw_records.content", scope.org_id, scope.scope_type, scope.owner_id, content_hmac.hex()])
+
+
+# A failure other than invalid_response is retried by the judging retry job; the first try is due a minute later.
+_FIRST_RETRY = sql.SQL("now() + interval '1 minute'")
+
+
+class PgRecords:
+    """raw_records and record_blobs for records sent through memory_record."""
+
+    def __init__(self, session: Session) -> None:
+        self._session: Session = session
+
+    def lock_content(self, scope: ScopeRef, content_hmac: bytes) -> None:
+        with self._session.guarded():
+            _require_visible(self._session, scope)
+            _ = self._session.fetch(_LOCK_CONTENT, {"key": _content_lock_key(scope, content_hmac)})
+
+    def is_tombstoned(self, scope: ScopeRef, content_hmac: bytes) -> bool:
+        with self._session.guarded():
+            _require_visible(self._session, scope)
+            query = sql.SQL(
+                "SELECT EXISTS (SELECT 1 FROM raw_records WHERE {} AND ingest_status = 'tombstoned') AS hit"
+            ).format(_SAME_CONTENT)
+            rows = self._session.fetch(query, {**_scope_params(scope), "content_hmac": content_hmac})
+            return bool(rows[0]["hit"])
+
+    def find_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
+        with self._session.guarded():
+            _require_visible(self._session, scope)
+            query = sql.SQL(
+                "SELECT record_id, ingest_status, last_error_code FROM raw_records WHERE {}"
+                + " AND ingest_status IN ('collected', 'judging_pending', 'judged') ORDER BY record_id LIMIT 1"
+            ).format(_SAME_CONTENT)
+            match self._session.fetch(query, {**_scope_params(scope), "content_hmac": content_hmac}):
+                case [row]:
+                    return LiveRecord(row["record_id"], row["ingest_status"], row["last_error_code"])
+                case _:
+                    return None
+
+    def add(self, record: NewRecord) -> int:
+        with self._session.guarded():
+            _require_visible(self._session, record.scope)
+            if record.author_principal_id != self._session.caller.principal_id:
+                raise StoreAccessError("a record's author is the caller who sends it")
+            params = {
+                **_scope_params(record.scope),
+                "author": record.author_principal_id,
+                "content_hmac": record.content_hmac,
+                "key_id": record.hmac_key_id,
+                "external_doc_id": record.external_doc_id,
+            }
+            rows = self._session.fetch(
+                sql.SQL(
+                    "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, external_doc_id,"
+                    + " author_principal_id, content_hmac, hmac_key_id)"
+                    + " VALUES (%(org)s, %(scope_type)s, %(owner)s, 'mcp_record', %(external_doc_id)s,"
+                    + " %(author)s, %(content_hmac)s, %(key_id)s) RETURNING record_id"
+                ),
+                params,
+            )
+            record_id: int = rows[0]["record_id"]
+            _ = self._session.fetch(
+                sql.SQL(
+                    "INSERT INTO record_blobs (record_id, org_id, scope_type, owner_id, raw_text)"
+                    + " VALUES (%(record_id)s, %(org)s, %(scope_type)s, %(owner)s, %(text)s)"
+                ),
+                {**_scope_params(record.scope), "record_id": record_id, "text": record.text},
+            )
+            return record_id
+
+    def mark_judging_pending(self, record_id: int, reason: LlmFailureReason) -> None:
+        retry_at = sql.SQL("NULL") if reason == "invalid_response" else _FIRST_RETRY
+        self._set_status(
+            record_id,
+            sql.SQL("ingest_status = 'judging_pending', last_error_code = %(reason)s, next_retry_at = {}").format(
+                retry_at
+            ),
+            {"reason": reason},
+        )
+
+    def mark_judged(self, record_id: int) -> None:
+        self._set_status(record_id, sql.SQL("ingest_status = 'judged', next_retry_at = NULL"), {})
+
+    def _set_status(self, record_id: int, assignments: Query, extra: dict[str, object]) -> None:
+        with self._session.guarded():
+            scope, params = _scope_filter(self._session)
+            query = sql.SQL(
+                "UPDATE raw_records SET {assignments} WHERE record_id = %(record_id)s AND {scope}"
+                + " AND ingest_status = 'collected' RETURNING record_id"
+            ).format(assignments=assignments, scope=scope)
+            if not self._session.fetch(query, {**params, **extra, "record_id": record_id}):
+                raise StoreError("no collected record with this id is visible to the caller")
+
+
+class PgSuppressions:
+    """suppressed_hmacs, read by quote."""
+
+    def __init__(self, session: Session) -> None:
+        self._session: Session = session
+
+    def suppressed_quotes(self, scope: ScopeRef, quote_hmacs: Collection[bytes]) -> frozenset[bytes]:
+        with self._session.guarded():
+            _require_visible(self._session, scope)
+            wanted = list(quote_hmacs)
+            if not wanted:
+                return frozenset()
+            query = sql.SQL(
+                "SELECT quote_norm_hmac FROM suppressed_hmacs WHERE {} AND quote_norm_hmac = ANY(%(hmacs)s)"
+            ).format(_SAME_SCOPE)
+            rows = self._session.fetch(query, {**_scope_params(scope), "hmacs": wanted})
+            return frozenset(bytes(row["quote_norm_hmac"]) for row in rows)
