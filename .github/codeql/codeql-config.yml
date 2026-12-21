@@ -1,0 +1,6 @@
+# Read by .github/workflows/codeql.yml.
+
+# The tests run local servers and send them crafted requests on purpose, so the Python queries raise alerts on
+# code that never ships.
+paths-ignore:
+  - tests
