@@ -1,4 +1,4 @@
-"""The 429 retry wait, a 200 whose reader raises, plain http that skips the proxy, and no redirect followed."""
+"""The 429 retry wait, a 200 whose reader raises, which requests go through a proxy, and no redirect followed."""
 
 import http.server
 import logging
@@ -136,6 +136,42 @@ def test_plain_http_to_a_loopback_host_does_not_go_through_a_proxy():
     assert done.stdout.strip() == "200"
     assert api_seen == ["Bearer k"]
     assert proxy_seen == []
+
+
+def test_https_goes_through_the_proxy_https_proxy_names():
+    """A team server may reach the API only through a proxy. The call runs in a process started with https_proxy set,
+    and the proxy, which refuses the tunnel, records the CONNECT it got."""
+    tunnels: list[str] = []
+
+    class RefusingProxy(http.server.BaseHTTPRequestHandler):
+        def do_CONNECT(self) -> None:
+            tunnels.append(self.path)
+            self.send_response(502)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        @override
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    proxy = http.server.HTTPServer(("127.0.0.1", 0), RefusingProxy)
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    try:
+        env = {k: v for k, v in os.environ.items() if k.lower() not in {"https_proxy", "no_proxy", "all_proxy"}}
+        env["https_proxy"] = f"http://127.0.0.1:{proxy.server_port}"
+        script = (
+            "from dure_mem.infra.upstage.transport import urllib_transport\n"
+            "try:\n"
+            "    urllib_transport('https://api.upstage.invalid/v1/embeddings', {}, b'{}', 5.0)\n"
+            "except OSError:\n"
+            "    pass\n"
+        )
+        _ = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True)
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+
+    assert tunnels == ["api.upstage.invalid:443"]
 
 
 @pytest.mark.parametrize("name", ["_OPENER", "_DIRECT_OPENER"])
