@@ -1,7 +1,15 @@
 name: Bug report
 description: The memory engine or its MCP server errors out or gives a wrong result
-labels: ["bug"]
+type: Bug
 body:
+  - type: markdown
+    attributes:
+      value: >-
+        Is it a security problem, such as reading another team's memories or a leaked secret?
+        Do not file it here: report it privately through the
+        [vulnerability report form](https://github.com/dure-ai/engine/security/advisories/new),
+        as [SECURITY.md](https://github.com/dure-ai/engine/blob/main/SECURITY.md) describes.
+
   - type: textarea
     id: summary
     attributes:
@@ -48,6 +56,18 @@ body:
       label: Environment
       description: Python version and operating system (see `uv run python --version` and `uname -orsm`).
       placeholder: e.g. Python 3.14.4, macOS 15 arm64
+    validations:
+      required: false
+
+  - type: textarea
+    id: priority
+    attributes:
+      label: Priority
+      description: >-
+        The level you propose (Urgent, High, Medium or Low) and one line on why.
+        See [Priority](https://github.com/dure-ai/engine/blob/main/CONTRIBUTING.md#priority).
+        A maintainer sets the Priority field when triaging. Leave this empty if you are not sure.
+      placeholder: e.g. High. A caller can get an answer from another team's memory.
     validations:
       required: false
 

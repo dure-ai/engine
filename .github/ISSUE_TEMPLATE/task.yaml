@@ -1,11 +1,15 @@
 name: Task
-description: Planned work, a follow-up from a review, or a question for the team
+description: Planned work or a follow-up from a review
+type: Task
 body:
   - type: textarea
     id: description
     attributes:
       label: Description
-      description: What needs to be done and why. For a follow-up, link the PR or issue it came from.
+      description: >-
+        What needs to be done and why. For a follow-up, link the PR or issue it came from.
+        For a card from the design, name the design section it is based on, as in
+        [Design ref](https://github.com/dure-ai/engine/blob/main/CONTRIBUTING.md#design-ref).
     validations:
       required: true
 
@@ -19,14 +23,29 @@ body:
       required: false
 
   - type: dropdown
-    id: size
+    id: effort
     attributes:
-      label: Size
+      label: Effort
+      description: >-
+        The effort you propose.
+        See [Effort](https://github.com/dure-ai/engine/blob/main/CONTRIBUTING.md#effort).
       options:
-        - S
-        - M
-        - L
-        - Not sized yet
+        - Low
+        - Medium
+        - High
+        - Not sure
+    validations:
+      required: false
+
+  - type: textarea
+    id: priority
+    attributes:
+      label: Priority
+      description: >-
+        The level you propose (Urgent, High, Medium or Low) and one line on why.
+        See [Priority](https://github.com/dure-ai/engine/blob/main/CONTRIBUTING.md#priority).
+        A maintainer sets the Priority field when triaging. Leave this empty if you are not sure.
+      placeholder: e.g. High. A caller can get an answer from another team's memory.
     validations:
       required: false
 

@@ -15,10 +15,12 @@ from fastapi.testclient import TestClient
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.shared.exceptions import MCPError
+from mcp.types import CallToolResult
 from pydantic import BaseModel
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.requests import Request
 
 from dure_mem.adapters.mcp.entry import (
     ACTION_RULES,
@@ -28,28 +30,19 @@ from dure_mem.adapters.mcp.entry import (
     EntryRule,
     tool_caller,
 )
-from dure_mem.adapters.mcp.server import MCP_PATH, create_app
+from dure_mem.adapters.mcp.server import create_app
 from dure_mem.config import ServerSettings
 from dure_mem.domain.models import CallerPrincipal
+from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import ALL_SCOPES, Scope
 from dure_mem.errors import DureError, ErrorCode
 from dure_mem.ports.audit import AuditPort, EntryRejection
 from tests.auth_world import NOW, AuditRow, MemoryAudit, World
 from tests.db import SQL_DIR
+from tests.mcp_http_client import INITIALIZE, post, rpc
 from tests.untyped import JsonObject, json_list, json_object
 
-HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 WRITE_SCOPES: frozenset[Scope] = frozenset({"memory:write:personal", "memory:write:team", "memory:write:org"})
-
-
-def rpc(method: str, params: dict[str, object], id_: int = 1) -> dict[str, object]:
-    return {"jsonrpc": "2.0", "id": id_, "method": method, "params": params}
-
-
-INITIALIZE = rpc(
-    "initialize",
-    {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "admin-impersonator", "version": "1"}},
-)
 
 
 @pytest.fixture
@@ -100,6 +93,10 @@ def build_mcp(audit: AuditPort) -> DureMCPServer:
     def memory_delete(action: str, ctx: Context) -> dict[str, str]:
         return {"ran": action}
 
+    @mcp.tool()
+    def memory_decide(ctx: Context) -> dict[str, str]:
+        return {"decided": "yes"}
+
     return mcp
 
 
@@ -108,13 +105,6 @@ def client(world: World, audit: MemoryAudit) -> Iterator[TestClient]:
     # The MCP app checks the Host header against the loopback bind address (DNS rebinding protection).
     with TestClient(create_app(world.verifier, build_mcp(audit)), base_url="http://127.0.0.1:8000") as c:
         yield c
-
-
-def post(client: TestClient, body: dict[str, object], token: str | None, **extra: str):
-    headers = dict(HEADERS, **extra)
-    if token is not None:
-        headers["Authorization"] = f"Bearer {token}"
-    return client.post(MCP_PATH, json=body, headers=headers)
 
 
 def call(client: TestClient, token: str, tool: str, arguments: Mapping[str, object]) -> JsonObject:
@@ -252,12 +242,30 @@ def test_missing_scope_is_insufficient_scope_and_audited(
     ]
 
 
-def test_admin_tool_with_scope_but_without_role_is_permission_denied(
+def test_an_admin_scope_on_a_non_admin_token_is_capped_away_before_the_role_check(
     client: TestClient, world: World, audit: MemoryAudit
 ) -> None:
-    token = world.issue(scopes=frozenset({"memory:policy"}))  # alice is a reviewer
+    token = world.issue(scopes=frozenset({"memory:read", "memory:policy"}))  # alice is a reviewer
     body = envelope(call(client, token, "memory_policy", {}))
-    assert body["error_code"] == "PERMISSION_DENIED"
+    assert body["error_code"] == "INSUFFICIENT_SCOPE"
+    assert [r.result for r in audit.rows] == ["rejected_scope"]
+
+
+def context_for(caller: CallerPrincipal) -> Context:
+    """A tool context whose HTTP request carries caller, as the bearer middleware would leave it."""
+    request = Request({"type": "http", "state": {"caller": caller}})
+    return cast(Context, cast(object, SimpleNamespace(request_context=SimpleNamespace(request=request))))
+
+
+def test_admin_tool_with_scope_but_without_role_is_permission_denied(audit: MemoryAudit) -> None:
+    """The verifier caps scopes to the role, so no token yields this caller; the role check stays as the second
+    line for a caller built any other way."""
+    reviewer = CallerPrincipal("org-1", "alice", "team-a", "reviewer", "human", frozenset({"memory:policy"}))
+    no_arguments: dict[str, object] = {}
+    result = anyio.run(build_mcp(audit).call_tool, "memory_policy", no_arguments, context_for(reviewer))
+    assert isinstance(result, CallToolResult)
+    assert result.structured_content is not None
+    assert result.structured_content["error_code"] == "PERMISSION_DENIED"
     assert [r.result for r in audit.rows] == ["rejected_role"]
 
 
@@ -302,6 +310,16 @@ def test_memory_delete_needs_the_delete_scope_unless_the_action_is_exactly_reque
     token = world.issue(scopes=frozenset({"memory:write:personal"}))
     body = envelope(call(client, token, "memory_delete", arguments))
     assert body["error_code"] == "INSUFFICIENT_SCOPE"
+    assert [r.result for r in audit.rows] == ["rejected_scope"]
+
+
+def test_a_demoted_reviewer_token_cannot_decide_on_the_next_request(
+    client: TestClient, world: World, audit: MemoryAudit
+) -> None:
+    token = world.issue(kind="human", scopes=frozenset({"memory:read", "memory:decide"}))
+    assert call(client, token, "memory_decide", {})["structuredContent"] == {"decided": "yes"}
+    world.store.add_principal("org-1", PrincipalRecord("alice", "team-a", "member"))
+    assert envelope(call(client, token, "memory_decide", {}))["error_code"] == "INSUFFICIENT_SCOPE"
     assert [r.result for r in audit.rows] == ["rejected_scope"]
 
 

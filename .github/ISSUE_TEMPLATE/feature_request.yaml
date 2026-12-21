@@ -1,6 +1,6 @@
 name: Feature request
 description: Suggest a new capability or an improvement
-labels: ["enhancement"]
+type: Feature
 body:
   - type: textarea
     id: summary
@@ -15,6 +15,18 @@ body:
     attributes:
       label: Example
       description: How it would be used, such as a call sequence, a tool or API change, or the result you expect.
+    validations:
+      required: false
+
+  - type: textarea
+    id: priority
+    attributes:
+      label: Priority
+      description: >-
+        The level you propose (Urgent, High, Medium or Low) and one line on why.
+        See [Priority](https://github.com/dure-ai/engine/blob/main/CONTRIBUTING.md#priority).
+        A maintainer sets the Priority field when triaging. Leave this empty if you are not sure.
+      placeholder: e.g. High. A caller can get an answer from another team's memory.
     validations:
       required: false
 
