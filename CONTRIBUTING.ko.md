@@ -23,6 +23,10 @@ English: [CONTRIBUTING.md](CONTRIBUTING.md). 영어 문서가 기준입니다. �
 - **Task**: 그 밖의 작업입니다. 리팩터링, 테스트, 문서, CI, 리뷰에서 나온 후속 작업이 여기에 듭니다.
 - **Discussion**: 설계 선택이나 제안처럼 팀이 논의해서 정해야 하는 질문입니다. 결론을 코멘트에 기록하고, 설계 질문이라면 설계 문서에도 기록한 뒤 닫습니다.
 
+설계에서 계획한 카드는 task 양식으로 열고, 메인테이너가 분류할 때 타입을 Feature로 바꿉니다.
+
+양식은 웹에서 연 이슈에만 타입을 정해 줍니다. 명령줄에서는 `gh issue create --type Task`(GitHub CLI 2.94 이상)로 넘기거나, 연 뒤에 `gh issue edit <number> --type Task`로 정합니다. API로는 `gh api repos/dure-ai/engine/issues -f title=... -f body=... -f type=Task`처럼 `type`을 보냅니다. 타입은 push 권한이 있는 사람만 정할 수 있습니다. 다른 사람이 보내면 GitHub가 알리지 않고 버리며, 메인테이너가 분류할 때 정합니다.
+
 ### 라벨
 
 라벨은 이슈가 무엇에 관한 것인지를 나타냅니다. 이슈가 걸치는 영역의 라벨을 모두 붙입니다.

@@ -23,6 +23,10 @@ The kind of issue is its GitHub issue type, not a label or a title prefix. Each 
 - **Task**: any other work, such as a refactor, tests, docs or CI, or a follow-up from a review.
 - **Discussion**: a question for the team to discuss and decide, such as a design choice or a proposal. Close it when the outcome is recorded in a comment and, for a design question, in the design document.
 
+A planned card from the design uses the task form, and a maintainer sets its type to Feature when triaging.
+
+The forms set the type only for issues opened on the web. From the command line, pass it to `gh issue create --type Task` (GitHub CLI 2.94 or later), or set it afterwards with `gh issue edit <number> --type Task`. Through the API, send `type`, as in `gh api repos/dure-ai/engine/issues -f title=... -f body=... -f type=Task`. Only people with push access can set the type; for anyone else GitHub drops it silently, and a maintainer sets it when triaging.
+
 ### Labels
 
 Labels say what an issue is about. Give an issue every area label it touches:

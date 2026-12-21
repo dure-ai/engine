@@ -6,7 +6,10 @@ body:
     id: description
     attributes:
       label: Description
-      description: What needs to be done and why. For a follow-up, link the PR or issue it came from.
+      description: >-
+        What needs to be done and why. For a follow-up, link the PR or issue it came from.
+        For a card from the design, name the design section it is based on, as in
+        [Design ref](https://github.com/dure-ai/engine/blob/main/CONTRIBUTING.md#design-ref).
     validations:
       required: true
 
@@ -19,14 +22,18 @@ body:
     validations:
       required: false
 
-  - type: input
+  - type: dropdown
     id: effort
     attributes:
       label: Effort
       description: >-
-        The effort you propose (Low, Medium or High).
+        The effort you propose.
         See [Effort](https://github.com/dure-ai/engine/blob/main/CONTRIBUTING.md#effort).
-      placeholder: e.g. Low
+      options:
+        - Low
+        - Medium
+        - High
+        - Not sure
     validations:
       required: false
 
