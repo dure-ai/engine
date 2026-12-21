@@ -67,7 +67,9 @@ class StoreUnavailableError(StoreError):
 
 class ConnectionLostError(StoreUnavailableError):
     """The connection was lost: the server ended the session or went away. Told apart from a pool that has no free
-    connection, because only a lost read is run again; waiting for the pool again would only double the wait."""
+    connection, because only a lost read is run again; waiting for the pool again would only double the wait.
+    retryable is False in a write transaction, and when the server ended the session because its block sat idle in
+    the transaction: running that block again would stall the same way."""
 
 
 class LockTimeoutError(StoreError):

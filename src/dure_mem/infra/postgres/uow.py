@@ -131,8 +131,9 @@ class PgStore:
 
     @contextmanager
     def read_tx(self, caller: CallerPrincipal, *, admin_review: bool = False) -> Generator[PgUnitOfWork]:
-        """One read-only transaction, run once. A connection lost inside it raises a retryable
-        ConnectionLostError; read is the one that runs the block again."""
+        """One read-only transaction, run once. A connection lost inside it raises a ConnectionLostError, retryable
+        unless the server ended the session for sitting idle in the transaction; read is the one that runs the block
+        again."""
         _admit(caller, admin_review, None)
         with self._transaction(caller, admin_review, writing=False) as uow:
             yield uow
@@ -144,7 +145,10 @@ class PgStore:
         A loss while the transaction starts counts too, although _connection has already tried the start twice:
         read then checks out at most four connections, each wait bounded by the pool's checkout timeout. With the
         pool's check at checkout, a start loss needs a connection to die between the check and the first
-        statement, so telling it apart in the rule would buy little."""
+        statement, so telling it apart in the rule would buy little.
+
+        Each run gets its own transaction deadline, so a read waits at most about 2 x transaction_timeout_s +
+        4 x checkout_timeout_s, plus statement_timeout_s for a statement that started just before a deadline."""
         runs = 1
         while True:
             try:

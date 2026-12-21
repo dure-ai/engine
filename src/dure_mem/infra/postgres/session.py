@@ -45,6 +45,8 @@ def store_error(exc: psycopg.Error, *, broken: bool, writing: bool) -> StoreErro
         case psycopg.errors.IdleInTransactionSessionTimeout():
             # The server ended the session because its block sat idle in the transaction. The block, not the link,
             # is at fault, so running it again would stall the same way: neither a read nor a write is retryable.
+            # This case sits above `broken`: the ended session is broken too, and would otherwise count as a lost
+            # link that a read may run again.
             return ConnectionLostError(
                 "the transaction sat idle past idle_in_transaction_timeout_s; the server ended the session",
                 retryable=False,

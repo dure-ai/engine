@@ -152,19 +152,9 @@ class DureMCPServer(MCPServer):
             # The tool crashed. A DureError it raised on purpose, or a store failure the caller may retry, gets the
             # envelope; anything else stays a server error, logged by the SDK, and the caller sees only that the
             # tool failed.
-            failure = e.__cause__
-            error = _tool_error(failure, writes)
+            error = _tool_error(name, e.__cause__, writes)
             if error is None:
                 raise
-            if isinstance(failure, StoreError):
-                # The SDK logs only the failures it raises; this one reaches the caller as an envelope instead.
-                logger.warning(
-                    "tool %s failed with %s (sqlstate %s); the caller gets %s",
-                    name,
-                    type(failure).__name__,
-                    failure.sqlstate,
-                    error.error_code,
-                )
             return _error_result(error)
         except ToolError as e:
             # Only the SDK's own argument validation is the caller's fault.
@@ -202,24 +192,39 @@ class DureMCPServer(MCPServer):
         raise DureError(code, message)
 
 
-def _tool_error(failure: BaseException | None, writes: CallWrites) -> DureError | None:
+def _tool_error(tool: str, failure: BaseException | None, writes: CallWrites) -> DureError | None:
     """The envelope error for what a tool raised, or None when the caller is only told that the tool failed.
 
-    A store failure gets a retryable code only when no write committed earlier in the call: sending the call again
-    would apply that write twice. A store failure that is not retryable stays a server error too: after a write lost
-    its connection, whether it committed is unknown, and no error code says so. A tool whose failure needs another
-    code, such as DELETE_FAILED for a lock timeout while deleting, raises that DureError itself."""
+    A DureError the tool raised on purpose keeps its code, whatever the call wrote. A store failure gets a retryable
+    code only when no write committed earlier in the call: sending the call again would apply that write twice."""
+    if isinstance(failure, DureError):
+        return failure
+    if writes.committed or not isinstance(failure, StoreError):
+        return None
+    return _retryable_store_failure(tool, failure)
+
+
+def _retryable_store_failure(tool: str, failure: StoreError) -> DureError | None:
+    """The retryable envelope error for a store failure, logged, or None when the failure is not retryable. After a
+    write lost its connection, whether it committed is unknown and no error code says so, so it stays a server
+    error. A tool whose failure needs another code, such as DELETE_FAILED for a lock timeout while deleting, raises
+    that DureError itself."""
     match failure:
-        case DureError():
-            return failure
-        case _ if writes.committed:
-            return None
         case StoreUnavailableError(retryable=True):
-            return DureError("STORE_UNAVAILABLE", "the database is unavailable; the same call may be sent again")
+            error = DureError("STORE_UNAVAILABLE", "the database is unavailable; the same call may be sent again")
         case LockTimeoutError():
-            return DureError("LOCK_TIMEOUT", "a lock wait timed out and nothing was written; the same call may be sent again")
+            error = DureError("LOCK_TIMEOUT", "a lock wait timed out; the same call may be sent again")
         case _:
             return None
+    # The SDK logs only the failures it raises; this one reaches the caller as an envelope instead.
+    logger.warning(
+        "tool %s failed with %s (sqlstate %s); the caller gets %s",
+        tool,
+        type(failure).__name__,
+        failure.sqlstate,
+        error.error_code,
+    )
+    return error
 
 
 def _error_result(error: DureError) -> CallToolResult:

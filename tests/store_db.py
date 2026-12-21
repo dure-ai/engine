@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 import psycopg
+from psycopg import sql
 
 from dure_mem.adapters.mcp.call_writes import note_write_committed
 from dure_mem.config import PoolSettings
@@ -177,6 +178,28 @@ def open_store(
         yield PgStore(pool, transaction_timeout_s=settings.transaction_timeout_s, write_committed=write_committed), pool
     finally:
         pool.close()
+
+
+def terminate_backend(migrator_url: str, pid: int) -> None:
+    """End one backend's session from another session, and wait until it has exited."""
+    with psycopg.connect(migrator_url, autocommit=True) as conn:
+        _ = conn.execute("SELECT pg_terminate_backend(%s, 5000)", (pid,))
+
+
+def end_session_at_commit(migrator_url: str, table: sql.Identifier) -> None:
+    """Make COMMIT of any transaction that inserted into table end its own session. A deferred constraint trigger
+    runs at COMMIT, so the session ends while it commits."""
+    with psycopg.connect(migrator_url) as conn:
+        _ = conn.execute(
+            "CREATE FUNCTION end_my_session() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS"
+            " $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL; END $$"
+        )
+        _ = conn.execute(
+            sql.SQL(
+                "CREATE CONSTRAINT TRIGGER lose_at_commit AFTER INSERT ON {}"
+                " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION end_my_session()"
+            ).format(table)
+        )
 
 
 def terminate_app_connections(migrator_url: str, dbname: str) -> None:

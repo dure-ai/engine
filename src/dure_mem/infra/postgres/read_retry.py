@@ -12,7 +12,7 @@ def runs_again(failure: StoreError, runs: int) -> bool:
     connection.
 
     Only a lost connection counts: a pool with no free connection, a lock wait or a refused statement would most
-    likely fail the same way again. The loss must also be retryable, which the store says only when no write could
-    have run on that connection; a write lost during COMMIT may have committed, and running it again could apply it
-    twice."""
+    likely fail the same way again. The loss must also be retryable. The store says it is not when a write could
+    have run on that connection, since a write lost during COMMIT may have committed and running it again could
+    apply it twice, and when the server ended the session because the block sat idle, since it would stall again."""
     return isinstance(failure, ConnectionLostError) and failure.retryable and runs < READ_RUNS

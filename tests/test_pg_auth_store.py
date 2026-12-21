@@ -19,7 +19,7 @@ from dure_mem.infra.postgres.token_store import PgTokenStore
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.tokens import TokenMatch, TokenRecord, TokenStore
 from tests.db import DbUnderTest
-from tests.store_db import open_store
+from tests.store_db import open_store, terminate_backend
 
 CREATED = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 REVOKED = datetime(2026, 12, 2, 9, 0, tzinfo=UTC)
@@ -141,7 +141,7 @@ def test_a_connection_lost_during_the_lookup_is_a_retryable_unavailable_store(
         # Only the lookup itself; the migrator's own statement goes through this method too.
         if "api_tokens" in str(query):
             monkeypatch.setattr(psycopg.Cursor, "execute", execute)
-            _ = migrator(db, "SELECT pg_terminate_backend(%s)", self.connection.info.backend_pid)
+            terminate_backend(db.migrator_url, self.connection.info.backend_pid)
         return execute(self, query, *args, **kwargs)  # pyright: ignore[reportCallIssue, reportArgumentType, reportUnknownVariableType]
 
     monkeypatch.setattr(psycopg.Cursor, "execute", ended_then_execute)

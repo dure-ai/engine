@@ -20,6 +20,10 @@ class CallWrites:
 
     committed: bool = False
 
+    def note(self) -> None:
+        """Record that a write transaction of this call has committed."""
+        self.committed = True
+
 
 # None outside a tool call, such as in an operator command, where nothing reads the record.
 _CALL_WRITES: ContextVar[CallWrites | None] = ContextVar("call_writes", default=None)
@@ -41,4 +45,4 @@ def note_write_committed() -> None:
     """The store's WriteCommitted: mark the current tool call's record. Outside a tool call it does nothing."""
     writes = _CALL_WRITES.get()
     if writes is not None:
-        writes.committed = True
+        writes.note()

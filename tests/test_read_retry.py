@@ -12,6 +12,7 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from mcp.server.mcpserver import Context
+from psycopg import sql
 from psycopg_pool import ConnectionPool
 
 from dure_mem.adapters.mcp.call_writes import note_write_committed
@@ -32,7 +33,15 @@ from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.store import UnitOfWork
 from tests.auth_world import MemoryAudit, World
 from tests.db import DbUnderTest
-from tests.store_db import Seeded, caller, open_store, pointer_locked, terminate_app_connections
+from tests.store_db import (
+    Seeded,
+    caller,
+    end_session_at_commit,
+    open_store,
+    pointer_locked,
+    terminate_app_connections,
+    terminate_backend,
+)
 from tests.untyped import JsonObject, json_list, json_object
 
 # What bob (acme-org, team-a) sees: the org bucket, his team's bucket and his own.
@@ -96,14 +105,8 @@ def commit_ends_the_session(seeded: Seeded) -> Seeded:
     app role's SELECT ... FOR UPDATE meets. A deferred trigger on that row runs at COMMIT and ends the session."""
     with psycopg.connect(seeded.db.migrator_url) as conn:
         _ = conn.execute("CREATE TABLE commit_marker (n int)")
-        _ = conn.execute(
-            "CREATE FUNCTION end_my_session() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS"
-            " $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL; END $$"
-        )
-        _ = conn.execute(
-            "CREATE CONSTRAINT TRIGGER lose_at_commit AFTER INSERT ON commit_marker"
-            " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION end_my_session()"
-        )
+    end_session_at_commit(seeded.db.migrator_url, sql.Identifier("commit_marker"))
+    with psycopg.connect(seeded.db.migrator_url) as conn:
         _ = conn.execute(
             "CREATE FUNCTION mark_commit() RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER AS"
             " $$ BEGIN INSERT INTO commit_marker VALUES (1); RETURN true; END $$"
@@ -146,7 +149,7 @@ def test_a_read_that_stalls_past_the_idle_timeout_runs_once_and_is_not_retryable
         time.sleep(0.5)
         return uow.knowledge.list_visible(release, limit=10)
 
-    with open_store(seeded.db.app_url, settings) as (store, _), pytest.raises(StoreUnavailableError) as caught:
+    with open_store(seeded.db.app_url, settings) as (store, _), pytest.raises(ConnectionLostError) as caught:
         _ = store.read(caller(), stall)
 
     assert caught.value.sqlstate == "25P03"
@@ -185,8 +188,7 @@ class DeadOnCheckout(ConnectionPool[Connection]):
     def getconn(self, timeout: float | None = None) -> Connection:
         conn = super().getconn(timeout)
         self.checkouts += 1
-        with psycopg.connect(self._migrator_url, autocommit=True) as admin:
-            _ = admin.execute("SELECT pg_terminate_backend(%s, 5000)", (conn.info.backend_pid,))
+        terminate_backend(self._migrator_url, conn.info.backend_pid)
         return conn
 
 
@@ -412,7 +414,7 @@ def test_a_tool_whose_lock_wait_times_out_gets_a_retryable_envelope(
 
     assert envelope(result) == {
         "error_code": "LOCK_TIMEOUT",
-        "message": "a lock wait timed out and nothing was written; the same call may be sent again",
+        "message": "a lock wait timed out; the same call may be sent again",
         "retryable": True,
         "details": {"new_change_set_id": None, "retry_after_s": None, "field": None},
     }
