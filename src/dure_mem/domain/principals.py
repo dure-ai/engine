@@ -16,7 +16,8 @@ ORG_WIDE_OWNER = "*"
 
 # Characters that print as nothing but are letters, marks or symbols, so isprintable() passes them: the
 # Default_Ignorable_Code_Point characters of Unicode 16.0.0 outside the format and unassigned categories (which
-# isprintable() refuses), and U+2800 BRAILLE PATTERN BLANK. unicodedata does not give the property.
+# isprintable() refuses), and two symbols drawn blank, U+2800 BRAILLE PATTERN BLANK and U+1D159 MUSICAL SYMBOL NULL
+# NOTEHEAD. unicodedata does not give the property.
 _PRINTS_AS_NOTHING = frozenset(
     chr(code_point)
     for first, last in (
@@ -29,6 +30,7 @@ _PRINTS_AS_NOTHING = frozenset(
         (0x3164, 0x3164),  # HANGUL FILLER
         (0xFE00, 0xFE0F),  # VARIATION SELECTOR-1 to 16
         (0xFFA0, 0xFFA0),  # HALFWIDTH HANGUL FILLER
+        (0x1D159, 0x1D159),  # MUSICAL SYMBOL NULL NOTEHEAD
         (0xE0100, 0xE01EF),  # VARIATION SELECTOR-17 to 256
     )
     for code_point in range(first, last + 1)

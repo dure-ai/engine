@@ -337,6 +337,7 @@ def test_org_seed_matches_only_the_same_principals(current: set[tuple[str, str, 
         ("ada\u3164", "core", "member", "prints as nothing"),
         ("ada\ufe0f", "core", "member", "prints as nothing"),
         ("\u2800", "core", "member", "prints as nothing"),
+        ("\U0001d159", "core", "member", "prints as nothing"),
         ("dave", "core\u3164", "member", "prints as nothing"),
         ("\u0301ada", "core", "member", "combining mark"),
         ("dave", "\u0903core", "member", "combining mark"),
@@ -347,7 +348,7 @@ def test_org_seed_matches_only_the_same_principals(current: set[tuple[str, str, 
         "id-wildcard", "id-seed", "id-engine", "id-seed-capitalised", "id-engine-upper", "team-wildcard",
         "id-colon", "team-colon", "id-decomposed", "team-decomposed-hangul", "id-angstrom-sign",
         "id-hangul-filler", "id-after-hangul-filler", "id-after-variation-selector", "id-braille-blank",
-        "team-after-hangul-filler", "id-leading-mark", "team-leading-spacing-mark", "role",
+        "id-null-notehead", "team-after-hangul-filler", "id-leading-mark", "team-leading-spacing-mark", "role",
     ],
 )
 def test_principal_record_refuses_unusable_values(principal_id: str, team_id: str, role: str, problem: str) -> None:
@@ -360,10 +361,10 @@ def test_principal_record_allows_a_reserved_word_inside_a_name() -> None:
 
 
 # The first and last code point of each run that prints as nothing yet passes isprintable(): the
-# Default_Ignorable_Code_Point characters of Unicode 16.0.0 that are letters or marks, and U+2800.
+# Default_Ignorable_Code_Point characters of Unicode 16.0.0 that are letters or marks, U+2800 and U+1D159.
 PRINTS_AS_NOTHING_ENDS = [
     0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180D, 0x180F, 0x2800, 0x3164, 0xFE00, 0xFE0F, 0xFFA0,
-    0xE0100, 0xE01EF,
+    0x1D159, 0xE0100, 0xE01EF,
 ]
 
 
