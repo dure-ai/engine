@@ -51,9 +51,9 @@ class NameRule:
     kind: str
     reserved: frozenset[str] = frozenset()
     separators: str = ""
-    # False only for a name that is looked up and never stored. It skips the rules a new id must also meet (NFC,
-    # nothing that prints as nothing, no combining mark at the start), so an id stored before them can be named.
-    stored: bool = True
+    # Whether to apply the rules only a new id must meet (NFC, nothing that prints as nothing, no combining mark at
+    # the start). False for a name that is only looked up, so an id stored before those rules can still be named.
+    new_id: bool = True
 
     def check(self, text: str) -> None:
         """Raise ValueError naming the first problem, if there is one."""
@@ -72,7 +72,7 @@ class NameRule:
             return f"{self.kind} must be printable, got {text!r}"
         if text != text.strip():
             return f"{self.kind} must not have surrounding spaces, got {text!r}"
-        if self.stored and (problem := self._new_id_problem(text)) is not None:
+        if self.new_id and (problem := self._new_id_problem(text)) is not None:
             return problem
         for separator in self.separators:
             if separator in text:
@@ -95,7 +95,7 @@ class NameRule:
 
 # Any usable name: the operator commands take it for a principal or token they only look up (adapters/cli.py).
 # It skips the rules only a new id must meet, so an id stored before one of them can still be named.
-NAME = NameRule("name", stored=False)
+NAME = NameRule("name", new_id=False)
 # The one rule for an org id. The operator commands and the identity values of domain/models.py both check with
 # it, so every org the operator creates is usable there. It reserves nothing and allows ':'.
 ORG_ID = NameRule("org id")
