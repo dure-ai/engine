@@ -2,6 +2,14 @@ name: Bug report
 description: The memory engine or its MCP server errors out or gives a wrong result
 type: Bug
 body:
+  - type: markdown
+    attributes:
+      value: >-
+        Is it a security problem, such as reading another team's memories or a leaked secret?
+        Do not file it here: report it privately through the
+        [vulnerability report form](https://github.com/dure-ai/engine/security/advisories/new),
+        as [SECURITY.md](https://github.com/dure-ai/engine/blob/main/SECURITY.md) describes.
+
   - type: textarea
     id: summary
     attributes:

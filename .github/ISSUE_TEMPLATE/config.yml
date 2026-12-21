@@ -1,1 +1,6 @@
 blank_issues_enabled: true
+contact_links:
+  # Issues are public. SECURITY.md asks for vulnerabilities to be reported privately instead.
+  - name: Report a security vulnerability
+    url: https://github.com/dure-ai/engine/security/advisories/new
+    about: Report it privately, not as an issue. See SECURITY.md.

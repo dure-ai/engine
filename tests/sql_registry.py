@@ -75,6 +75,18 @@ REGISTRY: tuple[Entry, ...] = (
         tests=("tests/test_operator_cli.py",),
     ),
     Entry(
+        path="infra/postgres/usage_ledger.py",
+        allows=frozenset({"raw_sql"}),
+        reason=(
+            "The ledger sink for paid model calls. A model adapter writes the row after the call, with no caller"
+            " in hand, so it cannot be a unit of work bound to one. It inserts one llm_usage_ledger row per call"
+            " with the app role, in a transaction of its own; the row's org and scope are those of the call, and"
+            " it reads no rows."
+        ),
+        allowed_callers=frozenset(),
+        tests=("tests/test_usage_ledger.py",),
+    ),
+    Entry(
         path="infra/postgres/migrate.py",
         allows=frozenset({"raw_sql"}),
         reason="Applies sql/ with the migration role. It is not reachable from a request.",
@@ -88,7 +100,18 @@ REGISTRY: tuple[Entry, ...] = (
             "The startup check that the runtime role holds no more power than the app needs. It reads"
             " privilege catalogs only, never rows of any org."
         ),
-        allowed_callers=frozenset(),
-        tests=("tests/test_db_role.py",),
+        allowed_callers=frozenset({"adapters/mcp/server.py"}),
+        tests=("tests/test_db_role.py", "tests/test_serve.py"),
+    ),
+    Entry(
+        path="infra/postgres/token_store.py",
+        allows=frozenset({"raw_sql"}),
+        reason=(
+            "Token verification, which runs before a request has a caller and so cannot be a unit of work bound"
+            " to one. It reads the api_tokens row whose digest the bearer token gives and the principals row it"
+            " names, in one statement, with the app role; it writes nothing."
+        ),
+        allowed_callers=frozenset({"adapters/mcp/server.py"}),
+        tests=("tests/test_pg_auth_store.py", "tests/test_serve.py"),
     ),
 )
