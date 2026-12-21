@@ -2,9 +2,10 @@
 
 The record is stored and committed before the LLM is called, so no transaction waits on the network, and a failed
 call leaves the record in judging_pending rather than losing it. While a request works on a collected record it holds
-a lease on it; a request that stops before judging ends, with a crash or a database error after the record committed,
-leaves the lease to run out, and the next request for the same text takes the record over. Judging the kept candidates against current
-knowledge is the next step; record() hands them over as an Admitted.
+a lease on it. Once the lease has run out, whether its request stopped (a crash, a database error after the record
+committed) or is only slow, the next request for the same text takes the record over, and the earlier request's
+writes change nothing from then on. Judging the kept candidates against current knowledge is the next step; record()
+hands them over as an Admitted.
 """
 
 from collections.abc import Callable, Sequence
@@ -219,7 +220,7 @@ class IngestService:
             if existing is None:
                 return uow.records.add(record)
             if existing.lease_expired:
-                # The request that stored it stopped before judging ended; this one carries on in its place.
+                # The lease holder stopped or is too slow; this request carries on in its place.
                 return uow.records.take_over(existing.record_id)
             return _answer_for(existing)
 

@@ -51,9 +51,9 @@ class NewRecord:
 
 @dataclass(frozen=True)
 class LiveRecord:
-    """lease_expired: a collected record whose request stopped before judging ended (a crash, or a database error
-    after the record committed), so the next request for the same text takes it over. no_change_reasons: what
-    mark_judged stored for a record that ended with no candidate left."""
+    """lease_expired: a collected record whose lease has run out, because its request stopped (a crash, or a database
+    error after the record committed) or is still running slowly; the next request for the same text takes it over.
+    no_change_reasons: what mark_judged stored for a record that ended with no candidate left."""
 
     record_id: int
     status: LiveStatus

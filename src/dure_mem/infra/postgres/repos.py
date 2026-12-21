@@ -163,9 +163,11 @@ def _content_lock_key(scope: ScopeRef, content_hmac: bytes) -> str:
     return json.dumps(["raw_records.content", scope.org_id, scope.scope_type, scope.owner_id, content_hmac.hex()])
 
 
-# While a request works on a collected record, next_retry_at holds the end of its lease. The lease outlasts any
-# request (the request time limit defaults to 120 s), so a record whose lease has run out was left by a request that
-# stopped before judging ended, and the next request for the same text takes it over.
+# While a request works on a collected record, next_retry_at holds the end of its lease. Nothing ends a request's
+# work when its lease runs out: the request time limit ends only the caller's wait, and a sync tool runs on to its
+# end. So a record whose lease has run out was left by a request that either stopped or is still running slowly, and
+# the next request for the same text takes it over. Every state write compares the lease, so after a takeover the
+# slow request writes nothing; the length only sets how long an abandoned record waits for that next request.
 _LEASE_END = sql.SQL("now() + interval '10 minutes'")
 
 # A failure other than invalid_response is retried by the judging retry job; the first try is due a minute later.
