@@ -20,7 +20,7 @@ Do not commit database files (`*.db`), secrets, or raw tokens.
 
 You may open issues and pull requests and write their descriptions when the user asks you to.
 
-- **Issues**: the forms in `.github/ISSUE_TEMPLATE/` do not apply when you create an issue through the CLI or the API. Pick the matching form and reproduce its sections as headings in the body.
+- **Issues**: the forms in `.github/ISSUE_TEMPLATE/` do not apply when you create an issue through the CLI or the API. Pick the matching form and reproduce its sections as headings in the body. Set the form's issue type too, since only the web form sets it: `gh issue create --type Task` (GitHub CLI 2.94 or later), or `-f type=Task` with `gh api repos/dure-ai/engine/issues`.
 - **PR description**: start from `.github/PULL_REQUEST_TEMPLATE.md`. Keep every section and every checkbox, including the ones you leave unchecked.
 - **PR title**: `type(scope): description`. Allowed types are in [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests). The title becomes the commit subject on `main`.
 - **Link the issue** with `Fixes #123`, or `Part of #123` when the PR does not finish it.
