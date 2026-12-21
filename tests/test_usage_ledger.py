@@ -24,7 +24,7 @@ from dure_mem.infra.upstage.transport import HttpResponse
 from dure_mem.ports.ledger import LedgerPurpose, LedgerRow
 from dure_mem.ports.llm import ExistingKnowledgeBrief, ExtractedClaimDraft
 from tests.db import DbUnderTest
-from tests.store_db import ONE_CONNECTION, TEST_SETTINGS
+from tests.store_db import ONE_CONNECTION, TEST_SETTINGS, open_test_pool
 
 HMAC = bytes.fromhex("8f3a" * 16)
 # Postgres cuts a long value short in an error's detail, so only the start of the HMAC is sure to appear there.
@@ -245,7 +245,7 @@ def test_a_connection_lost_during_the_commit_is_not_retryable(pool: Pool, fresh_
 
 def test_no_free_connection_in_time_is_retryable(fresh_db: DbUnderTest) -> None:
     """Nothing was sent, so the caller may write the row again."""
-    one = open_pool(fresh_db.app_url, replace(ONE_CONNECTION, checkout_timeout_s=0.3))
+    one = open_test_pool(fresh_db.app_url, replace(ONE_CONNECTION, checkout_timeout_s=0.3))
     held = one.getconn()
     try:
         with pytest.raises(StoreUnavailableError) as caught:
