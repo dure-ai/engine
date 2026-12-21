@@ -104,10 +104,13 @@ identity comes from the token, and the proxy does not send them.
 
 ## The proxy
 
-[`deploy/nginx/dure-mem.conf`](../../deploy/nginx/dure-mem.conf) is a template for nginx 1.25.1 or later. It was
-chosen over other proxies because nginx can forward a fixed allowlist of request headers
-(`proxy_pass_request_headers off` plus one `proxy_set_header` per header); other proxies remove headers by name, and a
-header nobody thought of passes through.
+[`deploy/nginx/dure-mem.conf`](../../deploy/nginx/dure-mem.conf) is a template for nginx. nginx was chosen over other
+proxies because it can forward a fixed allowlist of request headers (`proxy_pass_request_headers off` plus one
+`proxy_set_header` per header); other proxies remove headers by name, and a header nobody thought of passes through.
+
+The template needs nginx 1.25.1 or later, for `http2 on;`. A distribution's own package may be older: Ubuntu 24.04
+ships 1.24.0, on which `nginx -t` fails at that line. In that case install nginx from nginx.org's packages
+([installation instructions](https://nginx.org/en/linux_packages.html)).
 
 1. Install the file in `/etc/nginx/conf.d/` and **remove the distribution's default site**
    (`/etc/nginx/conf.d/default.conf`, or `/etc/nginx/sites-enabled/default` on Debian and Ubuntu). The template is
