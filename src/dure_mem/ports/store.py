@@ -89,6 +89,12 @@ class RecordWriter(Protocol):
         """The oldest record of this text in this scope that is neither discarded nor tombstoned."""
         ...
 
+    def lock_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
+        """find_live, holding the record's row lock until the transaction ends, for a write transaction that decides
+        on it. A request still working on the record cannot change its state between this read and the decision:
+        its write waits, and then finds the lease taken over. Read-only transactions use find_live."""
+        ...
+
     def add(self, record: NewRecord) -> Lease:
         """Store the metadata in raw_records and the text in record_blobs, as source_kind mcp_record and status
         collected, leased to this request."""

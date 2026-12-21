@@ -201,15 +201,21 @@ class PgRecords:
             return bool(rows[0]["hit"])
 
     def find_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
+        return self._live(scope, content_hmac, locking=False)
+
+    def lock_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
+        return self._live(scope, content_hmac, locking=True)
+
+    def _live(self, scope: ScopeRef, content_hmac: bytes, *, locking: bool) -> LiveRecord | None:
         with self._session.guarded():
             _require_visible(self._session, scope)
             query = sql.SQL(
                 "SELECT record_id, ingest_status, last_error_code,"
                 + " (ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())) AS expired,"
                 + " provenance -> 'no_change_reasons' AS no_change_reasons"
-                + " FROM raw_records WHERE {}"
-                + " AND ingest_status IN ('collected', 'judging_pending', 'judged') ORDER BY record_id LIMIT 1"
-            ).format(_SAME_CONTENT)
+                + " FROM raw_records WHERE {scope}"
+                + " AND ingest_status IN ('collected', 'judging_pending', 'judged') ORDER BY record_id LIMIT 1{lock}"
+            ).format(scope=_SAME_CONTENT, lock=sql.SQL(" FOR NO KEY UPDATE" if locking else ""))
             match self._session.fetch(query, {**_scope_params(scope), "content_hmac": content_hmac}):
                 case [row]:
                     reasons: object = row["no_change_reasons"]

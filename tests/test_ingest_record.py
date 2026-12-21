@@ -3,7 +3,7 @@
 import threading
 import time
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import override
 
@@ -24,7 +24,7 @@ from dure_mem.ports.llm import (
     ExtractedClaimDraft,
     LlmCallMeta,
 )
-from dure_mem.ports.store import LiveRecord, NewRecord
+from dure_mem.ports.store import Lease, LiveRecord, NewRecord, RecordWriter
 from tests.auth_world import MemoryAudit
 from tests.db import DbUnderTest
 from tests.store_db import Seeded, caller, open_store
@@ -866,3 +866,100 @@ def test_an_expired_lease_nobody_took_over_still_finishes(seeded: Seeded, store:
         held = uow.records.mark_judged(expired)
 
     assert held is True
+
+
+# A holder that finishes while another request decides to take its record over
+
+
+def finish_judged(records: RecordWriter, lease: Lease) -> bool:
+    return records.mark_judged(lease)
+
+
+def finish_pending(records: RecordWriter, lease: Lease) -> bool:
+    return records.mark_judging_pending(lease, "llm_error")
+
+
+def finish_renew(records: RecordWriter, lease: Lease) -> bool:
+    return records.renew(lease) is not None
+
+
+def expire(db: DbUnderTest, lease: Lease) -> Lease:
+    """The holder's lease, run out but not yet taken over."""
+    with psycopg.connect(db.migrator_url) as conn:
+        row = conn.execute(
+            "UPDATE raw_records SET next_retry_at = now() - interval '1 second' WHERE record_id = %s"
+            " RETURNING next_retry_at",
+            [lease.record_id],
+        ).fetchone()
+    assert row is not None
+    return replace(lease, until=row[0])
+
+
+def wait_until_blocked_or_done(db: DbUnderTest, worker: threading.Thread) -> None:
+    """Until worker has ended or one backend waits for a row or transaction lock."""
+    with psycopg.connect(db.migrator_url, autocommit=True) as conn:
+        for _ in range(250):
+            row = conn.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND wait_event_type = 'Lock'", [db.name]
+            ).fetchone()
+            if not worker.is_alive() or (row is not None and row[0] >= 1):
+                return
+            time.sleep(0.02)
+    raise AssertionError("the holder's write neither ended nor waited")
+
+
+@pytest.mark.parametrize("finish", [finish_judged, finish_pending, finish_renew])
+def test_a_holder_that_writes_while_another_request_decides_does_not_break_the_takeover(
+    fresh_db: DbUnderTest, finish: Callable[[RecordWriter, Lease], bool]
+) -> None:
+    scope = ScopeRef("acme-org", "team", "team-a")
+    digest = content_hmac(KEY.secret, TEXT)
+    held: list[bool] = []
+
+    with open_store(fresh_db.app_url, LONG_LOCKS) as (pg, _):
+        with pg.write_tx(writer()) as uow:
+            lease = uow.records.add(NewRecord(scope, "bob", digest, KEY.key_id, TEXT, None))
+        lease = expire(fresh_db, lease)
+
+        def holder() -> None:
+            with pg.write_tx(writer()) as uow:
+                held.append(finish(uow.records, lease))
+
+        with pg.write_tx(writer()) as uow:
+            uow.records.lock_content(scope, digest)
+            live = uow.records.lock_live(scope, digest)
+            assert live is not None and live.lease_expired
+            worker = threading.Thread(target=holder)
+            worker.start()
+            wait_until_blocked_or_done(fresh_db, worker)
+            _ = uow.records.take_over(live.record_id)
+        worker.join(10)
+
+    assert held == [False]
+
+
+def test_a_request_that_reads_during_the_holders_write_sees_the_holders_result(fresh_db: DbUnderTest) -> None:
+    scope = ScopeRef("acme-org", "team", "team-a")
+    digest = content_hmac(KEY.secret, TEXT)
+    seen: list[LiveRecord | None] = []
+
+    with open_store(fresh_db.app_url, LONG_LOCKS) as (pg, _):
+        with pg.write_tx(writer()) as uow:
+            lease = uow.records.add(NewRecord(scope, "bob", digest, KEY.key_id, TEXT, None))
+        lease = expire(fresh_db, lease)
+
+        def decider() -> None:
+            with pg.write_tx(writer()) as uow:
+                seen.append(uow.records.lock_live(scope, digest))
+
+        with pg.write_tx(writer()) as uow:
+            # The holder's write is done but not committed while the other request reads.
+            assert uow.records.mark_judged(lease, no_change_reasons=["quote_not_found"])
+            worker = threading.Thread(target=decider)
+            worker.start()
+            wait_until_blocked_or_done(fresh_db, worker)
+        worker.join(10)
+
+    assert [(r.status, r.lease_expired, r.no_change_reasons) for r in seen if r is not None] == [
+        ("judged", False, ("quote_not_found",))
+    ]

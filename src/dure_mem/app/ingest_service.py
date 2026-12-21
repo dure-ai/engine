@@ -215,7 +215,7 @@ class IngestService:
                 raise DureError(
                     "SUPPRESSED_CONTENT", "this text was deleted from this scope and cannot be recorded again"
                 )
-            existing = uow.records.find_live(record.scope, record.content_hmac)
+            existing = uow.records.lock_live(record.scope, record.content_hmac)
             if existing is None:
                 return uow.records.add(record)
             if existing.lease_expired:
