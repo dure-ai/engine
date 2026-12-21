@@ -2,10 +2,14 @@
 
 import logging
 import math
+import signal
+import threading
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import replace
+from types import FrameType
 
 import psycopg
 import pytest
@@ -325,3 +329,43 @@ def test_a_test_pool_checkout_waits_its_own_checkout_timeout(fresh_db: DbUnderTe
 def test_open_pool_refuses_an_open_wait_that_is_not_a_finite_number_above_0(open_wait_s: float) -> None:
     with pytest.raises(ValueError, match="open_wait_s"):
         _ = open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=0.2), open_wait_s=open_wait_s)
+
+
+def _interrupt(_signum: int, _frame: FrameType | None) -> None:
+    raise KeyboardInterrupt
+
+
+@contextmanager
+def _interrupted_after(seconds: float) -> Generator[None]:
+    """Raise KeyboardInterrupt in this thread after seconds, as Ctrl-C would."""
+    previous = signal.signal(signal.SIGALRM, _interrupt)
+    try:
+        _ = signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        _ = signal.setitimer(signal.ITIMER_REAL, 0)
+        _ = signal.signal(signal.SIGALRM, previous)
+
+
+def _threads_started_since(before: set[threading.Thread]) -> list[str]:
+    return [thread.name for thread in threading.enumerate() if thread not in before]
+
+
+def test_an_open_past_the_platform_wait_limit_leaves_no_pool_thread_running() -> None:
+    # threading's waits refuse a timeout above TIMEOUT_MAX with OverflowError, so the open fails with that.
+    before = set(threading.enumerate())
+    with pytest.raises(OverflowError) as caught:
+        _ = open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=threading.TIMEOUT_MAX + 1))
+
+    # caught keeps the traceback, and with it the pool, so a pool left open would still run its threads here.
+    assert caught.value.__traceback__ is not None
+    assert _threads_started_since(before) == []
+
+
+def test_an_interrupted_open_leaves_no_pool_thread_running() -> None:
+    before = set(threading.enumerate())
+    with _interrupted_after(0.2), pytest.raises(KeyboardInterrupt) as caught:
+        _ = open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=5.0))
+
+    assert caught.value.__traceback__ is not None
+    assert _threads_started_since(before) == []

@@ -71,4 +71,9 @@ def open_pool(url: str, settings: PoolSettings, *, open_wait_s: float | None = N
         pool.close()
         # The pool logs why each attempt failed; the timeout itself carries no server detail or secret.
         raise DbConnectError(f"cannot connect to {db_url.redacted()}: no connection within {wait_s} s") from e
+    except BaseException:
+        # The open starts the pool's threads before it waits, so any failure of the wait, such as a timeout above
+        # threading.TIMEOUT_MAX or an interrupt, would leave them running.
+        pool.close()
+        raise
     return pool
