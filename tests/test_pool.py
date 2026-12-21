@@ -307,9 +307,10 @@ def test_open_pool_waits_for_the_first_connection_and_names_the_wait(
     assert named in str(caught.value)
 
 
-def test_a_checkout_waits_the_checkout_timeout_after_a_longer_open_wait(fresh_db: DbUnderTest) -> None:
+def test_a_test_pool_checkout_waits_its_own_checkout_timeout(fresh_db: DbUnderTest) -> None:
+    # open_test_pool gives the open a longer wait than this checkout timeout, and the checkout must not get it.
     settings = PoolSettings(min_size=1, max_size=1, checkout_timeout_s=0.2)
-    pool = open_pool(fresh_db.app_url, settings, open_wait_s=5.0)
+    pool = open_test_pool(fresh_db.app_url, settings)
     try:
         with pool.connection(), pytest.raises(PoolTimeout) as caught:
             _ = pool.getconn()
