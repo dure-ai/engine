@@ -19,6 +19,7 @@ from dure_mem.domain.models import (
 )
 from dure_mem.errors import LlmFailureReason
 from dure_mem.ports.embedder import Vector
+from dure_mem.ports.llm import ExistingKnowledgeBrief
 
 # The raw_records.ingest_status values of a record that a new submission of the same text answers with, rather
 # than storing the text again. A discarded record is judged again when its text comes back, and a tombstoned one
@@ -213,6 +214,19 @@ class RevisionSearch(Protocol):
         Raises ValueError for a query vector the store cannot compare, a zero vector included: its distance to
         anything is undefined. The embedder never answers one (it fails the call instead), so a zero query here is
         a bug in the caller, not a query that should score 0.
+        """
+        ...
+
+    async def nearest_in_scope(
+        self, scope: ScopeRef, queries: Sequence[Vector], release_id: int, *, model: str, k: int
+    ) -> list[list[ExistingKnowledgeBrief]]:
+        """For each query vector, in the order given, the k active revisions of scope that are live at release_id
+        and embedded by model, in the order of nearest, each as what a judge compares a candidate with.
+
+        Only scope is searched, not the caller's other scopes: a candidate is judged against the knowledge of the
+        scope it was recorded in, and one judgement reads one scope. Raises StoreAccessError for a scope the caller
+        may not see, ValueError as nearest does, and StoreError for a revision whose stored conditions are not a
+        list of key, value and quote_text.
         """
         ...
 

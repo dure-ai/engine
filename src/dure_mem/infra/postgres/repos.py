@@ -32,6 +32,7 @@ from dure_mem.errors import (
 from dure_mem.infra.postgres.session import Query, Session
 from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRefusal
 from dure_mem.ports.embedder import EMBEDDING_DIM, Vector
+from dure_mem.ports.llm import Condition, ExistingKnowledgeBrief
 from dure_mem.ports.store import (
     Lease,
     LineageInput,
@@ -244,6 +245,10 @@ def _cache_key(table: str) -> sql.Composed:
     ).format(**column)
 
 
+# One scope exactly, with the parameters of _scope_params.
+_SAME_SCOPE = sql.SQL("org_id = %(org)s AND scope_type = %(scope_type)s AND owner_id = %(owner)s")
+
+
 def _scope_params(scope: ScopeRef) -> dict[str, object]:
     return {"org": scope.org_id, "scope_type": scope.scope_type, "owner": scope.owner_id}
 
@@ -417,6 +422,41 @@ class PgRevisionIndex:
         return row.to_scope()
 
 
+def _check_k(k: int) -> None:
+    if k < 1:
+        raise ValueError(f"k must be at least 1, got {k}")
+
+
+def _conditions(stored: object) -> tuple[Condition, ...]:
+    """The conditions column of a revision as values. The column is a JSON array of objects with a key, a value and
+    a quote_text; anything else is damaged data, and a judge shown part of a revision's conditions would compare a
+    candidate with something the revision does not say."""
+    damaged = StoreError("a revision's stored conditions are not a list of key, value and quote_text")
+    if not isinstance(stored, list):
+        raise damaged
+    items: list[object] = stored  # pyright: ignore[reportUnknownVariableType]
+    conditions: list[Condition] = []
+    for item in items:
+        match item:
+            case {"key": str() as key, "value": str() as value, "quote_text": str() as quote}:
+                conditions.append(Condition(key, value, quote))
+            case _:
+                raise damaged
+    return tuple(conditions)
+
+
+@dataclass(frozen=True)
+class _ScopeNeighbourRow:
+    query_no: int  # the query's place in the list given, from 1
+    revision_id: int
+    claim_text: str
+    quote_text: str
+    conditions: object  # the decoded JSON of the conditions column
+
+    def to_brief(self) -> ExistingKnowledgeBrief:
+        return ExistingKnowledgeBrief(self.revision_id, self.claim_text, self.quote_text, _conditions(self.conditions))
+
+
 @dataclass(frozen=True)
 class PgRevisionSearch:
     """Search over the indexed revisions the caller may see."""
@@ -426,8 +466,7 @@ class PgRevisionSearch:
 
     async def nearest(self, emb: Vector, release_id: int, *, model: str, k: int) -> list[Neighbour]:
         with self._session.guarded():
-            if k < 1:
-                raise ValueError(f"k must be at least 1, got {k}")
+            _check_k(k)
             _check_model(model)
             literal = _vector_literal(emb)
             scope, params = _scope_filter(self._admission)
@@ -441,6 +480,31 @@ class PgRevisionSearch:
             params = {**params, "release_id": release_id, "model": model, "query": literal, "k": k}
             return await self._session.rows(query, params, Neighbour)
 
+    async def nearest_in_scope(
+        self, scope: ScopeRef, queries: Sequence[Vector], release_id: int, *, model: str, k: int
+    ) -> list[list[ExistingKnowledgeBrief]]:
+        with self._session.guarded():
+            _check_visible(self._admission, scope)
+            _check_k(k)
+            _check_model(model)
+            literals = [_vector_literal(emb) for emb in queries]
+            # One statement for every query: each one's k nearest come from the subquery, which orders on the plain
+            # column as nearest does, so the search is exact here too.
+            query = sql.SQL(
+                "SELECT q.query_no, n.revision_id, n.claim_text, n.quote_text, n.conditions"
+                + " FROM unnest(%(queries)s::vector[]) WITH ORDINALITY AS q (query, query_no)"
+                + " CROSS JOIN LATERAL ("
+                + "SELECT revision_id, claim_text, quote_text, conditions, emb <=> q.query AS cosine_distance"
+                + " FROM knowledge_revisions WHERE {scope} AND {live} AND emb_model = %(model)s"
+                + " ORDER BY cosine_distance, revision_id LIMIT %(k)s) AS n"
+                + " ORDER BY q.query_no, n.cosine_distance, n.revision_id"
+            ).format(scope=_SAME_SCOPE, live=_LIVE_AT)
+            params = {**_scope_params(scope), "release_id": release_id, "model": model, "queries": literals, "k": k}
+            found: list[list[ExistingKnowledgeBrief]] = [[] for _ in literals]
+            for row in await self._session.rows(query, params, _ScopeNeighbourRow):
+                found[row.query_no - 1].append(row.to_brief())
+            return found
+
 
 def _require_own_scope(admission: Admission, scope: ScopeRef) -> None:
     """Refuse a scope that is not one of the caller's own, whatever admin review allows: raw_records, record_blobs and
@@ -449,7 +513,6 @@ def _require_own_scope(admission: Admission, scope: ScopeRef) -> None:
         raise StoreAccessError("the scope is not one of the caller's own scopes")
 
 
-_SAME_SCOPE = sql.SQL("org_id = %(org)s AND scope_type = %(scope_type)s AND owner_id = %(owner)s")
 _SAME_CONTENT = sql.SQL("{} AND content_hmac = %(content_hmac)s").format(_SAME_SCOPE)
 
 # hashtextextended maps the key to the bigint the lock takes. Two keys that collide only wait for each other.
