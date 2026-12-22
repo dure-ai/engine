@@ -1,36 +1,52 @@
-"""Usage ledger port: one row per paid model call, written by whoever implements the sink."""
+"""Usage ledger port: one row per paid model call, written by whoever implements the sink. The rows are an internal
+measurement of what the calls cost, not billing."""
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
 
-from dure_mem.domain.models import ScopeType
+from dure_mem.domain.models import ScopeRef
 
 # The same values as the purpose CHECK on llm_usage_ledger.
 LedgerPurpose = Literal["extract", "judge", "embed"]
 
 
 @dataclass(frozen=True)
+class TokenUsage:
+    """Token counts of one call. A count read from the response or estimated; never negative."""
+
+    input_tokens: int
+    output_tokens: int
+    cached_tokens: int = 0
+    is_estimate: bool = False
+
+    def __post_init__(self) -> None:
+        if min(self.input_tokens, self.output_tokens, self.cached_tokens) < 0:
+            raise ValueError(f"negative token count: {self}")
+
+
+@dataclass(frozen=True)
 class LedgerRow:
-    """One llm_usage_ledger row. call_id and created_at are filled by Postgres.
+    """One llm_usage_ledger row: the scope the call was made for, its token counts and its cost. call_id and
+    created_at are filled by Postgres.
 
     The prompt itself is never stored, only its keyed hash, so the row can outlive the deleted source.
     """
 
-    org_id: str
-    scope_type: ScopeType
-    owner_id: str
+    scope: ScopeRef
     record_id: int | None
     model: str
     purpose: LedgerPurpose
-    input_tokens: int
-    output_tokens: int
-    cached_tokens: int
+    usage: TokenUsage
     estimated_usd: float
-    usd_is_estimate: bool
     price_table_id: str
     prompt_hmac: bytes
 
 
-# Stores one row. A model adapter calls it once per paid call.
-LedgerSink = Callable[[LedgerRow], None]
+# Stores one row. A model adapter awaits it once per paid call, after the call. The implementation finishes the row
+# even when the request is cancelled meanwhile, within a bound of its own, so the adapter does not shield it again.
+LedgerSink = Callable[[LedgerRow], Awaitable[None]]
+
+# Temporary: the sink of the sync Upstage clients, which call it in a worker thread. Removed by #119, which makes
+# the clients async and has them take a LedgerSink.
+SyncLedgerSink = Callable[[LedgerRow], None]

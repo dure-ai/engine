@@ -167,7 +167,7 @@ async def open_test_pool(app_url: str, settings: PoolSettings) -> AsyncPool:
 
 
 def open_test_sync_pool(app_url: str, settings: PoolSettings) -> SyncPool:
-    """open_test_pool for the sync pool that the ledger sink uses."""
+    """open_test_pool for the sync pool that the startup role check uses."""
     open_wait_s = max(settings.checkout_timeout_s, PoolSettings().checkout_timeout_s)
     return open_sync_pool(app_url, settings, open_wait_s=open_wait_s)
 
