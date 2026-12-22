@@ -1,8 +1,8 @@
 """What the store admits, what its repositories return, and what it never puts in a session setting."""
 
-import math
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import cast
 
@@ -10,20 +10,16 @@ import psycopg
 import pytest
 
 from dure_mem.config import PoolSettings
-from dure_mem.domain.access import can_see_scope
 from dure_mem.domain.models import CallerPrincipal, InternalCapability, ScopeRef
 from dure_mem.domain.tokens import Role
 from dure_mem.errors import StoreAccessError, StoreError
-from dure_mem.infra.postgres.repos import PgKnowledge
-from dure_mem.infra.postgres.session import Session
 from dure_mem.infra.postgres.uow import LocalSetting, PgStore
-from dure_mem.ports.store import StorePort
+from dure_mem.ports.store import Lease, NewRecord, StorePort
 from tests.store_db import (
     ONE_CONNECTION,
     Seeded,
     add_release,
     add_revision,
-    buckets,
     caller,
     current_release,
     open_store,
@@ -65,7 +61,8 @@ def test_admin_review_is_refused_for_a_non_admin(store: PgStore, role: Role, kin
     who = with_role(caller(), role)
     tx = store.read_tx if kind == "read" else store.write_tx
 
-    with pytest.raises(StoreAccessError, match="admin review"), tx(who, admin_review=True):
+    refused = r"^invalid admission: admin review needs the admin role$"
+    with pytest.raises(StoreAccessError, match=refused), tx(who, admin_review=True):
         pass
 
 
@@ -80,7 +77,7 @@ def test_admin_review_that_is_not_a_bool_is_refused_before_a_connection_is_taken
     admin = with_role(caller(), "admin")
     with open_store(seeded.db.app_url) as (store, pool):
         tx = store.read_tx if kind == "read" else store.write_tx
-        with pytest.raises(StoreAccessError, match=r"^admin_review must be a bool, got "), tx(
+        with pytest.raises(StoreAccessError, match=r"^invalid admission: admin_review must be a bool, got "), tx(
             admin, admin_review=cast(bool, admin_review)
         ):
             pass
@@ -88,28 +85,11 @@ def test_admin_review_that_is_not_a_bool_is_refused_before_a_connection_is_taken
         assert pool.get_stats().get("requests_num", 0) == 0
 
 
-def test_scope_filter_opens_the_whole_org_only_for_admin_review_true(seeded: Seeded) -> None:
-    # Session is built here directly, past _admit, to check the filter's own test of the flag.
-    admin = with_role(caller(), "admin")
-    with psycopg.connect(seeded.db.app_url) as conn:
-        release = current_release(conn, "acme-org")
-        session = Session(
-            conn,
-            admin,
-            admin_review=cast(bool, cast(object, 1)),
-            writing=False,
-            deadline=math.inf,
-            clock=time.monotonic,
-        )
-        seen = {r.scope for r in PgKnowledge(session).list_visible(release, limit=100)}
-
-    assert seen == {b for b in buckets() if can_see_scope(admin, b)}
-
-
 def test_write_tx_refuses_a_capability_for_another_org(store: PgStore) -> None:
     capability = InternalCapability("auto_confirm", "globex-org", "test")
 
-    with pytest.raises(StoreAccessError, match="org"), store.write_tx(caller(), internal_capability=capability):
+    refused = r"^invalid admission: the internal capability is for another org$"
+    with pytest.raises(StoreAccessError, match=refused), store.write_tx(caller(), internal_capability=capability):
         pass
 
 
@@ -117,7 +97,9 @@ def test_write_tx_accepts_a_capability_for_the_caller_org(store: PgStore) -> Non
     capability = InternalCapability("auto_confirm", "acme-org", "test")
 
     with store.write_tx(caller(), internal_capability=capability) as uow:
-        assert uow.caller == caller()
+        admission = uow.admission
+
+    assert (admission.caller, admission.internal_capability) == (caller(), capability)
 
 
 @pytest.mark.parametrize(
@@ -127,7 +109,7 @@ def test_write_tx_accepts_a_capability_for_the_caller_org(store: PgStore) -> Non
 )
 def test_write_tx_refuses_an_internal_capability_that_is_not_one(seeded: Seeded, capability: object) -> None:
     with open_store(seeded.db.app_url) as (store, pool):
-        refused = "^the internal capability must be an InternalCapability$"
+        refused = "^invalid admission: the internal capability must be an InternalCapability$"
         with pytest.raises(StoreAccessError, match=refused), store.write_tx(
             caller(), internal_capability=cast(InternalCapability, capability)
         ):
@@ -198,12 +180,10 @@ def test_a_unit_of_work_offers_no_way_to_end_its_transaction(store: PgStore) -> 
         public = sorted(name for name in dir(uow) if not name.startswith("_"))
 
     assert public == [
-        "admin_review",
+        "admission",
         "audit",
-        "caller",
         "commit_release_lock",
         "embed_cache",
-        "internal_capability",
         "knowledge",
         "records",
         "releases",
@@ -305,3 +285,60 @@ def test_no_session_setting_holds_the_caller_identity_after_a_transaction(seeded
 def test_set_local_rejects_a_name_outside_the_allow_list(store: PgStore) -> None:
     with pytest.raises(ValueError, match=r"dure\.org_id"), store.read_tx(caller()) as uow:
         _ = uow.set_local(cast(LocalSetting, cast(object, "dure.org_id")), "acme-org")
+
+
+# Admin review widens what a transaction reads and indexes, never the records it stores or the suppressions it checks
+# them against.
+ANOTHER_TEAM = ScopeRef("acme-org", "team", "team-b")
+
+
+def test_admin_review_does_not_open_another_teams_records(store: PgStore) -> None:
+    admin = with_role(caller(), "admin")
+
+    with pytest.raises(StoreAccessError, match="not one of the caller's own scopes"), store.write_tx(
+        admin, admin_review=True
+    ) as uow:
+        uow.records.lock_content(ANOTHER_TEAM, b"\x00" * 32)
+
+
+def test_admin_review_does_not_open_another_teams_suppressions(store: PgStore) -> None:
+    admin = with_role(caller(), "admin")
+
+    with pytest.raises(StoreAccessError, match="not one of the caller's own scopes"), store.read_tx(
+        admin, admin_review=True
+    ) as uow:
+        _ = uow.suppressions.suppressed_quotes(ANOTHER_TEAM, [b"\x00" * 32])
+
+
+def _expired_record_of_dave(seeded: Seeded, store: PgStore) -> Lease:
+    """A collected record in dave's personal scope (team-b) whose lease has run out."""
+    dave = caller(principal="dave")
+    scope = ScopeRef("acme-org", "personal", "dave")
+    with store.write_tx(dave) as uow:
+        lease = uow.records.add(NewRecord(scope, "dave", b"\x01" * 32, "test-key-1", "Deploys stop.", None))
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        row = conn.execute(
+            "UPDATE raw_records SET next_retry_at = now() - interval '1 second' RETURNING next_retry_at"
+        ).fetchone()
+    assert row is not None
+    return replace(lease, until=row[0])
+
+
+def test_admin_review_does_not_let_an_admin_take_over_another_principals_record(seeded: Seeded, store: PgStore) -> None:
+    lease = _expired_record_of_dave(seeded, store)
+
+    with pytest.raises(StoreError, match="no collected record"), store.write_tx(
+        with_role(caller(), "admin"), admin_review=True
+    ) as uow:
+        _ = uow.records.take_over(lease.record_id)
+
+
+def test_admin_review_does_not_let_an_admin_mark_another_principals_record(seeded: Seeded, store: PgStore) -> None:
+    lease = _expired_record_of_dave(seeded, store)
+
+    with store.write_tx(with_role(caller(), "admin"), admin_review=True) as uow:
+        held = uow.records.mark_judged(lease)
+
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        status = conn.execute("SELECT ingest_status FROM raw_records").fetchall()
+    assert (held, status) == (False, [("collected",)])

@@ -3,9 +3,10 @@
 import pytest
 
 from dure_mem.app.ingest_service import CandidateView, RecordOutcome
-from dure_mem.domain.access import own_scope, role_may_write
-from dure_mem.domain.models import HmacKey, ScopeRef
-from tests.store_db import caller
+from dure_mem.domain.access import may_write, own_scope
+from dure_mem.domain.models import HmacKey, ScopeRef, ScopeType
+from dure_mem.domain.tokens import Role
+from tests.store_db import caller, with_role
 
 VIEW = CandidateView(1, "claim", "quote", (), "new", 0.5, None, None, None)
 
@@ -143,13 +144,14 @@ def test_a_write_goes_to_the_callers_own_scope(scope_type: str, expected: ScopeR
 
 
 @pytest.mark.parametrize(("role", "allowed"), [("member", False), ("reviewer", False), ("admin", True)])
-def test_only_an_admin_writes_org(role: str, allowed: bool) -> None:
-    assert role_may_write(role, "org") is allowed  # pyright: ignore[reportArgumentType]
+def test_only_an_admin_writes_org(role: Role, allowed: bool) -> None:
+    assert may_write(with_role(caller(), role), "org") is allowed
 
 
+@pytest.mark.parametrize("scope_type", ["personal", "team"])
 @pytest.mark.parametrize("role", ["member", "reviewer", "admin"])
-def test_every_role_writes_personal_and_team(role: str) -> None:
-    assert (role_may_write(role, "personal"), role_may_write(role, "team")) == (True, True)  # pyright: ignore[reportArgumentType]
+def test_every_role_writes_personal_and_team(role: Role, scope_type: ScopeType) -> None:
+    assert may_write(with_role(caller(), role), scope_type) is True
 
 
 def test_an_hmac_key_never_shows_its_secret() -> None:

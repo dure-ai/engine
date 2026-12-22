@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol
 
+from dure_mem.domain.access import Admission
 from dure_mem.domain.models import (
     CallerPrincipal,
     InternalCapability,
@@ -95,9 +96,10 @@ class Lease:
 
 
 class RecordWriter(Protocol):
-    """raw_records and record_blobs. A method that takes a scope refuses one the caller may not see with
-    StoreAccessError. take_over raises StoreError for a record the caller may not see; renew, mark_judging_pending and
-    mark_judged change nothing and answer None or False, as for a lease that is no longer held."""
+    """raw_records and record_blobs, always in the caller's own scopes: admin review does not widen them. A method that
+    takes a scope refuses another one with StoreAccessError. take_over raises StoreError for a record in another
+    scope; renew, mark_judging_pending and mark_judged change nothing and answer None or False, as for a lease that is
+    no longer held."""
 
     def lock_content(self, scope: ScopeRef, content_hmac: bytes) -> None:
         """Take the transaction-scoped advisory lock for this text in this scope, so that two requests carrying the
@@ -214,7 +216,11 @@ class UnitOfWork(Protocol):
     """
 
     @property
-    def caller(self) -> CallerPrincipal: ...
+    def admission(self) -> Admission:
+        """The caller and what this transaction may see. admin_review is True only when the entry granted admin
+        review for this request; it widens visibility to the caller's whole org. It is a checked call argument,
+        never a database setting."""
+        ...
 
     @property
     def releases(self) -> ReleaseReader: ...
@@ -236,12 +242,6 @@ class UnitOfWork(Protocol):
 
     @property
     def revision_search(self) -> RevisionSearch: ...
-
-    @property
-    def admin_review(self) -> bool:
-        """True only when the entry granted admin review for this request; it widens visibility to the
-        caller's whole org. It is a checked call argument, never a database setting."""
-        ...
 
     def commit_release_lock(self) -> int:
         """Lock the caller's org release pointer with SELECT ... FOR UPDATE until the transaction ends, and
