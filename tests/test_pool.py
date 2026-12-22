@@ -18,6 +18,7 @@ from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolTimeout
 
 from dure_mem.config import DbSettings, DbUrl, OperatorSettings, PoolSettings
 from dure_mem.errors import DbConnectError, LockTimeoutError, StoreUnavailableError
+from dure_mem.infra.postgres import pool as pool_module
 from dure_mem.infra.postgres.pool import close_pool, open_pool
 from dure_mem.infra.postgres.sync_pool import open_sync_pool
 from tests.db import DbUnderTest
@@ -477,3 +478,40 @@ def test_the_sync_pool_configures_a_connection_outside_a_transaction(
         pass
 
     assert statuses == [TransactionStatus.IDLE] * 4
+
+
+# A server that cannot tell that a client has gone (the Windows build) refuses any client_connection_check_interval
+# but 0. A value outside the setting's range is refused the same way (InvalidParameterValue), so it stands in here.
+_REFUSED = "the database server refuses client_connection_check_interval"
+_SETTINGS_QUERY = "SELECT current_setting('lock_timeout'), current_setting('client_connection_check_interval')"
+
+
+@pytest.mark.anyio
+async def test_the_async_pool_opens_without_the_client_check_when_the_server_refuses_it(
+    fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(pool_module, "CLIENT_CHECK_S", -1.0)
+    pool = await open_test_pool(fresh_db.app_url, PoolSettings(min_size=2, max_size=2))
+    try:
+        async with pool.connection() as first, pool.connection() as second:
+            values = [await (await conn.execute(_SETTINGS_QUERY)).fetchone() for conn in (first, second)]
+    finally:
+        await close_pool(pool)
+
+    assert values == [("5s", "0"), ("5s", "0")]
+    assert caplog.text.count(_REFUSED) == 1
+
+
+def test_the_sync_pool_opens_without_the_client_check_when_the_server_refuses_it(
+    fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(pool_module, "CLIENT_CHECK_S", -1.0)
+    with (
+        open_test_sync_pool(fresh_db.app_url, PoolSettings(min_size=2, max_size=2)) as pool,
+        pool.connection() as first,
+        pool.connection() as second,
+    ):
+        values = [conn.execute(_SETTINGS_QUERY).fetchone() for conn in (first, second)]
+
+    assert values == [("5s", "0"), ("5s", "0")]
+    assert caplog.text.count(_REFUSED) == 1
