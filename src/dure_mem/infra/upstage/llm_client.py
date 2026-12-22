@@ -14,24 +14,24 @@ still returns its answer or raises its LlmUnavailableError: the call is paid and
 import json
 import logging
 import time
-from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 
 from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import LlmUnavailableError
+from dure_mem.infra.upstage import pricing
 from dure_mem.infra.upstage.answers import content_object, extract_result, judge_result
 from dure_mem.infra.upstage.ledger_write import PendingRow, ledger_after
 from dure_mem.infra.upstage.model_ids import ModelIdWarnings
 from dure_mem.infra.upstage.pricing import (
     BudgetGuard,
-    PriceBand,
-    Reservation,
+    Held,
     Usage,
     cost_usd,
     price_at,
+    reserve_at_current_band,
 )
 from dure_mem.infra.upstage.prompts import EXTRACT_PROMPT, JUDGE_PROMPT, Prompt, as_data
 from dure_mem.infra.upstage.slots import CallSlots
@@ -75,14 +75,6 @@ class _Request:
     body: bytes = field(repr=False)  # payload encoded once: what is sent and what prompt_hmac hashed
     reservation: Usage  # held against the budget during the call; charged when the provider may have billed it
     prompt_hmac: bytes = field(repr=False)  # of body, computed before the send, so a failing hash costs nothing
-
-
-@dataclass(frozen=True)
-class _Held:
-    """The price band a call is billed at and its reservation at that band, both taken once the call holds its slots."""
-
-    band: PriceBand
-    reservation: Reservation
 
 
 class SolarLlm:
@@ -177,7 +169,8 @@ class SolarLlm:
         with (
             ledger_after(self._ledger, "LLM") as pending,
             self._slots.hold(scope.org_id),
-            self._reserve_at_current_band(request) as held,
+            # pricing.PRICES, not a bound name, so the table in force at call time is read, as price_at does.
+            reserve_at_current_band(self._budget, self._clock, request.reservation, prices=pricing.PRICES) as held,
         ):
             outcome = send(self._post(request.body), read=read_chat_200, sleep=self._sleep, clock=self._clock)
             answer, meta = self._bill(request, held, pending, outcome)
@@ -185,15 +178,8 @@ class SolarLlm:
             raise LlmUnavailableError("invalid_response", f"output truncated at max_tokens={self._settings.max_tokens}")
         return content_object(answer.content), meta
 
-    @contextmanager
-    def _reserve_at_current_band(self, request: _Request) -> Generator[_Held]:
-        """Reads the price band now and holds the request's reservation at it until the block exits."""
-        band = price_at(self._clock())
-        with self._budget.reserve(cost_usd(band, request.reservation)) as reservation:
-            yield _Held(band, reservation)
-
     def _bill(
-        self, request: _Request, held: _Held, pending: PendingRow, outcome: Outcome[Answered]
+        self, request: _Request, held: Held, pending: PendingRow, outcome: Outcome[Answered]
     ) -> tuple[Answered, LlmCallMeta]:
         """Charges what the outcome may have cost, and raises for every outcome but an answer."""
         match outcome:
@@ -255,7 +241,7 @@ class SolarLlm:
         return lambda: self._transport(self._url, headers, body, self._settings.timeout)
 
     def _record(
-        self, request: _Request, held: _Held, usage: Usage, model_id: str
+        self, request: _Request, held: Held, usage: Usage, model_id: str
     ) -> tuple[LedgerRow, LlmCallMeta]:
         """Settles the call against the budget and returns its ledger row and meta."""
         usd = cost_usd(held.band, usage)

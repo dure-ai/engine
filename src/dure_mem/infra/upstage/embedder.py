@@ -4,8 +4,8 @@ SolarEmbedder sends the texts in NFC, the form embed_text_hmac hashes, to the em
 request body. It cuts them into requests of at most settings.batch_size inputs and at most EMBED_MAX_REQUEST_TOKENS
 characters of text, one character counted as one token; a single text longer than that is sent alone, for the
 provider to refuse. Each request is one paid call, run like a SolarLlm call: it takes the concurrency slots, reserves
-the budget, sends through transport.send, charges what the outcome may have cost, and writes one ledger row with
-purpose "embed" once the slots are released.
+the budget at the price band in force then, sends through transport.send, charges what the outcome may have cost, and
+writes one ledger row with purpose "embed" once the slots are released.
 
 The budget and the slots are passed in. A caller that passes SolarLlm's pair makes the two clients on one API key
 count against one cap and one per-key limit; nothing builds that pair yet.
@@ -32,12 +32,12 @@ from dure_mem.infra.upstage.model_ids import ModelIdWarnings
 from dure_mem.infra.upstage.pricing import (
     EMBED_PRICES,
     BudgetGuard,
-    PriceBand,
-    Reservation,
+    Held,
     Usage,
     cost_usd,
     price_at,
     reported_count,
+    reserve_at_current_band,
 )
 from dure_mem.infra.upstage.slots import CallSlots
 from dure_mem.infra.upstage.transport import (
@@ -149,17 +149,12 @@ class _Request:
     record_id: int | None
     payload: str = field(repr=False)  # estimated from; derives from the texts
     body: bytes = field(repr=False)  # payload encoded once: what is sent and what prompt_hmac hashed
-    band: PriceBand  # the price when the request starts
     prompt_hmac: bytes = field(repr=False)  # of body, computed before the send, so a failing hash costs nothing
 
     @property
     def reservation(self) -> Usage:
         """Held against the budget during the request; charged when the provider may have billed it."""
         return Usage.estimated(self.payload, 0)
-
-    @property
-    def reservation_usd(self) -> float:
-        return cost_usd(self.band, self.reservation)
 
 
 class SolarEmbedder:
@@ -256,11 +251,12 @@ class SolarEmbedder:
     ) -> tuple[tuple[Vector, ...], EmbedCallMeta]:
         request = self._request(model, texts, scope, record_id)
         # The same order as SolarLlm._call: the reservation is settled, the slots are released, then the row is
-        # written, and the slots are taken before the reservation.
+        # written, and the slots are taken before the reservation. The wait for the slots can cross a price change,
+        # so the band is read with the reservation, after the slots.
         with (
             ledger_after(self._ledger, "Embedding") as pending,
             self._slots.hold(scope.org_id),
-            self._budget.reserve(request.reservation_usd) as held,
+            reserve_at_current_band(self._budget, self._clock, request.reservation, prices=EMBED_PRICES) as held,
         ):
             outcome = send(
                 self._post(request.body),
@@ -271,7 +267,7 @@ class SolarEmbedder:
             return self._bill(request, held, pending, outcome)
 
     def _bill(
-        self, request: _Request, held: Reservation, pending: PendingRow, outcome: Outcome[Embedded]
+        self, request: _Request, held: Held, pending: PendingRow, outcome: Outcome[Embedded]
     ) -> tuple[tuple[Vector, ...], EmbedCallMeta]:
         """Charges what the outcome may have cost, and raises for every outcome but an answer."""
         match outcome:
@@ -309,7 +305,6 @@ class SolarEmbedder:
             record_id=record_id,
             payload=payload,
             body=body,
-            band=price_at(self._clock(), EMBED_PRICES),
             prompt_hmac=self._prompt_hmac(body),
         )
 
@@ -319,12 +314,12 @@ class SolarEmbedder:
         return lambda: self._transport(self._url, headers, body, self._settings.timeout)
 
     def _record(
-        self, request: _Request, held: Reservation, usage: Usage, model_id: str
+        self, request: _Request, held: Held, usage: Usage, model_id: str
     ) -> tuple[LedgerRow, EmbedCallMeta]:
         """Settles the request against the budget and returns its ledger row and meta."""
-        usd = cost_usd(request.band, usage)
+        usd = cost_usd(held.band, usage)
         # Settled before the sink runs: while the ledger row is written, the request counts once, not twice.
-        self._budget.settle(held, usd)
+        self._budget.settle(held.reservation, usd)
         row = LedgerRow(
             org_id=request.scope.org_id,
             scope_type=request.scope.scope_type,
@@ -337,7 +332,7 @@ class SolarEmbedder:
             cached_tokens=0,
             estimated_usd=usd,
             usd_is_estimate=usage.is_estimate,
-            price_table_id=request.band.id,
+            price_table_id=held.band.id,
             prompt_hmac=request.prompt_hmac,
         )
         return row, EmbedCallMeta(model_id, usage.input_tokens, usd)
