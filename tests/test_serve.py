@@ -274,7 +274,7 @@ def _wait_until_healthy(port: int, proc: subprocess.Popen[str]) -> None:
     pytest.fail("dure-serve did not answer /healthz")
 
 
-def test_ctrl_c_stops_dure_serve_with_status_0_after_closing_its_pools(fresh_db: DbUnderTest) -> None:
+def test_ctrl_c_stops_dure_serve_with_status_0_after_closing_its_pool(fresh_db: DbUnderTest) -> None:
     port = _free_port()
     env = {name: value for name, value in os.environ.items() if not name.startswith("DURE_")}
     env |= {"DURE_DB_URL": fresh_db.app_url, "DURE_PORT": str(port)}

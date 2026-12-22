@@ -25,8 +25,9 @@ from typing import Literal, assert_never
 # ---- Startup refusals: an exit status of dure-serve or a dure command.
 
 
-# SQLSTATE classes of a database failure that starting again does not fix: 28, the server refused the login, and 42,
-# a privilege or an object the check needs is missing.
+# SQLSTATE classes of a database failure that starting again does not fix: 42, a privilege or an object the check
+# needs is missing, and 28, an authorization the server refused on an open connection. A login refused while
+# connecting carries no sqlstate in the driver, so it is not among them (see DbConnectError.is_permanent).
 _PERMANENT_SQLSTATE_CLASSES = frozenset({"28", "42"})
 
 

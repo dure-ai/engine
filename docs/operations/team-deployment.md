@@ -63,9 +63,11 @@ whether the first one took effect.
 `dure-serve` starts the engine: one process, bound to `127.0.0.1` on `DURE_PORT`. Before it serves, it checks
 that `DURE_DB_URL` connects as the restricted `dure_app` role. It stops before serving with:
 
-- exit status 2 when a setting is missing or invalid, the role is not `dure_app`, or the database refuses the role
-  check for good (SQLSTATE class 28, a refused login, or 42, a missing privilege or object);
-- exit status 3 when the database cannot be reached, or the role check cannot run for another reason.
+- exit status 2 when a setting is missing or invalid, the role is not `dure_app`, or the role check fails with an
+  error that starting again cannot fix (SQLSTATE class 42, such as a missing privilege or object, or class 28);
+- exit status 3 when the database cannot be reached, or the role check cannot run for another reason. A login the
+  server refuses (a wrong password, an unknown role or database) fails while connecting, where the driver reports no
+  SQLSTATE, so it ends here too.
 
 Ctrl-C (SIGINT) stops it with exit status 0, after it has closed its database connections.
 
