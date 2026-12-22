@@ -73,12 +73,12 @@ class _Pointer:
     current_release_id: int
 
 
+@dataclass(frozen=True)
 class PgReleases:
     """The caller's org release pointer; the only code that reads release_pointers."""
 
-    def __init__(self, session: Session, admission: Admission) -> None:
-        self._session: Session = session
-        self._admission: Admission = admission
+    _session: Session
+    _admission: Admission
 
     def current_id(self) -> int:
         return self._pointer(_CURRENT_RELEASE)
@@ -126,10 +126,10 @@ class _RevisionRow:
         )
 
 
+@dataclass(frozen=True)
 class PgKnowledge:
-    def __init__(self, session: Session, admission: Admission) -> None:
-        self._session: Session = session
-        self._admission: Admission = admission
+    _session: Session
+    _admission: Admission
 
     def list_visible(self, release_id: int, *, limit: int) -> list[KnowledgeRevision]:
         with self._session.guarded():
@@ -165,12 +165,12 @@ _AUDIT_INSERT = sql.SQL(
 )
 
 
+@dataclass(frozen=True)
 class PgAuditLog:
     """Appends to decision_audit_log as the transaction's caller; the only code that writes it."""
 
-    def __init__(self, session: Session, admission: Admission) -> None:
-        self._session: Session = session
-        self._admission: Admission = admission
+    _session: Session
+    _admission: Admission
 
     def add_entry_rejection(self, tool: str, result: EntryRejection, error_code: ErrorCode) -> None:
         with self._session.guarded():
@@ -250,12 +250,12 @@ class _CachedVector:
     emb: str  # pgvector's text form, '[x,y,...]'
 
 
+@dataclass(frozen=True)
 class PgEmbedCache:
     """embed_cache. Its rows hold no text: a vector is found by the HMAC of the text it was made from."""
 
-    def __init__(self, session: Session, admission: Admission) -> None:
-        self._session: Session = session
-        self._admission: Admission = admission
+    _session: Session
+    _admission: Admission
 
     def get(self, scope: ScopeRef, model: str, text_hmac: bytes) -> Vector | None:
         with self._session.guarded():
@@ -334,8 +334,7 @@ class _IndexTarget:
     status: str
     indexed: bool
 
-    @property
-    def scope(self) -> ScopeRef:
+    def to_scope(self) -> ScopeRef:
         return ScopeRef(self.org_id, self.scope_type, self.owner_id)
 
     def not_indexable(self) -> IndexReason | None:
@@ -347,12 +346,12 @@ class _IndexTarget:
         return None
 
 
+@dataclass(frozen=True)
 class PgRevisionIndex:
     """The index columns of knowledge_revisions (emb, emb_model, doc_len) and revision_terms, written at confirm."""
 
-    def __init__(self, session: Session, admission: Admission) -> None:
-        self._session: Session = session
-        self._admission: Admission = admission
+    _session: Session
+    _admission: Admission
 
     def write_at_confirm(self, revision_id: int, *, model: str, text_hmac: bytes, terms: Mapping[str, int]) -> None:
         with self._session.guarded():
@@ -406,15 +405,15 @@ class PgRevisionIndex:
         reason = row.not_indexable()
         if reason is not None:
             raise RevisionNotIndexableError(reason)
-        return row.scope
+        return row.to_scope()
 
 
+@dataclass(frozen=True)
 class PgRevisionSearch:
     """Search over the indexed revisions the caller may see."""
 
-    def __init__(self, session: Session, admission: Admission) -> None:
-        self._session: Session = session
-        self._admission: Admission = admission
+    _session: Session
+    _admission: Admission
 
     def nearest(self, emb: Vector, release_id: int, *, model: str, k: int) -> list[Neighbour]:
         with self._session.guarded():
@@ -500,12 +499,12 @@ class _LiveRow:
 _LEASE_COLUMNS = sql.SQL("record_id, next_retry_at AS until")
 
 
+@dataclass(frozen=True)
 class PgRecords:
     """raw_records and record_blobs for records sent through memory_record."""
 
-    def __init__(self, session: Session, admission: Admission) -> None:
-        self._session: Session = session
-        self._admission: Admission = admission
+    _session: Session
+    _admission: Admission
 
     def lock_content(self, scope: ScopeRef, content_hmac: bytes) -> None:
         with self._session.guarded():
@@ -628,12 +627,12 @@ class _QuoteHmac:
     quote_norm_hmac: bytes
 
 
+@dataclass(frozen=True)
 class PgSuppressions:
     """suppressed_hmacs, read by quote."""
 
-    def __init__(self, session: Session, admission: Admission) -> None:
-        self._session: Session = session
-        self._admission: Admission = admission
+    _session: Session
+    _admission: Admission
 
     def suppressed_quotes(self, scope: ScopeRef, quote_hmacs: Collection[bytes]) -> frozenset[bytes]:
         with self._session.guarded():
