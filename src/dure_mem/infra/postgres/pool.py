@@ -1,5 +1,7 @@
 """The app role's connection pool."""
 
+import math
+
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from dure_mem.config import DbUrl, PoolSettings
@@ -31,10 +33,15 @@ _TCP_KEEPALIVES: dict[str, int] = {
 }
 
 
-def open_pool(url: str, settings: PoolSettings) -> Pool:
+def open_pool(url: str, settings: PoolSettings, *, open_wait_s: float | None = None) -> Pool:
     """Open the pool and wait for min_size connections, or raise DbConnectError naming the server but not the
     password. Each connection gets TCP keepalives and the server timeouts when it is created; the pool checks
-    a connection when it is checked out and replaces it if it is dead, before any transaction starts on it."""
+    a connection when it is checked out and replaces it if it is dead, before any transaction starts on it.
+
+    The open waits open_wait_s, or checkout_timeout_s when it is None; every checkout waits checkout_timeout_s."""
+    if open_wait_s is not None and not (math.isfinite(open_wait_s) and open_wait_s > 0):
+        raise ValueError("open_wait_s must be a finite number above 0")
+    wait_s = settings.checkout_timeout_s if open_wait_s is None else open_wait_s
     db_url = DbUrl(url)
     # Refused before the pool tries to connect, so neither this error nor the pool's warnings show a string that
     # libpq may have split inside the password, or quote one it cannot parse.
@@ -59,11 +66,14 @@ def open_pool(url: str, settings: PoolSettings) -> Pool:
         open=False,
     )
     try:
-        pool.open(wait=True, timeout=settings.checkout_timeout_s)
+        pool.open(wait=True, timeout=wait_s)
     except PoolTimeout as e:
         pool.close()
         # The pool logs why each attempt failed; the timeout itself carries no server detail or secret.
-        raise DbConnectError(
-            f"cannot connect to {db_url.redacted()}: no connection within {settings.checkout_timeout_s} s"
-        ) from e
+        raise DbConnectError(f"cannot connect to {db_url.redacted()}: no connection within {wait_s} s") from e
+    except BaseException:
+        # The open starts the pool's threads before it waits, so any failure of the wait, such as a timeout above
+        # threading.TIMEOUT_MAX or an interrupt, would leave them running.
+        pool.close()
+        raise
     return pool

@@ -5,7 +5,7 @@ from collections import Counter
 
 import pytest
 
-from dure_mem.domain.terms import doc_len, index_terms
+from dure_mem.domain.terms import doc_len, index_terms, passage_text
 
 
 @pytest.mark.parametrize("text", ["", "   ", "\n\t ", "!?.,-_", "\u3000"])
@@ -52,3 +52,32 @@ def test_underscore_separates_terms():
 
 def test_doc_len_counts_every_occurrence():
     assert doc_len(Counter({"a": 2, "b": 1})) == 3
+
+
+def test_a_passage_is_the_claim_then_one_line_per_condition_in_order():
+    conditions = [("env", "prod"), ("region", "eu")]
+    assert passage_text("Deploys freeze on Fridays", conditions) == "Deploys freeze on Fridays\nenv: prod\nregion: eu"
+    assert passage_text("Deploys freeze on Fridays", []) == "Deploys freeze on Fridays"
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        (("a\nk: v", list[tuple[str, str]]()), ("a", [("k", "v")])),
+        (("a", [("k: x", "v")]), ("a", [("k", "x: v")])),
+        (("a\\", [("k", "v")]), ("a\\\nk: v", list[tuple[str, str]]())),
+    ],
+    ids=["newline-in-claim", "separator-in-key", "backslash"],
+)
+def test_no_claim_or_condition_can_spell_another_ones_line(
+    one: tuple[str, list[tuple[str, str]]], other: tuple[str, list[tuple[str, str]]]
+):
+    assert passage_text(*one) != passage_text(*other)
+
+
+def test_condition_order_and_values_change_the_passage():
+    claim = "Deploys freeze on Fridays"
+    base = passage_text(claim, [("env", "prod"), ("region", "eu")])
+    assert passage_text(claim, [("region", "eu"), ("env", "prod")]) != base
+    assert passage_text(claim, [("env", "dev"), ("region", "eu")]) != base
+    assert index_terms(base) - index_terms(claim) == Counter({"env": 1, "prod": 1, "region": 1, "eu": 1})

@@ -155,17 +155,13 @@ def add_revision(
 
 
 def open_test_pool(app_url: str, settings: PoolSettings) -> Pool:
-    """Open the pool as open_pool does, but wait for the first connection at least the default checkout timeout.
+    """Open the pool with settings, but wait for the first connection at least the default checkout timeout.
 
-    open_pool waits checkout_timeout_s for the first connection, and on a busy machine connecting can take longer
-    than a short checkout timeout. A test shortens the timeout for the checkouts it makes, so every checkout after
-    the open still waits settings.checkout_timeout_s, as in a pool that open_pool opened with settings.
+    On a busy machine connecting can take longer than the short checkout timeout a test sets for the checkouts
+    it makes. Those checkouts still wait settings.checkout_timeout_s.
     """
     open_wait_s = max(settings.checkout_timeout_s, PoolSettings().checkout_timeout_s)
-    pool = open_pool(app_url, replace(settings, checkout_timeout_s=open_wait_s))
-    # The store and the ledger sink call getconn without a timeout, so it waits pool.timeout.
-    pool.timeout = settings.checkout_timeout_s
-    return pool
+    return open_pool(app_url, settings, open_wait_s=open_wait_s)
 
 
 @contextmanager

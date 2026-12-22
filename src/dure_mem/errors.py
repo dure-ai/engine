@@ -1,7 +1,8 @@
 """Engine errors. Standard library only, so every layer may import this module."""
 
-from collections.abc import Sequence
-from typing import Literal
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
+from typing import Literal, assert_never
 
 # What the pipeline does next depends on the reason, so it is a closed set.
 LlmFailureReason = Literal["budget_exceeded", "llm_rate_limited", "llm_error", "invalid_response"]
@@ -23,6 +24,19 @@ class DbRoleError(Exception):
         # A copy, so the caller changing its list later does not change this error.
         self.problems: tuple[str, ...] = tuple(problems)
         super().__init__("unsafe database role: " + "; ".join(self.problems))
+
+
+class EmbeddingModelError(Exception):
+    """Stored revision vectors belong to a model other than the configured one. Search filters on the configured
+    model, so those revisions would drop out of search without a word; startup stops instead. counts maps each other
+    model to its number of revisions."""
+
+    def __init__(self, configured: str, counts: Mapping[str, int]) -> None:
+        self.configured: str = configured
+        # A copy, so the caller changing its mapping later does not change this error.
+        self.counts: Mapping[str, int] = MappingProxyType(dict(counts))
+        found = ", ".join(f"{model} ({n} revision{'' if n == 1 else 's'})" for model, n in sorted(self.counts.items()))
+        super().__init__(f"stored vectors belong to {found}, not the configured {configured}; embed them again first")
 
 
 class LlmUnavailableError(Exception):
@@ -77,6 +91,41 @@ class LockTimeoutError(StoreError):
     its block ends, so running the request again is safe, in a write transaction too."""
 
     retryable: bool = True
+
+
+type IndexReason = Literal["missing", "not_active", "already_indexed"]
+
+
+class RevisionNotIndexableError(StoreError):
+    """A revision cannot be indexed at confirm. reason says why: missing (it does not exist or the caller may not
+    see it), not_active (held, retracted or deleted), or already_indexed (a caller that confirms again can treat that
+    one as done). The transaction cannot commit. It is a StoreError, so a caller that also catches StoreError catches
+    this one first; otherwise already_indexed would be handled like a database failure."""
+
+    def __init__(self, reason: IndexReason) -> None:
+        super().__init__(_index_message(reason))
+        self.reason: IndexReason = reason
+
+
+def _index_message(reason: IndexReason) -> str:
+    # A match over the closed set: the type checker reports a reason added to IndexReason without a message here.
+    match reason:
+        case "missing":
+            return "the revision to index does not exist or the caller may not see it"
+        case "not_active":
+            return "only an active revision is indexed"
+        case "already_indexed":
+            return "the revision is already indexed"
+        case _:
+            assert_never(reason)
+
+
+class IndexInputMissingError(StoreError):
+    """A revision cannot be indexed at confirm because embed_cache holds no vector for its passage under the given
+    model. The confirming transaction cannot commit. The caller embeds the passage outside a transaction, puts the
+    vector in the cache and confirms again; running the same confirm again unchanged fails the same way. It is a
+    StoreError, so a caller that also catches StoreError catches this one first; otherwise a missing vector would be
+    handled like a database failure."""
 
 
 class CommitRefusedError(StoreError):
