@@ -17,7 +17,7 @@ import pytest
 from dure_mem.config import EMBED_MAX_REQUEST_TOKENS, EMBED_MIN_SECONDS_LEFT, EmbedSettings, LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import SurrogateError, embed_text_hmac
-from dure_mem.errors import LlmUnavailableError
+from dure_mem.errors import LlmUnavailableError, NoTimeForCallError
 from dure_mem.infra.hash_embedder import HashEmbedder, hash_vector
 from dure_mem.infra.upstage.embedder import SolarEmbedder
 from dure_mem.infra.upstage.llm_client import SolarLlm
@@ -639,10 +639,10 @@ def query_gate() -> Gate:
 
 
 async def query_for(solar: SolarEmbedder, org: str) -> object:
-    """A query embedding for org, or the LlmUnavailableError it failed with."""
+    """A query embedding for org, or the LlmUnavailableError or NoTimeForCallError it failed with."""
     try:
         return await solar.embed_query(org, scope=ScopeRef(org, "team", "t"))
-    except LlmUnavailableError as e:
+    except (LlmUnavailableError, NoTimeForCallError) as e:
         return e
 
 
@@ -780,7 +780,7 @@ async def test_an_embedding_is_sent_only_with_its_minimum_time_left(left: float,
         result = await query_for(solar, "org-1")
     finally:
         REQUEST_DEADLINE.reset(token)
-    assert (len(script.sent), isinstance(result, LlmUnavailableError)) == (int(sent), not sent)
+    assert (len(script.sent), isinstance(result, NoTimeForCallError)) == (int(sent), not sent)
     assert len(r.rows) == int(sent)
 
 

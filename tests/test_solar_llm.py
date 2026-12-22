@@ -17,7 +17,7 @@ import pytest
 from dure_mem.config import CHAT_MIN_SECONDS_LEFT, LlmSettings
 from dure_mem.domain.gates import quote_span
 from dure_mem.domain.models import ScopeRef
-from dure_mem.errors import LlmUnavailableError
+from dure_mem.errors import LlmUnavailableError, NoTimeForCallError
 from dure_mem.infra.upstage import pricing
 from dure_mem.infra.upstage.fake import FakeLlm
 from dure_mem.infra.upstage.llm_client import SolarLlm, read_chat_200
@@ -932,7 +932,7 @@ async def test_a_chat_call_is_sent_only_with_its_minimum_time_left(left: float, 
         result = await judge_for(llm, "org-1")
     finally:
         REQUEST_DEADLINE.reset(token)
-    assert (len(script.sent), isinstance(result, LlmUnavailableError)) == (int(sent), not sent)
+    assert (len(script.sent), isinstance(result, NoTimeForCallError)) == (int(sent), not sent)
     assert len(r.rows) == int(sent)
 
 
@@ -1007,10 +1007,10 @@ def gated(gate: Gate, *, budget: float | None = None, per_org: int = 4, per_key:
 
 
 async def judge_for(llm: SolarLlm, org: str) -> object:
-    """A judge call for org, or the LlmUnavailableError it failed with."""
+    """A judge call for org, or the LlmUnavailableError or NoTimeForCallError it failed with."""
     try:
         return await llm.compare_claim(ExtractedClaimDraft(org, org, ()), EXISTING, scope=ScopeRef(org, "team", "t"))
-    except LlmUnavailableError as e:
+    except (LlmUnavailableError, NoTimeForCallError) as e:
         return e
 
 

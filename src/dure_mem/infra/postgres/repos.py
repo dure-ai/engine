@@ -470,7 +470,8 @@ def _content_lock_key(scope: ScopeRef, content_hmac: bytes) -> str:
 # abandoned record waits for that next request.
 _LEASE_END = sql.SQL("now() + interval '10 minutes'")
 
-# A failure other than invalid_response is retried by the judging retry job; the first try is due a minute later.
+# A failure other than invalid_response is due for a retry a minute later. Nothing retries it yet: the judging retry
+# job comes with #19, and until then the record waits in judging_pending.
 _FIRST_RETRY = sql.SQL("now() + interval '1 minute'")
 
 

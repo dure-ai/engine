@@ -7,10 +7,12 @@ PaidCalls.run takes a request that a client has built and returns what the provi
 3. the price band in force now is read, and the request's estimate is reserved at it (BudgetGuard). The band is read
    only once the slots are held: a call can wait for them across a price change;
 4. the request is sent, with 429 retries (transport.send), and what it came to is settled: the answer or the error,
-   and what it may have cost;
+   and what it may have cost. A 429 is retried only if the wait before the retry still leaves the call its minimum
+   time;
 5. the reservation is charged with that cost, or released when nothing was billed;
 6. the slots are released, then the call's ledger row is written, so a slow ledger holds no slot;
-7. every outcome but an answer raises LlmUnavailableError.
+7. every outcome but an answer raises LlmUnavailableError, except running short of time, which raises
+   NoTimeForCallError: the provider did not fail, and nothing billable was sent.
 
 A cancel (the request's time limit, a client that went away) follows the same rule, and so does an error nobody
 foresaw: while the call waits for a slot, sleeps between 429s, connects or writes its request, nothing can have been
@@ -35,7 +37,7 @@ import anyio
 
 from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
-from dure_mem.errors import LlmFailureReason, LlmUnavailableError, StoreError
+from dure_mem.errors import LlmFailureReason, LlmUnavailableError, NoTimeForCallError, StoreError
 from dure_mem.infra.upstage.budget import BudgetGuard, Reservation
 from dure_mem.infra.upstage.pricing import PriceBand, cost_usd, estimated_usage, price_at
 from dure_mem.infra.upstage.slots import CallSlots
@@ -46,6 +48,7 @@ from dure_mem.infra.upstage.transport import (
     NeverSent,
     Ok,
     Outcome,
+    OutOfTime,
     RateLimited,
     SendProgress,
     SentAndLost,
@@ -209,7 +212,8 @@ class PaidCalls:
 
     async def run[A: Answer](self, request: PaidRequest, read: Callable[[bytes], A | Unreadable]) -> Paid[A]:
         """Sends request and returns its answer, read by read, with its ledger row. Raises LlmUnavailableError for
-        every other outcome, and for too little time left before the request's time limit."""
+        every other outcome, and NoTimeForCallError when the request's time limit leaves the call too little time,
+        before it is sent or before a 429 retry."""
         _refuse_if_short(request.endpoint)
         row: LedgerRow | None = None  # written once the slots are free, whatever ends the call
         try:
@@ -246,7 +250,12 @@ class PaidCalls:
         progress = SendProgress()
         try:
             outcome = await send(
-                partial(self._post, request), progress=progress, read=read, sleep=self._sleep, clock=self._clock
+                partial(self._post, request),
+                progress=progress,
+                read=read,
+                sleep=self._sleep,
+                can_wait=partial(_leaves_time_after, request.endpoint),
+                clock=self._clock,
             )
         except BaseException as interruption:  # noqa: BLE001 - raised again by run, after the row
             return _Failed(interruption, request.estimate if progress.is_out else None)
@@ -280,21 +289,30 @@ class PaidCalls:
         return price_at(self._clock(), prices)
 
 
+def _seconds_left() -> float:
+    """The time left before the request's time limit or the enclosing cancel scope's deadline, whichever ends first;
+    infinite without either."""
+    return min(REQUEST_DEADLINE.get(), anyio.current_effective_deadline()) - anyio.current_time()
+
+
 def _refuse_if_short(endpoint: Endpoint) -> None:
-    """Raises LlmUnavailableError("llm_error") when the request's time limit, or the enclosing cancel scope's, leaves
-    less than the endpoint needs. Without either the deadline is infinite and every call goes ahead."""
-    deadline = min(REQUEST_DEADLINE.get(), anyio.current_effective_deadline())
-    left = max(deadline - anyio.current_time(), 0.0)
+    """Raises NoTimeForCallError when less time is left than the endpoint needs."""
+    left = max(_seconds_left(), 0.0)
     if left >= endpoint.min_seconds_left:
         return
-    # Logged, because the caller only sees llm_error: a time limit set too short would look like a provider outage.
+    # Logged, because a time limit set too short would refuse every call of the endpoint.
     log.warning(
         "%s call not sent: %.1f s left before the request's time limit, under the %s s it needs",
         endpoint.name,
         left,
         endpoint.min_seconds_left,
     )
-    raise LlmUnavailableError("llm_error", f"{left:.1f} s left before the request's time limit")
+    raise NoTimeForCallError(f"{left:.1f} s left before the request's time limit")
+
+
+def _leaves_time_after(endpoint: Endpoint, wait_s: float) -> bool:
+    """Whether a wait of wait_s before a 429 retry would still leave the endpoint the time it needs."""
+    return _seconds_left() - wait_s >= endpoint.min_seconds_left
 
 
 @dataclass(frozen=True)
@@ -308,14 +326,14 @@ class _Answered[A]:
 
 @dataclass(frozen=True)
 class _Failed:
-    """A call that was not answered: the error it ends with (an LlmUnavailableError, or the cancel or error that
-    interrupted it), and what to charge, None when nothing can have been billed."""
+    """A call that was not answered: the error it ends with (an LlmUnavailableError, a NoTimeForCallError, or the
+    cancel or error that interrupted it), and what to charge, None when nothing can have been billed."""
 
     error: BaseException
     billed: TokenUsage | None
 
 
-def _settled[A: Answer](request: PaidRequest, outcome: Outcome[A]) -> _Answered[A] | _Failed:
+def _settled[A: Answer](request: PaidRequest, outcome: Outcome[A]) -> _Answered[A] | _Failed:  # noqa: PLR0911 - one return per outcome
     """What the call came to and what it may have cost, decided here for every outcome. Every outcome but an answer
     is logged, without its body or its error's message: a log line is out of reach of a targeted delete."""
     name = request.endpoint.name
@@ -329,6 +347,9 @@ def _settled[A: Answer](request: PaidRequest, outcome: Outcome[A]) -> _Answered[
         case RateLimited():
             log.warning("%s call still rate limited after %d retries; not charged", name, MAX_RETRIES)
             return _Failed(_llm_error("llm_rate_limited", f"429 after {MAX_RETRIES} retries"), billed=None)
+        case OutOfTime():
+            log.warning("%s call not retried after a 429: the wait would leave too little time; not charged", name)
+            return _Failed(NoTimeForCallError("a 429 retry would leave too little time before the limit"), billed=None)
         case ErrorStatus(status, body):
             log.warning("%s HTTP %d (%d-byte body); not charged", name, status, len(body))
             return _Failed(_llm_error("llm_error", f"HTTP {status}"), billed=None)

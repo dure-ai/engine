@@ -32,7 +32,7 @@ The engine reads these from the environment. An empty variable counts as unset.
 | `DURE_ALLOWED_HOSTS` | unset: only loopback `Host` headers are accepted | The name the proxy forwards as `Host`, for example `mem.example.com`. Lowercase, no scheme and **no port**, comma-separated if there are several: the template forwards nginx's `$host`, which never carries a port, even when clients connect on a port other than 443. Once set, only these are accepted; any other `Host` gets 421. |
 | `DURE_ALLOWED_ORIGINS` | unset | `https://mem.example.com`. Only `https://` origins are accepted. Unlike the host, an origin **keeps a port other than 443** (`https://mem.example.com:8443`), because a browser sends it that way. A request with another `Origin` header gets 403; a request without one, as MCP clients outside a browser send it, is not checked for it. Needs `DURE_ALLOWED_HOSTS`. Left unset while `DURE_ALLOWED_HOSTS` is set, no origin is allowed: any request that carries an `Origin` header gets 403. |
 | `DURE_MAX_REQUEST_BODY_BYTES` | `4194304` (4 MiB) | Keep `client_max_body_size` in the proxy the same. Above it: 413. |
-| `DURE_REQUEST_TIME_LIMIT_S` | `120` | Keep `proxy_read_timeout` in the proxy above it. After it: 504 `{"error": "timeout"}`. |
+| `DURE_REQUEST_TIME_LIMIT_S` | `120` | Keep `proxy_read_timeout` in the proxy above it. After it: 504 `{"error": "timeout"}`. Keep it well above 5: a model call is not started with less than 5 seconds (chat) or 2 seconds (embedding) left before the limit, and `dure-serve` logs a warning at startup for a limit of 5 or less, which would refuse every chat call. |
 
 Neither `DURE_ALLOWED_HOSTS` nor `DURE_ALLOWED_ORIGINS` takes `:*`. The MCP SDK matches an entry ending in `:*`
 only when the header carries a port, so it would refuse the usual portless request; `dure-serve` refuses such a
@@ -50,8 +50,15 @@ loopback address the MCP SDK accepts only loopback `Host` headers, to protect ag
   model call. Each write is shielded, within a limit derived from the pool's settings: the checkout timeout, the
   statement timeout of each statement it runs, and 5 seconds for its commit, so 40 seconds for an audit row and 70
   seconds for a ledger row with the defaults. A slow but healthy write is kept; only one that stalls past all of
-  that is dropped, and the engine logs it. A model call already sent runs on in a worker thread until the provider
-  answers.
+  that is dropped, and the engine logs it.
+- A model call is cancelled with its request. Once its request body has been sent whole, the provider may bill it,
+  so it is charged its reservation, as an estimate, and its ledger row is written; a call cancelled before that,
+  while it waits for a slot, connects or between 429 retries, is not charged.
+- A model call is not started when less than 5 seconds (chat) or 2 seconds (embedding) are left before the limit,
+  and a 429 is not retried when the wait would leave less than that, so the call is not sent with seconds left only
+  to be cut off and charged for no answer. Nothing is sent or charged, and each such refusal is logged.
+  `memory_record` then answers `NOT_ENOUGH_TIME`, which the client may send again: the text is stored, and the same
+  call sent again takes its record over at once.
 - A slow token lookup is cancelled at the limit too. The 504 is sent once its database connection is rolled back,
   or closed, within 5 seconds, and given back to the pool.
 

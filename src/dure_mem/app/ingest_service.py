@@ -21,7 +21,7 @@ from dure_mem.domain.access import WRITE_SCOPE, may_write, own_scope
 from dure_mem.domain.gates import conditions_quoted, quote_span
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef, ScopeType
 from dure_mem.domain.text_norm import content_hmac, fold_whitespace, nfc, quote_norm_hmac
-from dure_mem.errors import DureError, LlmUnavailableError
+from dure_mem.errors import DureError, LlmUnavailableError, NoTimeForCallError
 from dure_mem.ports.audit import ROLE_REFUSAL, SCOPE_REFUSAL, AuditPort, EntryRefusal
 from dure_mem.ports.llm import Condition, ExtractedClaimDraft, LlmPort, Verdict
 from dure_mem.ports.store import Lease, LiveRecord, NewRecord, StorePort
@@ -265,6 +265,8 @@ class IngestService:
         Raises DureError: INVALID_ARGUMENT for an unknown scope type or a text that is blank or too long,
         INSUFFICIENT_SCOPE or PERMISSION_DENIED (both audited) for a scope the caller may not write, and
         SUPPRESSED_CONTENT for a text that was deleted from this scope. A refused call stores nothing.
+        NOT_ENOUGH_TIME when the request has too little time left for the extraction call: the text is stored, its
+        record stays collected with its lease ended, and the same call may be sent again.
         """
         scope = await self._target(caller, scope_type)
         stored = _checked_text(text, external_doc_id)
@@ -283,14 +285,24 @@ class IngestService:
         there. When the request is cancelled (the time limit, a client that went away), the lease the record holds
         ends before the cancel goes on, also when the cancel arrived during the COMMIT that set it, and the record
         stays collected: the next request for the same text takes it over at once, rather than once a lease nobody
-        holds has run out. No LLM call is shielded; only that one write is. Any other failure leaves the record
-        collected until its lease runs out, and its id is logged."""
+        holds has run out. No LLM call is shielded; only that one write is.
+
+        A model call refused for too little time before the request's limit ends the lease the same way: nothing was
+        sent, so the record is not queued for judging, and the caller gets NOT_ENOUGH_TIME, which it may send again.
+        Any other failure leaves the record collected until its lease runs out, and its id is logged."""
         hold = LeaseHold(() if lease is None else (lease,))
         try:
             yield hold
         except anyio.get_cancelled_exc_class():
             await self._release(caller, hold.leases)
             raise
+        except NoTimeForCallError:
+            await self._release(caller, hold.leases)
+            raise DureError(
+                "NOT_ENOUGH_TIME",
+                "the request had too little time left for the model call, so nothing was sent; the text is stored, "
+                "and the same call may be sent again",
+            ) from None
         except Exception as e:
             if hold.leases:
                 # Only the class: the message, or that of an error it was raised from, can repeat the recorded text.
@@ -298,10 +310,11 @@ class IngestService:
             raise
 
     async def _release(self, caller: CallerPrincipal, leases: Sequence[Lease]) -> None:
-        """End the lease a cancelled request's record holds, whichever of leases (newest first) that is: each release
-        compares the lease, so at most one matches, and one another request has taken over since matches none. Never
-        raises, so the cancel stays the error that leaves; when the write fails or runs out of time, the record waits
-        out its lease instead. With no lease, nothing was stored, or its COMMIT did not go through."""
+        """End the lease a stopped request's record holds, whichever of leases (newest first) that is: each release
+        compares the lease, so at most one matches, and one another request has taken over since matches none. A
+        request stops on a cancel, or on a model call refused for too little time. Never raises, so the error the
+        request ends with stays the one that leaves; when the write fails or runs out of time, the record waits out its
+        lease instead. With no lease, nothing was stored, or its COMMIT did not go through."""
         if not leases:
             return
         record_id = leases[0].record_id
@@ -313,13 +326,13 @@ class IngestService:
                         held = await uow.records.release(lease)
                         if held:
                             break
-            except Exception as e:  # noqa: BLE001 - the cancel must leave, whatever the write raised
-                logger.error("%s could not release cancelled record %d: %s", TOOL, record_id, type(e).__name__)
+            except Exception as e:  # noqa: BLE001 - the request's own error must leave, whatever the write raised
+                logger.error("%s could not release stopped record %d: %s", TOOL, record_id, type(e).__name__)
                 return
         if bound.cancelled_caught:
-            logger.warning("%s ran out of time releasing cancelled record %d", TOOL, record_id)
+            logger.warning("%s ran out of time releasing stopped record %d", TOOL, record_id)
         elif not held:
-            logger.info("%s left cancelled record %d to the request that took it over", TOOL, record_id)
+            logger.info("%s left stopped record %d to the request that took it over", TOOL, record_id)
 
     async def _claim(self, caller: CallerPrincipal, record: NewRecord, hold: LeaseHold) -> Lease | RecordOutcome:
         """Under the content lock: refuse a deleted text, answer for a text that a live record holds, and otherwise

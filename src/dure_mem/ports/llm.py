@@ -92,7 +92,8 @@ class Comparison:
 class LlmPort(Protocol):
     """Extracts candidates and judges them against current knowledge.
 
-    Every failure raises LlmUnavailableError, which sends the record to judging_pending.
+    Every failure raises LlmUnavailableError, which sends the record to judging_pending. A call refused because the
+    request's time limit leaves it too little time raises NoTimeForCallError instead: nothing was sent.
     Call it outside any database write transaction: a call can wait on the network for a long time.
     Whether to call the judge at all is the pipeline's decision; with no existing knowledge it can only answer new.
     """

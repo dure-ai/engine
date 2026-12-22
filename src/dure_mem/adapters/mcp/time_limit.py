@@ -11,7 +11,7 @@ At the limit the work is cancelled where it can be, and the caller gets 504:
   written: that write is shielded, within a bound of its own (session.write_bound_s).
 - The tool runs outside the request's cancel scope, so it learns the limit from ports.deadline.REQUEST_DEADLINE,
   which this middleware sets and the tool's task inherits. A model call with too little time left before it is not
-  sent at all. One cut off before its request is written whole is not charged; one cut off after it is charged its
+  sent at all, nor retried after a 429, and memory_record answers NOT_ENOUGH_TIME with its record's lease ended. One cut off before its request is written whole is not charged; one cut off after it is charged its
   reservation and its ledger row is written (infra/upstage/paid_call.py).
 - The bearer check runs inside the request, on the event loop, so a slow token lookup is cancelled at the limit, and
   the 504 is sent once its connection is rolled back, or closed, within session.SETTLE_S, and given back to the pool.

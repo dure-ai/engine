@@ -15,7 +15,7 @@ import logging
 import re
 import socket
 import threading
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Coroutine, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -27,7 +27,7 @@ from anyio import wait_all_tasks_blocked
 
 from dure_mem.config import EmbedSettings, LlmSettings
 from dure_mem.domain.models import ScopeRef
-from dure_mem.errors import LlmUnavailableError, LockTimeoutError
+from dure_mem.errors import LlmUnavailableError, LockTimeoutError, NoTimeForCallError
 from dure_mem.infra.upstage.embedder import SolarEmbedder
 from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.paid_call import Endpoint, Paid, PaidCalls, PaidRequest, paid_request
@@ -461,10 +461,9 @@ async def test_a_call_with_too_little_time_left_fails_before_taking_a_slot_and_s
     script = Script(ANSWER)
     r = rig(script, now=NOW)
 
-    with caplog.at_level(logging.WARNING), anyio.fail_after(1), pytest.raises(LlmUnavailableError) as e:
+    with caplog.at_level(logging.WARNING), anyio.fail_after(1), pytest.raises(NoTimeForCallError) as e:
         await r.calls.run(request(endpoint(min_seconds_left=5.0)), read)
 
-    assert e.value.reason == "llm_error"
     assert "before the request's time limit" in str(e.value)
     assert script.sent == []
     assert_nothing_spent(r)
@@ -479,7 +478,7 @@ async def test_the_request_deadline_the_http_entry_sets_is_honoured_without_a_ca
     r = rig(script, now=NOW)
     token = REQUEST_DEADLINE.set(anyio.current_time() + 1)
     try:
-        with pytest.raises(LlmUnavailableError):
+        with pytest.raises(NoTimeForCallError):
             await r.calls.run(request(endpoint(min_seconds_left=5.0)), read)
     finally:
         REQUEST_DEADLINE.reset(token)
@@ -488,8 +487,8 @@ async def test_the_request_deadline_the_http_entry_sets_is_honoured_without_a_ca
 
 
 async def test_a_call_with_too_little_time_left_does_not_wait_for_a_slot():
-    """It fails at once as an LLM failure, instead of queueing behind the calls that hold the slots until its time
-    limit cancels it."""
+    """It is refused at once, instead of queueing behind the calls that hold the slots until its time limit cancels
+    it."""
     gate = Gate(lambda body: "org-1", lambda body: ANSWER)
     r = rig(gate, now=NOW, per_key=1)
     failed: list[BaseException] = []
@@ -498,7 +497,7 @@ async def test_a_call_with_too_little_time_left_does_not_wait_for_a_slot():
         with anyio.move_on_after(1):
             try:
                 await r.calls.run(request(endpoint(min_seconds_left=5.0), org="org-2"), read)
-            except LlmUnavailableError as e:
+            except NoTimeForCallError as e:
                 failed.append(e)
 
     async with anyio.create_task_group() as tg:
@@ -507,7 +506,7 @@ async def test_a_call_with_too_little_time_left_does_not_wait_for_a_slot():
         await short()
         gate.release.set()
 
-    assert [type(e) for e in failed] == [LlmUnavailableError]
+    assert [type(e) for e in failed] == [NoTimeForCallError]
 
 
 async def test_a_call_with_enough_time_left_is_sent():
@@ -533,7 +532,7 @@ async def test_a_call_that_runs_short_while_waiting_for_its_slot_does_not_send()
     gate = Gate(lambda body: "org-1", lambda body: ANSWER)
     r = rig(gate, now=NOW, per_key=1)
     at = endpoint(min_seconds_left=5.0)
-    refused: list[str] = []
+    refused: list[BaseException] = []
 
     async with anyio.create_task_group() as tg:
         tg.start_soon(r.calls.run, request(at), read)
@@ -543,8 +542,8 @@ async def test_a_call_that_runs_short_while_waiting_for_its_slot_does_not_send()
             async def second() -> None:
                 try:
                     await r.calls.run(request(at, org="org-2"), read)
-                except LlmUnavailableError as e:
-                    refused.append(e.reason)
+                except NoTimeForCallError as e:
+                    refused.append(e)
 
             async with anyio.create_task_group() as inner:
                 inner.start_soon(second)
@@ -552,10 +551,75 @@ async def test_a_call_that_runs_short_while_waiting_for_its_slot_does_not_send()
                 limit.deadline = anyio.current_time() + 2  # under the 5 s it needs
                 gate.release.set()
 
-    assert refused == ["llm_error"]
+    assert [type(e) for e in refused] == [NoTimeForCallError]
     assert gate.peak_total == 1
     assert len(r.rows) == 1  # the first call only
     assert await answered(r)  # the refused call gave its key slot back
+
+
+def retry_in(seconds: int) -> HttpResponse:
+    """A 429 whose retry header names a time seconds after the rig's clock."""
+    return HttpResponse(429, {"x-upstage-ratelimit-retry-after-tokens": str(int(NOW.timestamp()) + seconds)}, b"{}")
+
+
+def sleeping_moves_the_deadline() -> Callable[[float], Coroutine[object, object, None]]:
+    """A sleep that returns at once and moves REQUEST_DEADLINE nearer by what it slept, as time passing would."""
+
+    async def sleep(seconds: float) -> None:
+        REQUEST_DEADLINE.set(REQUEST_DEADLINE.get() - seconds)
+
+    return sleep
+
+
+@pytest.mark.parametrize(
+    ("left", "steps", "posts"),
+    [
+        (20.0, [retry_in(16), ANSWER], 1),  # 16 s would leave 4 s, under the 5 s it needs
+        (70.0, [retry_in(60), retry_in(8), ANSWER], 2),  # 60 s leaves 10 s; then 8 s would leave 2 s
+    ],
+    ids=["first-retry", "second-retry"],
+)
+async def test_a_429_is_not_retried_when_its_wait_would_leave_too_little_time(
+    left: float, steps: list[HttpResponse], posts: int
+):
+    """Retried late, the call would be sent with seconds left, cut off at the limit and charged its whole reservation
+    for no answer. It ends as a time refusal: every request sent was answered 429, so nothing is charged."""
+    script = Script(*steps)
+    r = rig(script, now=NOW, sleep=sleeping_moves_the_deadline())
+    token = REQUEST_DEADLINE.set(anyio.current_time() + left)
+    try:
+        with pytest.raises(NoTimeForCallError):
+            await r.calls.run(request(endpoint(min_seconds_left=5.0)), read)
+    finally:
+        REQUEST_DEADLINE.reset(token)
+
+    assert len(script.sent) == posts
+    assert_nothing_spent(r)
+
+
+async def test_a_429_whose_wait_leaves_enough_time_is_retried():
+    script = Script(retry_in(10), ANSWER)
+    r = rig(script, now=NOW, sleep=sleeping_moves_the_deadline())
+    token = REQUEST_DEADLINE.set(anyio.current_time() + 20)
+    try:
+        _ = await r.calls.run(request(endpoint(min_seconds_left=5.0)), read)
+    finally:
+        REQUEST_DEADLINE.reset(token)
+
+    assert len(script.sent) == 2
+    assert r.rows == [row_of(FIVE_EACH, FIVE_EACH_USD)]
+
+
+async def test_a_429_not_retried_for_time_is_logged_once(caplog: pytest.LogCaptureFixture):
+    r = rig(Script(retry_in(16)), now=NOW)
+    token = REQUEST_DEADLINE.set(anyio.current_time() + 20)
+    try:
+        with caplog.at_level(logging.WARNING), pytest.raises(NoTimeForCallError):
+            await r.calls.run(request(endpoint(min_seconds_left=5.0)), read)
+    finally:
+        REQUEST_DEADLINE.reset(token)
+
+    assert step_log(caplog) == ["Test call not retried after a 429: the wait would leave too little time; not charged"]
 
 
 # Slots are free again after a call that did not answer

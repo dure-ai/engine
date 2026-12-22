@@ -16,7 +16,7 @@ from dure_mem.adapters.mcp.entry import READ, TOOL_RULES, DureMCPServer
 from dure_mem.adapters.mcp.server import create_app
 from dure_mem.config import ServerSettings
 from dure_mem.domain.models import ScopeRef
-from dure_mem.errors import LlmUnavailableError
+from dure_mem.errors import LlmUnavailableError, NoTimeForCallError
 from dure_mem.infra.upstage.paid_call import Endpoint, PaidCalls, PaidRequest, paid_request
 from dure_mem.infra.upstage.pricing import PriceBand
 from dure_mem.infra.upstage.transport import HttpResponse, Unreadable
@@ -60,6 +60,8 @@ async def outcome(calls: PaidCalls, req: PaidRequest) -> str:
         _ = await calls.run(req, read)
     except LlmUnavailableError as e:
         return e.reason
+    except NoTimeForCallError:
+        return "no time"
     return "answered"
 
 
@@ -86,7 +88,7 @@ def test_a_tools_call_with_too_little_time_before_the_request_limit_is_refused_b
     async def paid(ctx: Context) -> dict[str, object]:
         return {"outcome": await outcome(calls, request(10.0, "org-1"))}
 
-    assert tool_result(world, mcp, limit_s=6.0) == {"outcome": "llm_error"}
+    assert tool_result(world, mcp, limit_s=6.0) == {"outcome": "no time"}
     assert script.sent == []
 
 
@@ -126,5 +128,24 @@ def test_a_tools_call_queued_until_too_close_to_the_request_limit_is_not_sent(wo
             gate.release.set()
         return outcomes
 
-    assert tool_result(world, mcp, limit_s=8.0) == {"first": "answered", "second": "llm_error"}
+    assert tool_result(world, mcp, limit_s=8.0) == {"first": "answered", "second": "no time"}
     assert gate.peak_total == 1
+
+
+def test_a_tools_call_is_not_retried_after_a_429_when_the_wait_would_run_too_close_to_the_request_limit(
+    world: World,
+) -> None:
+    """With an 8 s limit and a 5 s minimum, a 429 asking for 5 s would leave 3 s, so the call ends unretried and
+    uncharged instead of being sent with seconds left and cut off at the limit."""
+    retry_in_5 = HttpResponse(429, {"x-upstage-ratelimit-retry-after-tokens": str(int(NOW.timestamp()) + 5)}, b"{}")
+    script = Script(retry_in_5, ANSWER)
+    r = rig(script, now=NOW)
+    mcp = mcp_with_tool()
+
+    @mcp.tool()
+    async def paid(ctx: Context) -> dict[str, object]:
+        return {"outcome": await outcome(r.calls, request(5.0, "org-1"))}
+
+    assert tool_result(world, mcp, limit_s=8.0) == {"outcome": "no time"}
+    assert len(script.sent) == 1
+    assert (r.rows, r.sleeps, r.budget.spent_usd) == ([], [], 0.0)

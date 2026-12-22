@@ -158,6 +158,12 @@ class RateLimited:
 
 
 @dataclass(frozen=True)
+class OutOfTime:
+    """A 429 whose retry wait would leave less time than the call needs before its request's time limit, so it was not
+    retried. Every request sent was answered 429, which is not billed."""
+
+
+@dataclass(frozen=True)
 class ErrorStatus:
     """A status other than 200 and 429. The provider does not bill these."""
 
@@ -179,9 +185,9 @@ class Unreadable:
     problem: str
 
 
-# T is what the endpoint's reader makes of a readable 200. The answer is wrapped, so a match over the six classes is
+# T is what the endpoint's reader makes of a readable 200. The answer is wrapped, so a match over the classes is
 # exhaustive and a new outcome class cannot pass for an answer.
-type Outcome[T] = NeverSent | SentAndLost | RateLimited | ErrorStatus | Unreadable | Ok[T]
+type Outcome[T] = NeverSent | SentAndLost | RateLimited | OutOfTime | ErrorStatus | Unreadable | Ok[T]
 
 # What the transport raises for a failure that left no response: httpx2's documented bases. StreamError and InvalidURL
 # are not RequestErrors.
@@ -190,6 +196,8 @@ TRANSPORT_FAILURES = (httpx2.RequestError, httpx2.StreamError, httpx2.InvalidURL
 # One POST of the request, given the hook to call once its body is written whole.
 type Post = Callable[[Callable[[], None]], Awaitable[HttpResponse]]
 type Sleep = Callable[[float], Awaitable[None]]
+# Whether a wait of this many seconds would still leave the call the time it needs before its request's time limit.
+type CanWait = Callable[[float], bool]
 
 
 class SendProgress:
@@ -210,21 +218,25 @@ class SendProgress:
         self._out = False
 
 
-async def send[T](
+async def send[T](  # noqa: PLR0913 - each is a different collaborator of one send
     post: Post,
     *,
     progress: SendProgress,
     read: Callable[[bytes], T | Unreadable],
     sleep: Sleep,
+    can_wait: CanWait,
     clock: Callable[[], datetime],
 ) -> Outcome[T]:
     """Sends a request with post, retrying a 429 up to MAX_RETRIES times, and says what it came to. read turns the
     body of a 200 into the endpoint's answer, or Unreadable. progress follows the request in flight, so a caller
-    that is cancelled meanwhile can tell whether it may have been billed."""
+    that is cancelled meanwhile can tell whether it may have been billed. A 429 is retried only while can_wait says
+    the wait before the retry still leaves the call its time; otherwise the send ends as OutOfTime."""
     try:
-        resp = await _post_until_not_limited(post, progress, sleep, clock)
+        resp = await _post_until_not_limited(post, progress, sleep, can_wait, clock)
     except TRANSPORT_FAILURES as e:
         return SentAndLost(e) if progress.is_out else NeverSent(e)
+    if resp is None:
+        return OutOfTime()
     match resp.status:
         case HTTPStatus.OK:
             return _read_or_unreadable(read, resp.body)
@@ -235,14 +247,18 @@ async def send[T](
 
 
 async def _post_until_not_limited(
-    post: Post, progress: SendProgress, sleep: Sleep, clock: Callable[[], datetime]
-) -> HttpResponse:
-    """The first response that is not a 429, or the last 429 once MAX_RETRIES retries have run out."""
+    post: Post, progress: SendProgress, sleep: Sleep, can_wait: CanWait, clock: Callable[[], datetime]
+) -> HttpResponse | None:
+    """The first response that is not a 429, or the last 429 once MAX_RETRIES retries have run out; None when a 429's
+    wait would leave the call too little time, so it is not retried."""
     resp = await _post_once(post, progress)
     for attempt in range(MAX_RETRIES):
         if resp.status != HTTPStatus.TOO_MANY_REQUESTS:
             break
-        await sleep(backoff_seconds(resp.headers, attempt, clock()))
+        wait = backoff_seconds(resp.headers, attempt, clock())
+        if not can_wait(wait):
+            return None
+        await sleep(wait)
         resp = await _post_once(post, progress)
     return resp
 

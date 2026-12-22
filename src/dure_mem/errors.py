@@ -88,6 +88,16 @@ class LlmUnavailableError(Exception):
         self.reason: LlmFailureReason = reason
 
 
+class NoTimeForCallError(Exception):
+    """A model call was not made, or not retried after a 429, because the request's time limit leaves less time than
+    the call needs. Nothing billable was sent and nothing is charged.
+
+    Not an LlmUnavailableError: the provider did not fail, the request ran short. The pipeline does not queue the record
+    for judging; it ends the record's lease, as for a cancelled request, so the same text sent again takes it over at
+    once, and the caller is told NOT_ENOUGH_TIME.
+    """
+
+
 # ---- Store failures: retryable or a server error, decided by store_failure_error at each request boundary.
 
 
@@ -197,6 +207,7 @@ ErrorCode = Literal[
     "DELETE_FAILED",
     "LOCK_TIMEOUT",
     "STORE_UNAVAILABLE",
+    "NOT_ENOUGH_TIME",
 ]
 
 # A caller may try again for these. STALE_CHANGE_SET is retried against details.new_change_set_id, which makes it
@@ -210,6 +221,7 @@ RETRYABLE: frozenset[ErrorCode] = frozenset(
         "DELETE_FAILED",
         "LOCK_TIMEOUT",
         "STORE_UNAVAILABLE",
+        "NOT_ENOUGH_TIME",
     }
 )
 

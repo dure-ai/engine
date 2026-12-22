@@ -48,7 +48,8 @@ class EmbedderPort(Protocol):
     hashes. Two mistakes of the caller raise before any call: SurrogateError for a text with an unpaired surrogate, and
     TypeError for one str passed as texts. Bad settings are refused when the implementation is built. Every other
     failure of a call, whatever the provider answers, raises LlmUnavailableError, the same error as the LLM port, so
-    the pipeline sends the record to judging_pending in one place. Call it outside any database write transaction: a
+    the pipeline sends the record to judging_pending in one place; a call refused for too little time before the
+    request's limit raises NoTimeForCallError, as on the LLM port. Call it outside any database write transaction: a
     call can wait on the network for a long time.
     """
 

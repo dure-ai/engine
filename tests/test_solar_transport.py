@@ -92,6 +92,7 @@ async def test_a_reader_that_raises_gives_an_unreadable_answer_and_logs_where(
             progress=SendProgress(),
             read=reader,
             sleep=no_sleep,
+            can_wait=lambda seconds: True,
             clock=lambda: datetime(2026, 12, 20, tzinfo=UTC),
         )
 
