@@ -2,6 +2,7 @@
 
 import logging
 import math
+import threading
 import time
 import traceback
 from collections.abc import Callable
@@ -10,7 +11,7 @@ from dataclasses import replace
 import psycopg
 import pytest
 from psycopg import conninfo
-from psycopg_pool import PoolTimeout
+from psycopg_pool import ConnectionPool, PoolTimeout
 
 from dure_mem.config import DbSettings, DbUrl, OperatorSettings, PoolSettings
 from dure_mem.errors import DbConnectError, LockTimeoutError, StoreUnavailableError
@@ -325,3 +326,33 @@ def test_a_test_pool_checkout_waits_its_own_checkout_timeout(fresh_db: DbUnderTe
 def test_open_pool_refuses_an_open_wait_that_is_not_a_finite_number_above_0(open_wait_s: float) -> None:
     with pytest.raises(ValueError, match="open_wait_s"):
         _ = open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=0.2), open_wait_s=open_wait_s)
+
+
+def _threads_started_since(before: set[threading.Thread]) -> list[str]:
+    return [thread.name for thread in threading.enumerate() if thread not in before]
+
+
+def test_an_open_past_the_platform_wait_limit_leaves_no_pool_thread_running() -> None:
+    # threading's waits refuse a timeout above TIMEOUT_MAX with OverflowError, so the open fails with that.
+    before = set(threading.enumerate())
+    with pytest.raises(OverflowError) as caught:
+        _ = open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=threading.TIMEOUT_MAX + 1))
+
+    # caught keeps the traceback, and with it the pool, so a pool left open would still run its threads here.
+    assert caught.value.__traceback__ is not None
+    assert _threads_started_since(before) == []
+
+
+def test_an_interrupted_open_leaves_no_pool_thread_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The open starts the pool's threads and then waits, so an interrupt raised by the wait, as Ctrl-C would
+    # raise it, finds them running. Raising it from the wait leaves the process's signal handlers and timers alone.
+    def interrupted_wait(_pool: object, timeout: float = 30.0) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ConnectionPool, "wait", interrupted_wait)
+    before = set(threading.enumerate())
+    with pytest.raises(KeyboardInterrupt) as caught:
+        _ = open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=5.0))
+
+    assert caught.value.__traceback__ is not None
+    assert _threads_started_since(before) == []
