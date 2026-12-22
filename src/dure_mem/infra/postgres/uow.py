@@ -4,11 +4,13 @@ import logging
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Literal, get_args
 
 import psycopg
 from psycopg import sql
 
+from dure_mem.domain.access import Admission
 from dure_mem.domain.models import CallerPrincipal, InternalCapability
 from dure_mem.errors import StoreAccessError, StoreError
 from dure_mem.infra.postgres.connection_type import Connection
@@ -37,33 +39,30 @@ LocalSetting = Literal["hnsw.iterative_scan"]
 _START_ATTEMPTS = 2
 
 
+@dataclass(frozen=True)
+class _Setting:
+    value: str
+
+
 class PgUnitOfWork:
     """What a caller may do inside one transaction. Ending the transaction is not one of them: the store
     commits or rolls back when the block ends."""
 
-    def __init__(self, session: Session, *, internal_capability: InternalCapability | None = None) -> None:
+    def __init__(self, session: Session, admission: Admission) -> None:
         self._session: Session = session
-        self._internal_capability: InternalCapability | None = internal_capability
-        self._releases: PgReleases = PgReleases(session)
-        self._knowledge: PgKnowledge = PgKnowledge(session)
-        self._audit: PgAuditLog = PgAuditLog(session)
-        self._records: PgRecords = PgRecords(session)
-        self._suppressions: PgSuppressions = PgSuppressions(session)
-        self._embed_cache: PgEmbedCache = PgEmbedCache(session)
-        self._revision_index: PgRevisionIndex = PgRevisionIndex(session)
-        self._revision_search: PgRevisionSearch = PgRevisionSearch(session)
+        self._admission: Admission = admission
+        self._releases: PgReleases = PgReleases(session, admission)
+        self._knowledge: PgKnowledge = PgKnowledge(session, admission)
+        self._audit: PgAuditLog = PgAuditLog(session, admission)
+        self._records: PgRecords = PgRecords(session, admission)
+        self._suppressions: PgSuppressions = PgSuppressions(session, admission)
+        self._embed_cache: PgEmbedCache = PgEmbedCache(session, admission)
+        self._revision_index: PgRevisionIndex = PgRevisionIndex(session, admission)
+        self._revision_search: PgRevisionSearch = PgRevisionSearch(session, admission)
 
     @property
-    def caller(self) -> CallerPrincipal:
-        return self._session.caller
-
-    @property
-    def admin_review(self) -> bool:
-        return self._session.admin_review
-
-    @property
-    def internal_capability(self) -> InternalCapability | None:
-        return self._internal_capability
+    def admission(self) -> Admission:
+        return self._admission
 
     @property
     def releases(self) -> PgReleases:
@@ -105,33 +104,21 @@ class PgUnitOfWork:
         with self._session.guarded():
             if name not in get_args(LocalSetting):
                 raise ValueError(f"{name!r} is not a setting the store sets per request")
-            rows = self._session.fetch(
-                sql.SQL("SELECT set_config(%(name)s, %(value)s, true) AS value"), {"name": name, "value": value}
+            [setting] = self._session.rows(
+                sql.SQL("SELECT set_config(%(name)s, %(value)s, true) AS value"),
+                {"name": name, "value": value},
+                _Setting,
             )
-            return rows[0]["value"]
+            return setting.value
 
 
-def _admit(caller: CallerPrincipal, admin_review: bool, internal_capability: InternalCapability | None) -> None:
-    # The type checker already requires a CallerPrincipal; this stops a None or a look-alike at runtime.
-    if not isinstance(caller, CallerPrincipal):  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise StoreAccessError(  # pyright: ignore[reportUnreachable]
-            "a unit of work needs an authenticated CallerPrincipal"
-        )
-    # An untyped caller could pass tool input such as "false" or 1 straight through; only the bool True counts.
-    if not isinstance(admin_review, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise StoreAccessError(  # pyright: ignore[reportUnreachable]
-            f"admin_review must be a bool, got {type(admin_review).__name__}"
-        )
-    if admin_review is True and caller.role != "admin":
-        raise StoreAccessError("admin review needs the admin role")
-    if internal_capability is None:
-        return
-    if not isinstance(internal_capability, InternalCapability):  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise StoreAccessError(  # pyright: ignore[reportUnreachable]
-            "the internal capability must be an InternalCapability"
-        )
-    if internal_capability.org_id != caller.org_id:
-        raise StoreAccessError("the internal capability is for another org")
+def _admit(
+    caller: CallerPrincipal, admin_review: bool, internal_capability: InternalCapability | None = None
+) -> Admission:
+    try:
+        return Admission(caller, admin_review, internal_capability)
+    except ValueError as e:
+        raise StoreAccessError(str(e)) from e
 
 
 class PgStore:
@@ -158,8 +145,8 @@ class PgStore:
         admin_review: bool = False,
         internal_capability: InternalCapability | None = None,
     ) -> Generator[PgUnitOfWork]:
-        _admit(caller, admin_review, internal_capability)
-        with self._transaction(caller, admin_review, writing=True, internal_capability=internal_capability) as uow:
+        admission = _admit(caller, admin_review, internal_capability)
+        with self._transaction(admission, writing=True) as uow:
             yield uow
         self._write_committed()
 
@@ -168,8 +155,8 @@ class PgStore:
         """One read-only transaction, run once. A connection lost inside it raises a ConnectionLostError, retryable
         unless the server ended the session for sitting idle in the transaction; read is the one that runs the block
         again."""
-        _admit(caller, admin_review, None)
-        with self._transaction(caller, admin_review, writing=False) as uow:
+        admission = _admit(caller, admin_review)
+        with self._transaction(admission, writing=False) as uow:
             yield uow
 
     def read[T](self, caller: CallerPrincipal, block: Callable[[PgUnitOfWork], T], *, admin_review: bool = False) -> T:
@@ -195,25 +182,13 @@ class PgStore:
                 runs += 1
 
     @contextmanager
-    def _transaction(
-        self,
-        caller: CallerPrincipal,
-        admin_review: bool,
-        *,
-        writing: bool,
-        internal_capability: InternalCapability | None = None,
-    ) -> Generator[PgUnitOfWork]:
+    def _transaction(self, admission: Admission, *, writing: bool) -> Generator[PgUnitOfWork]:
         with self._connection(writing) as conn:
             session = Session(
-                conn,
-                caller,
-                admin_review=admin_review,
-                writing=writing,
-                deadline=self._clock() + self._transaction_timeout_s,
-                clock=self._clock,
+                conn, writing=writing, deadline=self._clock() + self._transaction_timeout_s, clock=self._clock
             )
             try:
-                yield PgUnitOfWork(session, internal_capability=internal_capability)
+                yield PgUnitOfWork(session, admission)
             except BaseException:
                 session.abort()
                 raise

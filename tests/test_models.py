@@ -119,6 +119,11 @@ def test_caller_principal_lists_every_problem() -> None:
     )
 
 
+
+@pytest.mark.parametrize(("role", "expected"), [("admin", True), ("reviewer", False), ("member", False)])
+def test_is_admin_holds_only_for_the_admin_role(role: str, expected: bool) -> None:
+    assert _caller_with(role=role).is_admin is expected
+
 @pytest.mark.parametrize(
     ("scope_type", "owner_id"),
     [("org", "*"), ("team", "t1"), ("personal", "p1")],

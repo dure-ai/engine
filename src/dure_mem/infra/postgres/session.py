@@ -6,14 +6,12 @@ Every psycopg and psycopg_pool error raised inside the store's transactions leav
 import logging
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
-from typing import Any
 
 import psycopg
 from psycopg import sql
-from psycopg.rows import dict_row
+from psycopg.rows import class_row
 from psycopg_pool import PoolClosed, PoolTimeout
 
-from dure_mem.domain.models import CallerPrincipal
 from dure_mem.errors import (
     CommitRefusedError,
     ConnectionLostError,
@@ -26,8 +24,6 @@ from dure_mem.infra.postgres.connection_type import Connection
 logger = logging.getLogger(__name__)
 
 Query = sql.SQL | sql.Composed
-# A row read by column name. psycopg types the values Any; the repository that names a column knows its type.
-type Row = dict[str, Any]  # pyright: ignore[reportExplicitAny]
 
 _ENDED = "this unit of work has ended; open a new transaction"
 
@@ -69,36 +65,16 @@ def _rollback(conn: Connection) -> None:
 
 
 class Session:
-    """One transaction's connection, its caller, its deadline and the first failure seen in it. It decides
-    whether a statement may still start and whether the transaction may commit, and after commit or rollback
-    it refuses any further use."""
+    """One transaction's connection, its deadline and the first failure seen in it. It decides whether a statement
+    may still start and whether the transaction may commit, and after commit or rollback it refuses any further
+    use. What the transaction may see is not its concern: the unit of work holds that."""
 
-    # Everything after caller is keyword-only and set once per transaction by PgStore.
-    def __init__(  # noqa: PLR0913
-        self,
-        conn: Connection,
-        caller: CallerPrincipal,
-        *,
-        admin_review: bool,
-        writing: bool,
-        deadline: float,
-        clock: Callable[[], float],
-    ) -> None:
+    def __init__(self, conn: Connection, *, writing: bool, deadline: float, clock: Callable[[], float]) -> None:
         self._conn: Connection | None = conn
-        self._caller: CallerPrincipal = caller
-        self._admin_review: bool = admin_review
         self._writing: bool = writing
         self._deadline: float = deadline
         self._clock: Callable[[], float] = clock
         self._failure: BaseException | None = None
-
-    @property
-    def caller(self) -> CallerPrincipal:
-        return self._caller
-
-    @property
-    def admin_review(self) -> bool:
-        return self._admin_review
 
     def _open_conn(self) -> Connection:
         if self._conn is None:
@@ -125,15 +101,25 @@ class Session:
         if self._failure is None:
             self._failure = failure
 
-    def fetch(self, query: Query, params: Mapping[str, object]) -> list[Row]:
-        """Run one statement and return its rows by name, guarded like a repository call. No statement starts
-        after the deadline, so a block of short statements cannot hold its locks without limit."""
+    def rows[R](self, query: Query, params: Mapping[str, object], row: type[R]) -> list[R]:
+        """Run one statement and return its rows as row values, built by column name: a column that row does not
+        take fails here, guarded like a repository call. No statement starts after the deadline, so a block of short
+        statements cannot hold its locks without limit."""
+        with self.guarded(), self._statement().cursor(row_factory=class_row(row)) as cur:
+            _ = cur.execute(query, params)
+            return cur.fetchall()
+
+    def run(self, query: Query, params: Mapping[str, object]) -> None:
+        """Run one statement whose rows, if any, are not read; guarded and bounded like rows."""
         with self.guarded():
-            if self._clock() > self._deadline:
-                raise StoreError("the transaction ran past transaction_timeout; it is rolled back when its block ends")
-            with self._open_conn().cursor(row_factory=dict_row) as cur:
-                _ = cur.execute(query, params)
-                return cur.fetchall() if cur.description is not None else []
+            _ = self._statement().execute(query, params)
+
+    def _statement(self) -> Connection:
+        """The connection for the next statement, once the deadline allows one more."""
+        conn = self._open_conn()
+        if self._clock() > self._deadline:
+            raise StoreError("the transaction ran past transaction_timeout; it is rolled back when its block ends")
+        return conn
 
     def commit(self) -> None:
         """Commit and end the session. When a failure was seen, roll back instead and raise

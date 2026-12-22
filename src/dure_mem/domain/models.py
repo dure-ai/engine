@@ -90,6 +90,10 @@ class CallerPrincipal:
             problems.append("scopes must be a frozenset of known scopes")
         _raise_if_any("caller principal", problems)
 
+    @property
+    def is_admin(self) -> bool:
+        return self.role == "admin"
+
 
 @dataclass(frozen=True)
 class InternalCapability:

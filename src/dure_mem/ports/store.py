@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol
 
+from dure_mem.domain.access import Admission
 from dure_mem.domain.models import (
     CallerPrincipal,
     InternalCapability,
@@ -214,7 +215,11 @@ class UnitOfWork(Protocol):
     """
 
     @property
-    def caller(self) -> CallerPrincipal: ...
+    def admission(self) -> Admission:
+        """The caller and what this transaction may see. admin_review is True only when the entry granted admin
+        review for this request; it widens visibility to the caller's whole org. It is a checked call argument,
+        never a database setting."""
+        ...
 
     @property
     def releases(self) -> ReleaseReader: ...
@@ -236,12 +241,6 @@ class UnitOfWork(Protocol):
 
     @property
     def revision_search(self) -> RevisionSearch: ...
-
-    @property
-    def admin_review(self) -> bool:
-        """True only when the entry granted admin review for this request; it widens visibility to the
-        caller's whole org. It is a checked call argument, never a database setting."""
-        ...
 
     def commit_release_lock(self) -> int:
         """Lock the caller's org release pointer with SELECT ... FOR UPDATE until the transaction ends, and

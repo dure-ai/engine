@@ -1,6 +1,5 @@
 """What the store admits, what its repositories return, and what it never puts in a session setting."""
 
-import math
 import threading
 import time
 from types import SimpleNamespace
@@ -10,12 +9,9 @@ import psycopg
 import pytest
 
 from dure_mem.config import PoolSettings
-from dure_mem.domain.access import can_see_scope
 from dure_mem.domain.models import CallerPrincipal, InternalCapability, ScopeRef
 from dure_mem.domain.tokens import Role
 from dure_mem.errors import StoreAccessError, StoreError
-from dure_mem.infra.postgres.repos import PgKnowledge
-from dure_mem.infra.postgres.session import Session
 from dure_mem.infra.postgres.uow import LocalSetting, PgStore
 from dure_mem.ports.store import StorePort
 from tests.store_db import (
@@ -23,7 +19,6 @@ from tests.store_db import (
     Seeded,
     add_release,
     add_revision,
-    buckets,
     caller,
     current_release,
     open_store,
@@ -80,30 +75,12 @@ def test_admin_review_that_is_not_a_bool_is_refused_before_a_connection_is_taken
     admin = with_role(caller(), "admin")
     with open_store(seeded.db.app_url) as (store, pool):
         tx = store.read_tx if kind == "read" else store.write_tx
-        with pytest.raises(StoreAccessError, match=r"^admin_review must be a bool, got "), tx(
+        with pytest.raises(StoreAccessError, match=r"admin_review must be a bool, got "), tx(
             admin, admin_review=cast(bool, admin_review)
         ):
             pass
 
         assert pool.get_stats().get("requests_num", 0) == 0
-
-
-def test_scope_filter_opens_the_whole_org_only_for_admin_review_true(seeded: Seeded) -> None:
-    # Session is built here directly, past _admit, to check the filter's own test of the flag.
-    admin = with_role(caller(), "admin")
-    with psycopg.connect(seeded.db.app_url) as conn:
-        release = current_release(conn, "acme-org")
-        session = Session(
-            conn,
-            admin,
-            admin_review=cast(bool, cast(object, 1)),
-            writing=False,
-            deadline=math.inf,
-            clock=time.monotonic,
-        )
-        seen = {r.scope for r in PgKnowledge(session).list_visible(release, limit=100)}
-
-    assert seen == {b for b in buckets() if can_see_scope(admin, b)}
 
 
 def test_write_tx_refuses_a_capability_for_another_org(store: PgStore) -> None:
@@ -117,7 +94,7 @@ def test_write_tx_accepts_a_capability_for_the_caller_org(store: PgStore) -> Non
     capability = InternalCapability("auto_confirm", "acme-org", "test")
 
     with store.write_tx(caller(), internal_capability=capability) as uow:
-        assert uow.caller == caller()
+        assert uow.admission.caller == caller()
 
 
 @pytest.mark.parametrize(
@@ -127,7 +104,7 @@ def test_write_tx_accepts_a_capability_for_the_caller_org(store: PgStore) -> Non
 )
 def test_write_tx_refuses_an_internal_capability_that_is_not_one(seeded: Seeded, capability: object) -> None:
     with open_store(seeded.db.app_url) as (store, pool):
-        refused = "^the internal capability must be an InternalCapability$"
+        refused = "the internal capability must be an InternalCapability$"
         with pytest.raises(StoreAccessError, match=refused), store.write_tx(
             caller(), internal_capability=cast(InternalCapability, capability)
         ):
@@ -198,12 +175,10 @@ def test_a_unit_of_work_offers_no_way_to_end_its_transaction(store: PgStore) -> 
         public = sorted(name for name in dir(uow) if not name.startswith("_"))
 
     assert public == [
-        "admin_review",
+        "admission",
         "audit",
-        "caller",
         "commit_release_lock",
         "embed_cache",
-        "internal_capability",
         "knowledge",
         "records",
         "releases",

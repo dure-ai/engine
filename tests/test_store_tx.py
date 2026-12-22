@@ -2,12 +2,15 @@
 
 import contextlib
 import logging
+import math
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, NoReturn
 
 import psycopg
 import pytest
+from psycopg import sql
 from psycopg_pool import ConnectionPool
 
 from dure_mem.adapters.mcp.call_writes import note_write_committed
@@ -259,11 +262,11 @@ def test_a_closed_pool_gives_a_store_error_that_is_not_retryable(seeded: Seeded)
 
 
 def test_commit_is_refused_after_a_caught_interrupt(store: PgStore, monkeypatch: pytest.MonkeyPatch) -> None:
-    def interrupted(self: Session, query: object, params: object) -> NoReturn:
+    def interrupted(self: Session, query: object, params: object, row: object) -> NoReturn:
         raise KeyboardInterrupt
 
     with pytest.raises(CommitRefusedError), store.write_tx(caller()) as uow:
-        monkeypatch.setattr(Session, "fetch", interrupted)
+        monkeypatch.setattr(Session, "rows", interrupted)
         with contextlib.suppress(KeyboardInterrupt):
             _ = uow.releases.current_id()
         monkeypatch.undo()
@@ -350,3 +353,33 @@ def test_the_store_reports_a_write_only_once_it_has_committed(
         transaction(store)
 
     assert len(reported) == reports
+
+
+@dataclass(frozen=True)
+class _RevisionIdRow:
+    revision_id: int
+
+
+def test_a_row_type_refuses_a_column_it_does_not_take(seeded: Seeded) -> None:
+    with psycopg.connect(seeded.db.app_url) as conn:
+        session = Session(conn, writing=False, deadline=math.inf, clock=time.monotonic)
+
+        with pytest.raises(TypeError, match="knowledge_id"):
+            _ = session.rows(sql.SQL("SELECT 1 AS revision_id, 2 AS knowledge_id"), {}, _RevisionIdRow)
+
+
+def test_a_row_type_that_refused_a_column_refuses_the_commit(seeded: Seeded) -> None:
+    with psycopg.connect(seeded.db.app_url) as conn:
+        session = Session(conn, writing=False, deadline=math.inf, clock=time.monotonic)
+        with contextlib.suppress(TypeError):
+            _ = session.rows(sql.SQL("SELECT 1 AS revision_id, 2 AS knowledge_id"), {}, _RevisionIdRow)
+
+        with pytest.raises(CommitRefusedError):
+            session.commit()
+
+
+def test_a_row_type_reads_the_columns_it_names(seeded: Seeded) -> None:
+    with psycopg.connect(seeded.db.app_url) as conn:
+        session = Session(conn, writing=False, deadline=math.inf, clock=time.monotonic)
+
+        assert session.rows(sql.SQL("SELECT 7 AS revision_id"), {}, _RevisionIdRow) == [_RevisionIdRow(7)]
