@@ -1,7 +1,8 @@
 """The memory_record tool over MCP Streamable HTTP: its schema, its answer and its refusals, on the database."""
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
+from typing import override
 
 import anyio
 import psycopg
@@ -11,19 +12,22 @@ from httpx2 import AsyncClient
 from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.record_tool import add_record_tool
 from dure_mem.adapters.mcp.server import create_app
-from dure_mem.app.ingest_service import Admitted, IngestService, RecordOutcome
+from dure_mem.app.ingest_service import IngestService, Judged, RecordOutcome
 from dure_mem.config import ServerSettings
-from dure_mem.domain.models import CallerPrincipal
+from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.domain.text_norm import content_hmac
 from dure_mem.domain.tokens import Scope
+from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.upstage.fake import FakeLlm
-from dure_mem.ports.llm import ExtractedClaimDraft
+from dure_mem.ports.embedder import EmbeddedPassages
+from dure_mem.ports.llm import ExtractedClaimDraft, LlmComparisonResult
 from tests.auth_world import MemoryAudit, World
 from tests.db import DbUnderTest
+from tests.knowledge_db import add_knowledge
 from tests.mcp_http_client import apost, rpc, serving
-from tests.record_world import KEY, TEXT, Judged
-from tests.store_db import open_store
+from tests.record_world import KEY, TEXT, Proposing
+from tests.store_db import add_org, open_store
 from tests.untyped import JsonObject, json_list, json_object
 
 pytestmark = pytest.mark.anyio
@@ -45,6 +49,7 @@ KEYS = {
 
 
 CLAIM = ExtractedClaimDraft("No deploys on Thursday", TEXT, ())
+TEAM_A = ScopeRef("org-1", "team", "team-a")  # where alice's records go
 
 
 @pytest.fixture
@@ -59,8 +64,19 @@ def with_llm(fake: FakeLlm) -> pytest.MarkDecorator:
 
 
 @pytest.fixture
-def judge() -> Judged:
-    return Judged()
+def embedder(request: pytest.FixtureRequest) -> HashEmbedder:
+    """The hash embedder, unless a test passes its own with indirect parametrization."""
+    given: object = getattr(request, "param", None)
+    return given if isinstance(given, HashEmbedder) else HashEmbedder()
+
+
+def with_embedder(fake: HashEmbedder) -> pytest.MarkDecorator:
+    return pytest.mark.parametrize("embedder", [fake], indirect=True, ids=[""])
+
+
+@pytest.fixture
+def propose() -> Proposing:
+    return Proposing()
 
 
 @pytest.fixture
@@ -70,16 +86,24 @@ def audit() -> MemoryAudit:
 
 @pytest.fixture
 async def pg_store(fresh_db: DbUnderTest) -> AsyncIterator[PgStore]:
+    """A store on a database that holds the world's org: judging pins the org's release."""
+    with psycopg.connect(fresh_db.migrator_url) as conn:
+        _ = add_org(conn, "org-1")
     async with open_store(fresh_db.app_url) as (store, _):
         yield store
 
 
 @pytest.fixture
+def ingest(pg_store: PgStore, llm: FakeLlm, embedder: HashEmbedder, audit: MemoryAudit) -> IngestService:
+    return IngestService(pg_store, llm, embedder, audit, KEY)
+
+
+@pytest.fixture
 async def client(
-    world: World, audit: MemoryAudit, pg_store: PgStore, llm: FakeLlm, judge: Judged
+    world: World, audit: MemoryAudit, ingest: IngestService, propose: Proposing
 ) -> AsyncIterator[AsyncClient]:
     mcp = DureMCPServer(audit)
-    add_record_tool(mcp, IngestService(pg_store, llm, audit, KEY), judge)
+    add_record_tool(mcp, ingest, propose)
     async with serving(create_app(world.verifier, mcp)) as c:
         yield c
 
@@ -119,24 +143,71 @@ async def test_the_scope_argument_lists_the_three_scope_types(client: AsyncClien
     assert (scope["enum"], scope["default"]) == (["personal", "team", "org"], "team")
 
 
-async def test_an_admitted_record_is_answered_by_the_judge(client: AsyncClient, world: World, judge: Judged) -> None:
+async def test_a_judged_record_is_answered_by_the_proposing_step(
+    client: AsyncClient, world: World, propose: Proposing
+) -> None:
     result = answer(await call(client, world.issue(scopes=WRITER), {"text": TEXT}))
 
-    assert (result["outcome"], result["reason"], [c.principal_id for c, _ in judge.seen]) == (
-        "needs_decision",
-        "below_threshold",
-        ["alice"],
-    )
+    assert (result["outcome"], result["reason"]) == ("needs_decision", "below_threshold")
+    assert [(c.principal_id, judged.record_id, judged.scope) for c, judged in propose.seen] == [
+        ("alice", result["record_id"], TEAM_A)
+    ]
 
 
-async def test_a_judge_that_fails_is_logged_with_the_record_id_and_not_the_text(
+async def test_the_proposing_step_gets_the_candidates_as_they_were_judged(
+    client: AsyncClient, world: World, propose: Proposing
+) -> None:
+    _ = await call(client, world.issue(scopes=WRITER), {"text": TEXT})
+
+    [(_, judged)] = propose.seen
+    # The world's org holds no knowledge, so the claim is new.
+    assert [(c.candidate.draft, c.comparison.verdict) for c in judged.candidates] == [(CLAIM, "new")]
+
+
+async def test_a_record_that_only_repeats_a_revision_is_answered_without_a_proposal(
+    world: World, audit: MemoryAudit, pg_store: PgStore, fresh_db: DbUnderTest, propose: Proposing
+) -> None:
+    revision = add_knowledge(fresh_db, TEAM_A, CLAIM.claim_text, quote=TEXT)
+    same = LlmComparisonResult("same", revision, 0.9, None, True, "exact_match")
+    mcp = DureMCPServer(audit)
+    repeating = IngestService(pg_store, FakeLlm(claims=[CLAIM], comparison=same), HashEmbedder(), audit, KEY)
+    add_record_tool(mcp, repeating, propose)
+    async with serving(create_app(world.verifier, mcp)) as c:
+        result = answer(await call(c, world.issue(scopes=WRITER), {"text": TEXT}))
+
+    with psycopg.connect(fresh_db.migrator_url) as conn:
+        sources = conn.execute("SELECT source_record_ids FROM knowledge_revisions").fetchall()
+    assert {k: v for k, v in result.items() if k != "record_id"} == {
+        "outcome": "dedup_attached",
+        "reason": None,
+        "reasons": [],
+        "change_set_id": None,
+        "release_id": None,
+        "diff_hash": None,
+        "effective_confidence": None,
+        "threshold_used": None,
+        "candidates": [],
+    }
+    assert (sources, propose.seen) == ([([result["record_id"]],)], [])
+
+
+@with_embedder(HashEmbedder(fail_with="llm_rate_limited"))
+async def test_an_embedding_failure_answers_queued_for_judging(
+    client: AsyncClient, world: World, propose: Proposing
+) -> None:
+    result = answer(await call(client, world.issue(scopes=WRITER), {"text": TEXT}))
+
+    assert (result["outcome"], result["reason"], propose.seen) == ("queued_for_judging", "llm_rate_limited", [])
+
+
+async def test_a_proposing_step_that_fails_is_logged_with_the_record_id_and_not_the_text(
     world: World, audit: MemoryAudit, pg_store: PgStore, fresh_db: DbUnderTest, caplog: pytest.LogCaptureFixture
 ) -> None:
-    async def fail(_: CallerPrincipal, admitted: Admitted) -> RecordOutcome:
-        raise RuntimeError(f"cannot judge {admitted.text}")
+    async def fail(_: CallerPrincipal, judged: Judged) -> RecordOutcome:
+        raise RuntimeError(f"cannot propose {judged.candidates[0].candidate.draft.quote_text}")
 
     mcp = DureMCPServer(audit)
-    add_record_tool(mcp, IngestService(pg_store, FakeLlm(claims=[CLAIM]), audit, KEY), fail)
+    add_record_tool(mcp, IngestService(pg_store, FakeLlm(claims=[CLAIM]), HashEmbedder(), audit, KEY), fail)
     async with serving(create_app(world.verifier, mcp)) as c:
         result = await call(c, world.issue(scopes=WRITER), {"text": TEXT})
 
@@ -245,6 +316,17 @@ async def test_a_read_only_token_is_refused_at_the_entry(client: AsyncClient, wo
     assert (error_code(result), llm.calls) == ("INSUFFICIENT_SCOPE", [])
 
 
+async def test_an_argument_that_names_an_owner_is_refused_and_stores_nothing(
+    client: AsyncClient, world: World, fresh_db: DbUnderTest
+) -> None:
+    # The owner of a record's scope comes from the token. No argument names one, so a forged one is not read.
+    result = await call(client, world.issue(scopes=WRITER), {"text": TEXT, "owner_id": "team-b"})
+
+    with psycopg.connect(fresh_db.migrator_url) as conn:
+        stored = conn.execute("SELECT record_id FROM raw_records").fetchall()
+    assert (error_code(result), stored) == ("INVALID_ARGUMENT", [])
+
+
 async def test_an_unknown_scope_is_an_invalid_argument(client: AsyncClient, world: World) -> None:
     result = await call(client, world.issue(scopes=WRITER), {"text": TEXT, "scope": "everyone"})
 
@@ -270,26 +352,51 @@ async def test_a_deleted_text_gets_suppressed_content(client: AsyncClient, world
     assert error_code(result) == "SUPPRESSED_CONTENT"
 
 
-async def test_a_request_that_hits_the_time_limit_while_judging_ends_the_records_lease(
-    world: World, audit: MemoryAudit, pg_store: PgStore, fresh_db: DbUnderTest
-) -> None:
-    async def stuck(_: CallerPrincipal, admitted: Admitted) -> RecordOutcome:
+class StuckEmbedder(HashEmbedder):
+    """An embedder whose passage call does not come back."""
+
+    @override
+    async def embed_passages(
+        self, texts: Sequence[str], *, scope: ScopeRef, record_id: int | None = None
+    ) -> EmbeddedPassages:
         await anyio.sleep_forever()
         raise AssertionError("unreachable")
 
-    mcp = DureMCPServer(audit)
-    add_record_tool(mcp, IngestService(pg_store, FakeLlm(claims=[CLAIM]), audit, KEY), stuck)
+
+async def timed_out_state(world: World, mcp: DureMCPServer, db: DbUnderTest) -> tuple[int, list[tuple[object, ...]]]:
+    """Send TEXT to a server whose requests end after half a second, and return the response's status with the
+    record's state once the request has let go of it."""
     app = create_app(world.verifier, mcp, ServerSettings(request_time_limit_s=0.5))
     call = rpc("tools/call", {"name": "memory_record", "arguments": {"text": TEXT}}, 3)
     async with serving(app) as c:
         response = await apost(c, call, world.issue(scopes=WRITER))
 
         with anyio.fail_after(5):
-            while (state := record_state(fresh_db)) == [("collected", False)]:
+            while (state := record_state(db)) == [("collected", False)]:
                 await anyio.sleep(0.05)
+    return response.status_code, state
 
-    assert response.status_code == 504
-    assert state == [("collected", True)]
+
+async def test_a_request_that_hits_the_time_limit_while_judging_ends_the_records_lease(
+    world: World, audit: MemoryAudit, pg_store: PgStore, fresh_db: DbUnderTest, propose: Proposing
+) -> None:
+    mcp = DureMCPServer(audit)
+    add_record_tool(mcp, IngestService(pg_store, FakeLlm(claims=[CLAIM]), StuckEmbedder(), audit, KEY), propose)
+
+    assert await timed_out_state(world, mcp, fresh_db) == (504, [("collected", True)])
+
+
+async def test_a_request_that_hits_the_time_limit_while_proposing_ends_the_lease_judging_renewed(
+    world: World, audit: MemoryAudit, pg_store: PgStore, fresh_db: DbUnderTest
+) -> None:
+    async def stuck(_: CallerPrincipal, judged: Judged) -> RecordOutcome:
+        await anyio.sleep_forever()
+        raise AssertionError("unreachable")
+
+    mcp = DureMCPServer(audit)
+    add_record_tool(mcp, IngestService(pg_store, FakeLlm(claims=[CLAIM]), HashEmbedder(), audit, KEY), stuck)
+
+    assert await timed_out_state(world, mcp, fresh_db) == (504, [("collected", True)])
 
 
 def record_state(db: DbUnderTest) -> list[tuple[object, ...]]:

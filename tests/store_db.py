@@ -95,8 +95,7 @@ def seed(migrator_url: str) -> dict[ScopeRef, int]:
                 "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES (%s, %s, %s, %s)",
                 [(org, principal, team, role) for team, principal, role in MEMBERS],
             )
-            init = add_release(conn, org)
-            _ = conn.execute("INSERT INTO release_pointers (org_id, current_release_id) VALUES (%s, %s)", (org, init))
+            _ = add_org(conn, org)
         revisions = {
             scope: add_revision(conn, scope, from_release=current_release(conn, scope.org_id)) for scope in buckets()
         }
@@ -135,6 +134,14 @@ def add_release(conn: Connection, org: str) -> int:
         (org, seq, parent, action),
     ).fetchone()
     return _first_int(row)
+
+
+def add_org(conn: Connection, org: str) -> int:
+    """The org's first release and the pointer that names it, which is what a request of the org pins. Returns the
+    release."""
+    init = add_release(conn, org)
+    _ = conn.execute("INSERT INTO release_pointers (org_id, current_release_id) VALUES (%s, %s)", (org, init))
+    return init
 
 
 def add_revision(

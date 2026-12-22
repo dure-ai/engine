@@ -21,6 +21,7 @@ from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac
 from dure_mem.domain.tokens import Scope
 from dure_mem.errors import DureError, LlmFailureReason, NoTimeForCallError, StoreAccessError, StoreError
+from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.repos import PgRecords
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.upstage.fake import FakeLlm
@@ -55,7 +56,7 @@ def claim(quote: str = QUOTE, conditions: Sequence[Condition] = ()) -> Extracted
 
 
 def service(store: PgStore, llm: LlmPort | None = None, audit: MemoryAudit | None = None) -> IngestService:
-    return IngestService(store, llm or FakeLlm(claims=[claim()]), audit or MemoryAudit(), KEY)
+    return IngestService(store, llm or FakeLlm(claims=[claim()]), HashEmbedder(), audit or MemoryAudit(), KEY)
 
 
 def rows(seeded: Seeded, query: str, params: Sequence[object] = ()) -> list[tuple[object, ...]]:
@@ -75,6 +76,13 @@ def admitted(result: RecordOutcome | Admitted) -> Admitted:
 def outcome(result: RecordOutcome | Admitted) -> RecordOutcome:
     assert isinstance(result, RecordOutcome)
     return result
+
+
+def test_an_admitted_record_has_a_candidate_left_to_judge() -> None:
+    lease = Lease(1, datetime.now(UTC))
+
+    with pytest.raises(ValueError, match="no candidate"):
+        _ = Admitted(lease, ScopeRef("acme-org", "team", "team-a"), TEXT, (), ())
 
 
 # Storing the text

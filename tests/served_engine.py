@@ -24,6 +24,7 @@ from dure_mem.adapters.mcp.server import build_app
 from dure_mem.app.ingest_service import IngestService
 from dure_mem.config import MIGRATOR_URL_ENV, LlmSettings, ServerSettings
 from dure_mem.domain.text_norm import hmac_sha256
+from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.postgres.usage_ledger import pg_ledger_sink
 from dure_mem.infra.upstage.llm_client import SolarLlm
@@ -32,7 +33,7 @@ from dure_mem.infra.upstage.transport import HttpTransport
 from dure_mem.ports.audit import AuditPort
 from tests.db import DbUnderTest
 from tests.mcp_http_client import HEADERS, rpc
-from tests.record_world import KEY, TEXT, Judged
+from tests.record_world import KEY, TEXT, Proposing
 from tests.store_db import TEST_SETTINGS, open_store
 
 API_KEY = "test-key"
@@ -114,7 +115,7 @@ async def served_engine(db: DbUnderTest, settings: ServerSettings, stub: SolarSt
             llm = SolarLlm(llm_settings, calls=calls, prompt_hmac=hmac_sha256(b"prompt-key"))
 
             def register_record_tool(mcp: DureMCPServer, store: PgStore, audit: AuditPort) -> None:
-                add_record_tool(mcp, IngestService(store, llm, audit, KEY), Judged())
+                add_record_tool(mcp, IngestService(store, llm, HashEmbedder(), audit, KEY), Proposing())
 
             app = build_app(pool, TEST_SETTINGS, settings, register_record_tool)
             async with served(app) as port, AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
