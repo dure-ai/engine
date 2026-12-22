@@ -6,29 +6,36 @@ PaidCalls.run takes a request that a client has built and returns what the provi
 2. the org slot, then a key slot, are taken (CallSlots), and the time limit is checked again;
 3. the price band in force now is read, and the request's estimate is reserved at it (BudgetGuard). The band is read
    only once the slots are held: a call can wait for them across a price change;
-4. the request is sent, with 429 retries (transport.send);
-5. the reservation is charged with what the outcome may have cost, or released when nothing was billed;
+4. the request is sent, with 429 retries (transport.send), and what it came to is settled: the answer or the error,
+   and what it may have cost;
+5. the reservation is charged with that cost, or released when nothing was billed;
 6. the slots are released, then the call's ledger row is written, so a slow ledger holds no slot;
 7. every outcome but an answer raises LlmUnavailableError.
 
-A cancel (the request's time limit, a client that went away) follows the same rule: while the call waits for a slot,
-sleeps between 429s, connects or writes its request, nothing can have been billed, so it holds nothing and writes no
-row. Once its request is written whole, the provider may bill it, so the reservation is charged and the row written,
-and the cancel goes on after that. The ledger sink finishes its row under a cancel itself; no LLM call is shielded.
+A cancel (the request's time limit, a client that went away) follows the same rule, and so does an error nobody
+foresaw: while the call waits for a slot, sleeps between 429s, connects or writes its request, nothing can have been
+billed, so it holds nothing and writes no row. Once its request is written whole, the provider may bill it, so the
+reservation is charged and the row written, and the cancel or the error goes on after that. The ledger sink finishes
+its row under a cancel itself; no LLM call is shielded.
+
+The time limit is the request's (ports.deadline), as the HTTP entry set it, or the enclosing cancel scope's, whichever
+ends first.
 """
 
+import hmac
 import logging
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
-from typing import Protocol
+from typing import Protocol, Self, assert_never
 
 import anyio
 
+from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
-from dure_mem.errors import LlmUnavailableError
+from dure_mem.errors import LlmFailureReason, LlmUnavailableError, StoreError
 from dure_mem.infra.upstage.budget import BudgetGuard, Reservation
 from dure_mem.infra.upstage.pricing import PriceBand, cost_usd, estimated_usage, price_at
 from dure_mem.infra.upstage.slots import CallSlots
@@ -37,6 +44,7 @@ from dure_mem.infra.upstage.transport import (
     ErrorStatus,
     HttpResponse,
     NeverSent,
+    Ok,
     Outcome,
     RateLimited,
     SendProgress,
@@ -46,6 +54,7 @@ from dure_mem.infra.upstage.transport import (
     Unreadable,
     send,
 )
+from dure_mem.ports.deadline import REQUEST_DEADLINE
 from dure_mem.ports.ledger import LedgerPurpose, LedgerRow, LedgerSink, TokenUsage
 
 log = logging.getLogger(__name__)
@@ -57,12 +66,26 @@ class Endpoint:
 
     name: str  # names the client in log lines, such as "LLM"
     url: str
-    headers: Mapping[str, str] = field(repr=False)  # holds the API key
-    timeout: float  # seconds per HTTP request
+    # Seconds httpx2 waits at each step of a request: connecting, writing, each read, a free connection. Not a bound on
+    # the whole call; the request's time limit is.
+    timeout: float
     prices: tuple[PriceBand, ...]
-    # A call with less time than this left before its request's time limit is not sent: it would most likely be cut
-    # off with its request out, and be charged for no answer.
+    # A call with less time than this left before its request's time limit is not sent (config.CHAT_MIN_SECONDS_LEFT).
     min_seconds_left: float
+
+    @classmethod
+    def under(  # noqa: PLR0913 - each is a different part of the endpoint
+        cls,
+        base_url: str,
+        path: str,
+        *,
+        name: str,
+        timeout: float,
+        prices: tuple[PriceBand, ...],
+        min_seconds_left: float,
+    ) -> Self:
+        """The endpoint at path under base_url, which config.check_endpoint has already checked."""
+        return cls(name, base_url.rstrip("/") + path, timeout, prices, min_seconds_left)
 
 
 @dataclass(frozen=True)
@@ -117,12 +140,10 @@ class Answer(Protocol):
 
 @dataclass(frozen=True)
 class Paid[A]:
-    """An answer and what its call cost."""
+    """An answer and the ledger row of its call: the model that answered, its token counts and its cost."""
 
     answer: A
-    model: str  # the model id that answered, or the request's model when the answer named none
-    usage: TokenUsage
-    estimated_usd: float
+    row: LedgerRow
 
 
 def _utc_now() -> datetime:
@@ -132,14 +153,16 @@ def _utc_now() -> datetime:
 class PaidCalls:
     """Runs every paid call on one API key: the order of a call's steps, and the billing and cancellation rules.
 
-    It owns no state of its own. The slots, the budget and the ledger each own theirs; this decides when each is
-    asked. Build one per API key and pass it to every client on that key, so they count against one cap and one
-    per-key limit.
+    It holds the key and adds it to every request, so a client cannot send another key's calls through it. It owns
+    no state of its own beyond that: the slots, the budget and the ledger each own theirs, and this decides when each
+    is asked. Build one per API key (from_settings) and pass it to every client on that key, so they count against
+    one cap and one per-key limit.
     """
 
     def __init__(  # noqa: PLR0913 - each is a collaborator a test can replace
         self,
         *,
+        api_key: str,
         budget: BudgetGuard,
         slots: CallSlots,
         ledger: LedgerSink,
@@ -147,8 +170,10 @@ class PaidCalls:
         clock: Callable[[], datetime] = _utc_now,
         sleep: Sleep = anyio.sleep,
     ) -> None:
-        if clock().tzinfo is None:
+        """api_key has passed config.llm_api_key_problem: LlmSettings and EmbedSettings check it."""
+        if clock().utcoffset() is None:
             raise ValueError("clock must return a timezone-aware datetime")
+        self._api_key = api_key
         self._budget = budget
         self._slots = slots
         self._ledger = ledger
@@ -156,32 +181,50 @@ class PaidCalls:
         self._clock = clock
         self._sleep = sleep
 
-    def band_now(self, prices: tuple[PriceBand, ...]) -> PriceBand:
-        """The band of prices in force now. A client calls it when it is built, so a table with a gap fails at
-        startup, not on the first call."""
-        return price_at(self._clock(), prices)
+    @classmethod
+    def from_settings(
+        cls, settings: LlmSettings, *, ledger: LedgerSink, transport: Transport, clock: Callable[[], datetime] = _utc_now
+    ) -> Self:
+        """The PaidCalls of settings' API key, with its cost cap and its concurrency limits: the one place that reads
+        them."""
+        return cls(
+            api_key=settings.api_key,
+            budget=BudgetGuard(settings.budget_usd),
+            slots=CallSlots(per_org=settings.max_concurrent_per_org, per_key=settings.max_concurrent_per_key),
+            ledger=ledger,
+            transport=transport,
+            clock=clock,
+        )
+
+    def check_key(self, api_key: str) -> None:
+        """Raises ValueError unless api_key is the key these calls are sent with. A client calls it when it is built,
+        so a client configured with another key cannot share this key's cap and limits unnoticed."""
+        if not hmac.compare_digest(api_key.encode(), self._api_key.encode()):
+            raise ValueError("this PaidCalls sends another API key's calls; build one per key")
+
+    def check_prices_cover_now(self, prices: tuple[PriceBand, ...]) -> None:
+        """Raises LookupError when no band of prices covers now. A client calls it when it is built, so a table with
+        a gap fails at startup, not on the first call."""
+        _ = self._band_now(prices)
 
     async def run[A: Answer](self, request: PaidRequest, read: Callable[[bytes], A | Unreadable]) -> Paid[A]:
-        """Sends request and returns its answer, read by read, with its cost. Raises LlmUnavailableError for every
-        other outcome, and for too little time left before the request's time limit."""
+        """Sends request and returns its answer, read by read, with its ledger row. Raises LlmUnavailableError for
+        every other outcome, and for too little time left before the request's time limit."""
         _refuse_if_short(request.endpoint)
-        row: LedgerRow | None = None
+        row: LedgerRow | None = None  # written once the slots are free, whatever ends the call
         try:
             async with self._held(request) as (band, reservation):
-                progress = SendProgress()
-                try:
-                    outcome = await send(
-                        partial(self._post, request), progress=progress, read=read, sleep=self._sleep, clock=self._clock
-                    )
-                except anyio.get_cancelled_exc_class():
-                    if progress.is_out:
-                        row = _charged(request, band, reservation, request.estimate, request.model)
-                    raise
-                row, result = _billed(request, band, reservation, outcome)
+                match await self._attempt(request, read):
+                    case _Answered(answer, usage, model):
+                        row = _charged(request, band, reservation, usage, model)
+                        result: Paid[A] | BaseException = Paid(answer, row)
+                    case _Failed(error, billed):
+                        row = None if billed is None else _charged(request, band, reservation, billed, request.model)
+                        result = error
         finally:
             if row is not None:
                 await self._write(request.endpoint, row)
-        if isinstance(result, LlmUnavailableError):
+        if isinstance(result, BaseException):
             raise result
         return result
 
@@ -191,84 +234,119 @@ class PaidCalls:
         block exits. A call that has too little time left once it holds the slots goes no further."""
         async with self._slots.hold(request.scope.org_id):
             _refuse_if_short(request.endpoint)
-            band = self.band_now(request.endpoint.prices)
+            band = self._band_now(request.endpoint.prices)
             with self._budget.reserve(cost_usd(band, request.estimate)) as reservation:
                 yield band, reservation
 
+    async def _attempt[A: Answer](
+        self, request: PaidRequest, read: Callable[[bytes], A | Unreadable]
+    ) -> _Answered[A] | _Failed:
+        """Sends request and settles what it came to. A cancel, or an error that is not a transport failure, while
+        it is sent is settled too: billed when the request was out, and raised again by run once the row is written."""
+        progress = SendProgress()
+        try:
+            outcome = await send(
+                partial(self._post, request), progress=progress, read=read, sleep=self._sleep, clock=self._clock
+            )
+        except BaseException as interruption:  # noqa: BLE001 - raised again by run, after the row
+            return _Failed(interruption, request.estimate if progress.is_out else None)
+        return _settled(request, outcome)
+
     async def _post(self, request: PaidRequest, on_sent: Callable[[], None]) -> HttpResponse:
+        headers = {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
         endpoint = request.endpoint
-        return await self._transport(endpoint.url, endpoint.headers, request.body, endpoint.timeout, on_sent=on_sent)
+        return await self._transport(endpoint.url, headers, request.body, endpoint.timeout, on_sent=on_sent)
 
     async def _write(self, endpoint: Endpoint, row: LedgerRow) -> None:
-        """Writes row. A sink that raises is logged and does not replace the call's answer or its
-        LlmUnavailableError: the call is paid and already counted in the budget, and raising would drop a paid answer
-        and invite a second paid retry. The row's repr leaves out its prompt HMAC, so the usage can be entered by
-        hand from the log. Of the error only the class name is logged: a database error's message can repeat the
-        row."""
+        """Writes row. A sink that fails is logged and does not replace the call's answer or its error: the call is
+        paid and already counted in the budget, and raising would drop a paid answer and invite a second paid retry.
+
+        The row's repr leaves out its prompt HMAC, so the usage can be entered by hand from the log. A StoreError's
+        message keeps only the driver error's class and sqlstate; of any other error only the class is logged, since a
+        database error's message can repeat the row. A cancel that reaches the write means the sink gave up on its
+        bound first (session.finish_shielded): the row may be lost, so it is logged before the cancel goes on.
+        """
         try:
             await self._ledger(row)
-        except Exception as e:  # noqa: BLE001 - any sink failure; only its class name is logged
+        except StoreError as e:
+            log.error("%s ledger write failed: %s (%s: %s)", endpoint.name, row, type(e).__name__, e)
+        except Exception as e:  # noqa: BLE001 - any other sink failure; only its class name is logged
             log.error("%s ledger write failed: %s (%s)", endpoint.name, row, type(e).__name__)
+        except anyio.get_cancelled_exc_class():
+            log.error("%s ledger write cancelled before it was confirmed, the row may be lost: %s", endpoint.name, row)
+            raise
+
+    def _band_now(self, prices: tuple[PriceBand, ...]) -> PriceBand:
+        return price_at(self._clock(), prices)
 
 
 def _refuse_if_short(endpoint: Endpoint) -> None:
-    """Raises LlmUnavailableError("llm_error") when the enclosing time limit leaves less than the endpoint needs.
-    Without a time limit the deadline is infinite and every call goes ahead."""
-    left = anyio.current_effective_deadline() - anyio.current_time()
-    if left < endpoint.min_seconds_left:
-        raise LlmUnavailableError(
-            "llm_error",
-            f"{max(left, 0.0):.1f} s left before the request's time limit, under {endpoint.min_seconds_left} s",
-        )
+    """Raises LlmUnavailableError("llm_error") when the request's time limit, or the enclosing cancel scope's, leaves
+    less than the endpoint needs. Without either the deadline is infinite and every call goes ahead."""
+    deadline = min(REQUEST_DEADLINE.get(), anyio.current_effective_deadline())
+    left = max(deadline - anyio.current_time(), 0.0)
+    if left >= endpoint.min_seconds_left:
+        return
+    # Logged, because the caller only sees llm_error: a time limit set too short would look like a provider outage.
+    log.warning(
+        "%s call not sent: %.1f s left before the request's time limit, under the %s s it needs",
+        endpoint.name,
+        left,
+        endpoint.min_seconds_left,
+    )
+    raise LlmUnavailableError("llm_error", f"{left:.1f} s left before the request's time limit")
+
+
+@dataclass(frozen=True)
+class _Answered[A]:
+    """A call that was answered: the answer, the token counts to charge and the model to log them under."""
+
+    answer: A
+    usage: TokenUsage
+    model: str
 
 
 @dataclass(frozen=True)
 class _Failed:
-    """An outcome that is not an answer: the error it fails with, and whether the provider may have billed it."""
+    """A call that was not answered: the error it ends with (an LlmUnavailableError, or the cancel or error that
+    interrupted it), and what to charge, None when nothing can have been billed."""
 
-    error: LlmUnavailableError
-    may_be_billed: bool
+    error: BaseException
+    billed: TokenUsage | None
 
 
-def _settled[A: Answer](request: PaidRequest, outcome: Outcome[A]) -> A | _Failed:
-    """The answer, or how the call failed. A request lost after it was written whole, and an unreadable 200, may have
-    been billed; a request never sent whole, a 429 past the retries and an error status were not. A transport error
-    stays the failure's cause."""
+def _settled[A: Answer](request: PaidRequest, outcome: Outcome[A]) -> _Answered[A] | _Failed:
+    """What the call came to and what it may have cost, decided here for every outcome. Every outcome but an answer
+    is logged, without its body or its error's message: a log line is out of reach of a targeted delete."""
+    name = request.endpoint.name
     match outcome:
-        case NeverSent(cause) | SentAndLost(cause):
-            error = LlmUnavailableError("llm_error", type(cause).__name__)
-            error.__cause__ = cause
-            return _Failed(error, may_be_billed=isinstance(outcome, SentAndLost))
+        case NeverSent(cause):
+            log.warning("%s call failed before it was sent whole (%s); not charged", name, type(cause).__name__)
+            return _Failed(_llm_error("llm_error", type(cause).__name__, cause), billed=None)
+        case SentAndLost(cause):
+            log.warning("%s call lost after it was sent (%s); charged its reservation", name, type(cause).__name__)
+            return _Failed(_llm_error("llm_error", type(cause).__name__, cause), billed=request.estimate)
         case RateLimited():
-            return _Failed(LlmUnavailableError("llm_rate_limited", f"429 after {MAX_RETRIES} retries"), False)
+            log.warning("%s call still rate limited after %d retries; not charged", name, MAX_RETRIES)
+            return _Failed(_llm_error("llm_rate_limited", f"429 after {MAX_RETRIES} retries"), billed=None)
         case ErrorStatus(status, body):
-            # The body can quote the input, and a log line is out of reach of a targeted delete, so only its length
-            # is logged.
-            log.warning("%s HTTP %d (%d-byte body)", request.endpoint.name, status, len(body))
-            return _Failed(LlmUnavailableError("llm_error", f"HTTP {status}"), may_be_billed=False)
+            log.warning("%s HTTP %d (%d-byte body); not charged", name, status, len(body))
+            return _Failed(_llm_error("llm_error", f"HTTP {status}"), billed=None)
         case Unreadable(problem):
-            return _Failed(LlmUnavailableError("invalid_response", problem), may_be_billed=True)
-        case answer:
-            return answer
+            log.warning("%s 200 could not be read (%s); charged its reservation", name, problem)
+            return _Failed(_llm_error("invalid_response", problem), billed=request.estimate)
+        case Ok(answer):
+            model = request.model if answer.model_id is None else answer.model_id
+            return _Answered(answer, answer.usage, model)
+        case _:
+            assert_never(outcome)
 
 
-def _billed[A: Answer](
-    request: PaidRequest, band: PriceBand, reservation: Reservation, outcome: Outcome[A]
-) -> tuple[LedgerRow | None, Paid[A] | LlmUnavailableError]:
-    """Charges what outcome may have cost, and returns the call's ledger row (None when nothing was billed) with its
-    answer and cost, or the error it fails with."""
-    match _settled(request, outcome):
-        case _Failed(error, may_be_billed=True):
-            return _charged(request, band, reservation, request.estimate, request.model), error
-        case _Failed(error):
-            return None, error
-        case answer:
-            row = _charged(request, band, reservation, answer.usage, _model_of(request, answer))
-            return row, Paid(answer, row.model, row.usage, row.estimated_usd)
-
-
-def _model_of(request: PaidRequest, answer: Answer) -> str:
-    return request.model if answer.model_id is None else answer.model_id
+def _llm_error(reason: LlmFailureReason, detail: str, cause: BaseException | None = None) -> LlmUnavailableError:
+    """The error a failed call raises, with the transport's error as its cause when there is one."""
+    error = LlmUnavailableError(reason, detail)
+    error.__cause__ = cause
+    return error
 
 
 def _charged(

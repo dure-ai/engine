@@ -35,10 +35,9 @@ CHAT_MAX_REPORTED_TOKENS = 1_000_000
 EMBED_PRICES: tuple[PriceBand, ...] = (PriceBand("solar-embedding-2/list", None, None, 0.02, 0.0, 0.0),)
 
 
-def price_at(at: datetime, prices: tuple[PriceBand, ...] | None = None) -> PriceBand:
-    """The band that covers at, from prices, or from the chat model's PRICES when prices is None. PRICES is read at
-    call time, not bound as a default, so a test that replaces it is seen."""
-    for band in PRICES if prices is None else prices:
+def price_at(at: datetime, prices: tuple[PriceBand, ...]) -> PriceBand:
+    """The band of prices that covers at. prices has no default, so each client names its own table."""
+    for band in prices:
         if (band.start is None or band.start <= at) and (band.end is None or at < band.end):
             return band
     raise LookupError(f"no price band covers {at.isoformat()}")

@@ -590,3 +590,12 @@ def test_settings_refuse_a_timeout_that_is_not_a_finite_number_above_zero(make: 
 def test_llm_settings_refuse_an_empty_model() -> None:
     with pytest.raises(ValueError, match="model is empty"):
         LlmSettings(api_key="test-key", budget_usd=None, model="")
+
+
+@pytest.mark.parametrize(("limit", "warns"), [(4.0, True), (5.0, True), (5.5, False), (120.0, False)])
+def test_a_request_time_limit_that_leaves_a_chat_call_no_time_is_warned_about(limit: float, warns: bool) -> None:
+    """Every chat call needs CHAT_MIN_SECONDS_LEFT (5 s) before its request's limit, or it is refused unsent."""
+    warning = ServerSettings(request_time_limit_s=limit).time_limit_warning()
+    assert (warning is not None) == warns
+    if warning is not None:
+        assert warning.startswith(f"DURE_REQUEST_TIME_LIMIT_S={limit} is not above the 5.0 s a chat call needs")

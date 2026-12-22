@@ -22,11 +22,9 @@ from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import LlmUnavailableError
-from dure_mem.infra.upstage.budget import BudgetGuard
 from dure_mem.infra.upstage.llm_client import PINNED_MODEL_ID, SolarLlm
 from dure_mem.infra.upstage.paid_call import PaidCalls
 from dure_mem.infra.upstage.pricing import PRICES
-from dure_mem.infra.upstage.slots import CallSlots
 from dure_mem.infra.upstage.transport import HttpResponse, HttpTransport
 from dure_mem.ports.ledger import LedgerRow
 from dure_mem.ports.llm import ExistingKnowledgeBrief, ExtractedClaimDraft
@@ -78,17 +76,11 @@ async def run(out_path: str, transport: HttpTransport) -> int:
 
     run_key = os.urandom(32)  # throwaway key: this run's ledger rows go nowhere
     settings = LlmSettings.from_env()
-    budget = BudgetGuard(settings.budget_usd)
-    calls = PaidCalls(
-        budget=budget,
-        slots=CallSlots(per_org=settings.max_concurrent_per_org, per_key=settings.max_concurrent_per_key),
-        ledger=keep,
-        transport=recording,
-    )
-    llm = SolarLlm(settings, calls=calls, prompt_hmac=hmac_sha256(run_key))
-    if budget.cap_usd is None:
+    if settings.budget_usd is None:
         print("set DURE_LLM_BUDGET_USD for a live run", file=sys.stderr)
         return 2
+    calls = PaidCalls.from_settings(settings, ledger=keep, transport=recording)
+    llm = SolarLlm(settings, calls=calls, prompt_hmac=hmac_sha256(run_key))
 
     # Open the report before any paid call, so a bad path fails for free.
     # A one-off script in its own process: nothing else runs on its loop, so a blocking open stops nothing.
@@ -112,7 +104,7 @@ async def run(out_path: str, transport: HttpTransport) -> int:
             "sent_reasoning_effort": any(reasoning_effort_sent),
             "results": results,
             "ledger": [{**asdict(r), "prompt_hmac": r.prompt_hmac.hex()} for r in rows],
-            "spent_usd": budget.spent_usd,
+            "spent_usd": sum(r.estimated_usd for r in rows),
             "exchanges": exchanges,
             "prices_used": [asdict(bands[i]) for i in used_bands],
         }

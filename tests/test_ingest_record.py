@@ -22,7 +22,6 @@ from dure_mem.domain.tokens import Scope
 from dure_mem.errors import DureError, LlmFailureReason, StoreAccessError, StoreError
 from dure_mem.infra.postgres.repos import PgRecords
 from dure_mem.infra.postgres.uow import PgStore
-from dure_mem.infra.upstage import llm_client
 from dure_mem.infra.upstage.fake import FakeLlm
 from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.ports.llm import Condition, ExtractedClaimDraft, Extraction, LlmPort
@@ -546,7 +545,7 @@ async def test_too_little_time_left_for_the_llm_leaves_the_record_judging_pendin
     now = datetime(2026, 12, 20, tzinfo=UTC)
     llm = SolarLlm(LlmSettings("test-key", budget_usd=None), calls=rig(script, now=now).calls, prompt_hmac=PROMPT_HMAC)
 
-    with anyio.fail_after(llm_client.MIN_SECONDS_LEFT - 1):
+    with anyio.fail_after(4):  # under the 5 s a chat call needs
         result = outcome(await service(store, llm).record(writer(), TEXT))
 
     assert (result.outcome, result.reason) == ("queued_for_judging", "llm_unavailable")

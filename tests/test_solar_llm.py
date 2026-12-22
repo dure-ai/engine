@@ -1,5 +1,6 @@
 """The Solar adapter's guards, with a scripted transport (no network, no waiting)."""
 
+import dataclasses
 import hmac
 import json
 import logging
@@ -13,29 +14,46 @@ import anyio
 import httpx2
 import pytest
 
-from dure_mem.config import LlmSettings
+from dure_mem.config import CHAT_MIN_SECONDS_LEFT, LlmSettings
 from dure_mem.domain.gates import quote_span
 from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.upstage import pricing
 from dure_mem.infra.upstage.fake import FakeLlm
-from dure_mem.infra.upstage.llm_client import SolarLlm
+from dure_mem.infra.upstage.llm_client import SolarLlm, read_chat_200
 from dure_mem.infra.upstage.model_ids import ModelIdWarnings
 from dure_mem.infra.upstage.pricing import CHAT_MAX_REPORTED_TOKENS, PriceBand
 from dure_mem.infra.upstage.transport import HttpResponse, HttpTransport, Transport
-from dure_mem.ports.ledger import LedgerRow
+from dure_mem.ports.deadline import REQUEST_DEADLINE
+from dure_mem.ports.ledger import LedgerRow, TokenUsage
 from dure_mem.ports.llm import (
+    Comparison,
     Condition,
     ExistingKnowledgeBrief,
     ExtractedClaimDraft,
+    Extraction,
     Inconsistency,
+    LlmCallMeta,
     LlmComparisonResult,
     LlmPort,
     RationaleCode,
     Verdict,
 )
 from tests.redirect_servers import RedirectServers, serving_redirects
-from tests.solar_doubles import PROMPT_HMAC, SCOPE, Gate, Rig, Script, Sent, Unsent, rig
+from tests.solar_doubles import (
+    API_KEY,
+    PROMPT_HMAC,
+    SCOPE,
+    BlockingLedger,
+    Gate,
+    Hang,
+    Rig,
+    Script,
+    Sent,
+    Unsent,
+    cancel_when_blocked,
+    rig,
+)
 from tests.untyped import JsonObject, json_list, json_object
 
 pytestmark = pytest.mark.anyio
@@ -111,7 +129,7 @@ def json_schema(sent: Sent) -> JsonObject:
 
 def solar(r: Rig, **settings: object) -> SolarLlm:
     """A SolarLlm on r's PaidCalls; settings are LlmSettings fields other than the key."""
-    return SolarLlm(replace(LlmSettings("test-key", budget_usd=r.budget.cap_usd), **settings), calls=r.calls, prompt_hmac=PROMPT_HMAC)
+    return SolarLlm(replace(LlmSettings(API_KEY, budget_usd=None), **settings), calls=r.calls, prompt_hmac=PROMPT_HMAC)
 
 
 def client(
@@ -459,11 +477,10 @@ async def test_the_reservation_is_released_when_a_call_fails(response: HttpRespo
 # Construction
 
 
-async def test_a_price_table_that_does_not_cover_the_start_time_fails_at_construction(monkeypatch: pytest.MonkeyPatch):
+async def test_a_price_table_that_does_not_cover_the_start_time_fails_at_construction():
     ended = PriceBand("ended", None, datetime(2026, 1, 1, tzinfo=UTC), 0.01, 0.04, 0.001)
-    monkeypatch.setattr(pricing, "PRICES", (ended,))
     with pytest.raises(LookupError, match="no price band"):
-        client(Script())
+        SolarLlm(LlmSettings(API_KEY, budget_usd=None), calls=rig(Script(), now=NOW).calls, prompt_hmac=PROMPT_HMAC, prices=(ended,))
 
 
 # 429 and retries
@@ -534,27 +551,6 @@ async def test_429_then_success_writes_one_ledger_row():
 # Transport failures
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        HttpResponse(500, {}, b"oops"),
-        httpx2.ReadError("reset"),
-        httpx2.ReadTimeout("timed out"),
-        httpx2.RemoteProtocolError("incomplete body"),
-        httpx2.RemoteProtocolError("Server disconnected without sending a response."),
-        httpx2.DecodingError("bad gzip"),
-        Unsent(httpx2.ConnectError("refused")),
-        Unsent(httpx2.ConnectError("Name or service not known")),
-    ],
-    ids=["http-500", "reset", "timeout", "incomplete-read", "remote-disconnected", "decoding", "refused", "dns"],
-)
-async def test_http_and_network_errors_are_llm_errors(failure: HttpResponse | Exception | Unsent):
-    llm, _ = client(Script(failure))
-    with pytest.raises(LlmUnavailableError) as e:
-        await llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
-    assert e.value.reason == "llm_error"
-
-
 async def test_a_non_200_body_is_neither_logged_nor_put_in_the_error(caplog: pytest.LogCaptureFixture):
     """A 400 can quote the input, and a log line is out of reach of a targeted delete, so only the length is logged."""
     body = b'{"error": "input rejected: private note"}'
@@ -563,101 +559,7 @@ async def test_a_non_200_body_is_neither_logged_nor_put_in_the_error(caplog: pyt
         await llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     assert "private note" not in str(e.value)
     assert not any("private note" in r.getMessage() for r in caplog.records)
-    assert f"LLM HTTP 400 ({len(body)}-byte body)" in [r.getMessage() for r in caplog.records]
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [
-        httpx2.ReadTimeout("timed out"),
-        httpx2.ReadError("reset"),
-        httpx2.RemoteProtocolError("incomplete body"),
-        httpx2.RemoteProtocolError("Server disconnected without sending a response."),
-    ],
-    ids=["timeout", "reset", "incomplete-read", "remote-disconnected"],
-)
-async def test_a_request_lost_after_sending_records_an_estimate(failure: Exception):
-    llm, r = client(Script(failure))
-    with pytest.raises(LlmUnavailableError):
-        await llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
-    (row,) = r.rows
-    assert row.usage.is_estimate is True
-    assert row.estimated_usd > 0
-    assert r.budget.spent_usd == row.estimated_usd
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [
-        httpx2.ConnectError("refused"),
-        httpx2.ConnectError("Name or service not known"),
-        httpx2.ConnectTimeout("timed out"),
-        httpx2.ConnectError("handshake failure"),
-        httpx2.ConnectError("Network is unreachable"),
-        httpx2.ProxyError("tunnel refused"),
-        httpx2.PoolTimeout("no connection free"),
-        httpx2.WriteError("Broken pipe"),
-        httpx2.UnsupportedProtocol("unknown url type"),
-    ],
-    ids=["refused", "dns", "connect-timeout", "tls", "unreachable", "proxy", "pool", "body-write", "protocol"],
-)
-async def test_a_request_that_never_arrived_whole_costs_nothing(failure: Exception):
-    """Any failure before the request body is written whole, whatever its type."""
-    llm, r = client(Script(Unsent(failure)))
-    with pytest.raises(LlmUnavailableError):
-        await llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
-    assert r.rows == []
-    assert r.budget.spent_usd == 0
-
-
-LIMITED = HttpResponse(429, {}, b"{}")
-
-
-@pytest.mark.parametrize(
-    ("responses", "reason", "charged"),
-    [
-        ([Unsent(httpx2.ConnectError("refused"))], "llm_error", None),
-        ([httpx2.ReadError("reset")], "llm_error", (100, True)),
-        ([HttpResponse(500, {}, b"oops")], "llm_error", None),
-        ([LIMITED, LIMITED, LIMITED, LIMITED], "llm_rate_limited", None),
-        ([HttpResponse(200, {}, b"not json")], "invalid_response", (100, True)),
-        ([ok(judge())], None, (200, False)),
-    ],
-    ids=["never-sent", "sent-and-lost", "error-status", "rate-limited", "unreadable-200", "answered"],
-)
-async def test_each_outcome_is_charged_as_the_billing_table_says(
-    responses: list[HttpResponse | Exception | Unsent], reason: str | None, charged: tuple[int, bool] | None
-):
-    """Never sent, an error status and running out of 429 retries are not billed. A lost request and an unreadable
-    200 may have been billed, so they charge the reservation: max_tokens (100) as an estimate. An answer charges the
-    usage it reports (DEFAULT_USAGE, 200 output tokens). `charged` is (output_tokens, usd_is_estimate) of the row."""
-    llm, r = client(Script(*responses), max_tokens=100)
-    try:
-        await llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
-        failed = None
-    except LlmUnavailableError as e:
-        failed = e.reason
-    assert failed == reason
-    assert [(row.usage.output_tokens, row.usage.is_estimate) for row in r.rows] == ([] if charged is None else [charged])
-    assert all(row.model == "solar-mini-4-5-261203" for row in r.rows)
-    assert r.budget.spent_usd == sum(row.estimated_usd for row in r.rows)
-    assert r.budget.reserved_usd == 0
-
-
-@pytest.mark.parametrize(
-    ("failure", "step"),
-    [
-        (refused := httpx2.ConnectError("refused"), Unsent(refused)),
-        (reset := httpx2.ReadError("reset"), reset),
-    ],
-    ids=["never-sent", "sent-and-lost"],
-)
-async def test_a_transport_failure_keeps_the_transport_error_as_its_cause(failure: Exception, step: Exception | Unsent):
-    llm, _ = client(Script(step))
-    with pytest.raises(LlmUnavailableError) as e:
-        await llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
-    assert str(e.value).endswith(type(failure).__name__)
-    assert e.value.__cause__ is failure
+    assert f"LLM HTTP 400 ({len(body)}-byte body); not charged" in [r.getMessage() for r in caplog.records]
 
 
 # Usage and the ledger
@@ -981,6 +883,71 @@ async def test_fake_returns_its_stored_values_without_copying_them():
     fake = FakeLlm(claims=[CANDIDATE])
     first = await fake.extract_claims("text", previous_text=None, scope=SCOPE)
     assert await fake.extract_claims("text", previous_text=None, scope=SCOPE) is first
+    judged = await fake.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert await fake.compare_claim(CANDIDATE, EXISTING, scope=SCOPE) is judged
+
+
+META = LlmCallMeta("m@p", TokenUsage(1, 2), 0.5)
+
+
+@pytest.mark.parametrize(
+    ("value", "field"),
+    [
+        (Extraction((CANDIDATE,), ("s",), META), "claims"),
+        (Comparison(comparison("new", None, 1.0, None, True, "unrelated"), META), "result"),
+        (META, "usage"),
+    ],
+    ids=["extraction", "comparison", "meta"],
+)
+async def test_the_port_values_are_frozen(value: object, field: str):
+    """A pipeline step that holds one cannot change what another step was given."""
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(value, field, None)
+
+
+async def test_an_extraction_holds_tuples():
+    extraction = await FakeLlm(claims=[CANDIDATE], unclaimed=["s"]).extract_claims("t", previous_text=None, scope=SCOPE)
+    assert (type(extraction.claims), type(extraction.unclaimed_sentences)) == (tuple, tuple)
+
+
+async def test_an_answer_keeps_the_models_text_out_of_its_repr():
+    """The text quotes the input; a log line that prints the value is out of reach of a targeted delete."""
+    answer = read_chat_200(ok(judge(), raw_content="private note").body, payload="{}")
+    assert "private note" not in repr(answer)
+
+
+# The minimum time a chat call needs
+
+
+async def test_a_chat_call_needs_five_seconds_before_its_requests_time_limit():
+    assert CHAT_MIN_SECONDS_LEFT == 5.0
+
+
+@pytest.mark.parametrize(("left", "sent"), [(4.5, False), (5.5, True)], ids=["short", "enough"])
+async def test_a_chat_call_is_sent_only_with_its_minimum_time_left(left: float, sent: bool):
+    script = Script(ok(judge()))
+    llm, r = client(script)
+    token = REQUEST_DEADLINE.set(anyio.current_time() + left)
+    try:
+        result = await judge_for(llm, "org-1")
+    finally:
+        REQUEST_DEADLINE.reset(token)
+    assert (len(script.sent), isinstance(result, LlmUnavailableError)) == (int(sent), not sent)
+    assert len(r.rows) == int(sent)
+
+
+# A cancel through the client
+
+
+@pytest.mark.parametrize(("written", "rows"), [(False, 0), (True, 1)], ids=["not-sent", "request-out"])
+async def test_a_cancelled_call_goes_on_as_a_cancel_and_is_charged_only_with_its_request_out(written: bool, rows: int):
+    llm, r = client(Hang(written=written))
+
+    await cancel_when_blocked(lambda: llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE))
+
+    assert len(r.rows) == rows
+    assert r.budget.reserved_usd == 0
+    assert all(row.usage.is_estimate and row.purpose == "judge" for row in r.rows)
 
 
 async def test_fake_fails_with_a_new_error_each_time():
@@ -1033,11 +1000,10 @@ def judge_gate() -> Gate:
     return Gate(org_in_candidate, lambda request: ok(judge()))
 
 
-def gated(gate: Gate, *, budget: float | None = None, **settings: object) -> tuple[SolarLlm, Rig]:
-    """A SolarLlm on gate, with its slots from settings' limits."""
-    limits = replace(LlmSettings("k", budget_usd=budget), **settings)
-    r = rig(gate, now=NOW, cap=budget, per_org=limits.max_concurrent_per_org, per_key=limits.max_concurrent_per_key)
-    return solar(r, **settings), r
+def gated(gate: Gate, *, budget: float | None = None, per_org: int = 4, per_key: int = 8) -> tuple[SolarLlm, Rig]:
+    """A SolarLlm on gate, with slots of per_org and per_key."""
+    r = rig(gate, now=NOW, cap=budget, per_org=per_org, per_key=per_key)
+    return solar(r), r
 
 
 async def judge_for(llm: SolarLlm, org: str) -> object:
@@ -1078,7 +1044,7 @@ async def reservation_of_one_call(org: str, *, now: datetime = NOW) -> float:
 
 async def test_calls_per_org_are_limited_and_other_orgs_are_not_held_up():
     gate = judge_gate()
-    llm, _ = gated(gate, max_concurrent_per_org=2)
+    llm, _ = gated(gate, per_org=2)
     results: list[object] = []
     async with anyio.create_task_group() as tg:
         await start_calls(tg, llm, ["org-a"] * 5 + ["org-b"] * 2, results)
@@ -1093,7 +1059,7 @@ async def test_a_call_waiting_for_its_org_slot_holds_no_reservation():
     """Room for two reservations: org-a's queued call must not take the second one from org-b."""
     one_call = await reservation_of_one_call("org-a")
     gate = judge_gate()
-    llm, r = gated(gate, budget=one_call * 2.5, max_concurrent_per_org=1)
+    llm, r = gated(gate, budget=one_call * 2.5, per_org=1)
     results: list[object] = []
     async with anyio.create_task_group() as tg:
         await start_calls(tg, llm, ["org-a", "org-a"], results)
@@ -1107,7 +1073,7 @@ async def test_a_call_waiting_for_its_org_slot_holds_no_reservation():
 
 async def test_calls_across_orgs_are_limited_per_api_key():
     gate = judge_gate()
-    llm, _ = gated(gate, max_concurrent_per_org=2, max_concurrent_per_key=3)
+    llm, _ = gated(gate, per_org=2, per_key=3)
     results: list[object] = []
     async with anyio.create_task_group() as tg:
         await start_calls(tg, llm, ["org-a", "org-a", "org-b", "org-b"], results)
@@ -1120,7 +1086,7 @@ async def test_calls_across_orgs_are_limited_per_api_key():
 async def test_a_call_waiting_for_its_org_slot_holds_no_key_slot():
     """The org slot is taken before the key slot, so org-a's queued calls cannot hold the key slots that org-b needs."""
     gate = judge_gate()
-    llm, _ = gated(gate, max_concurrent_per_org=1, max_concurrent_per_key=2)
+    llm, _ = gated(gate, per_org=1, per_key=2)
     results: list[object] = []
     async with anyio.create_task_group() as tg:
         await start_calls(tg, llm, ["org-a", "org-a", "org-a"], results)
@@ -1136,7 +1102,7 @@ async def test_a_call_waiting_for_a_key_slot_holds_no_reservation():
     refused and runs once the first call is done."""
     one_call = await reservation_of_one_call("org-1")
     gate = judge_gate()
-    llm, r = gated(gate, budget=one_call * 1.5, max_concurrent_per_key=1)
+    llm, r = gated(gate, budget=one_call * 1.5, per_key=1)
     results: list[object] = []
     async with anyio.create_task_group() as tg:
         await start_calls(tg, llm, ["org-1", "org-2"], results)
@@ -1153,7 +1119,7 @@ async def test_a_call_that_waits_for_its_slot_across_a_price_change_is_priced_at
     now = [before]
     gate = judge_gate()
     r = rig(gate, now=NOW, per_org=1, clock=lambda: now[0])
-    llm = solar(r, max_concurrent_per_org=1)
+    llm = solar(r)
     results: list[object] = []
     async with anyio.create_task_group() as tg:
         await start_calls(tg, llm, ["org-a"], results)  # holds org-a's slot until the gate opens
@@ -1181,19 +1147,6 @@ async def test_budget_counts_calls_still_in_flight():
     assert [e.reason for e in refused] == ["budget_exceeded"]
     assert r.budget.spent_usd > 0
     assert r.budget.reserved_usd == 0
-
-
-class BlockingLedger:
-    """A ledger that keeps its rows and holds the first row's write until release is set."""
-
-    def __init__(self) -> None:
-        self.rows: list[LedgerRow] = []
-        self.release = anyio.Event()
-
-    async def __call__(self, row: LedgerRow) -> None:
-        self.rows.append(row)
-        if len(self.rows) == 1:
-            await self.release.wait()
 
 
 async def test_a_call_counts_once_while_its_ledger_row_is_written():
@@ -1226,33 +1179,8 @@ async def test_a_failing_prompt_hmac_fails_before_anything_is_sent():
 
     script = Script(ok(judge()))
     r = rig(script, now=NOW, cap=1.0)
-    llm = SolarLlm(LlmSettings("k", budget_usd=1.0), calls=r.calls, prompt_hmac=failing_hmac)
+    llm = SolarLlm(LlmSettings(API_KEY, budget_usd=None), calls=r.calls, prompt_hmac=failing_hmac)
     with pytest.raises(RuntimeError):
         await llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     assert script.sent == []
     assert (r.budget.spent_usd, r.budget.reserved_usd) == (0, 0)
-
-
-@pytest.mark.parametrize(
-    ("limits", "second_org"),
-    [({"max_concurrent_per_org": 1}, "org-a"), ({"max_concurrent_per_key": 1}, "org-b")],
-    ids=["org-slot", "key-slot"],
-)
-async def test_a_slow_ledger_write_holds_no_slot(limits: dict[str, int], second_org: str):
-    """The ledger row is written after the slots are released: with one slot, a second call is sent while the first
-    call's sink is still writing."""
-    ledger = BlockingLedger()
-    script = Script(ok(judge()), ok(judge()))
-    settings = replace(LlmSettings("k", budget_usd=None), **limits)
-    r = rig(
-        script, now=NOW, per_org=settings.max_concurrent_per_org, per_key=settings.max_concurrent_per_key, ledger=ledger
-    )
-    llm = solar(r, **limits)
-    results: list[object] = []
-    async with anyio.create_task_group() as tg:
-        await start_calls(tg, llm, ["org-a"], results)  # waits in the ledger write
-        with anyio.fail_after(30):  # above the chat call's MIN_SECONDS_LEFT, so the call is sent
-            results.append(await judge_for(llm, second_org))
-        assert len(script.sent) == 2
-        ledger.release.set()
-    assert not any(isinstance(result, Exception) for result in results)

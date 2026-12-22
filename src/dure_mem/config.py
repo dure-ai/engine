@@ -215,6 +215,12 @@ ALLOWED_ORIGINS_ENV = "DURE_ALLOWED_ORIGINS"
 MAX_REQUEST_BODY_ENV = "DURE_MAX_REQUEST_BODY_BYTES"
 REQUEST_TIME_LIMIT_ENV = "DURE_REQUEST_TIME_LIMIT_S"
 
+# A model call with less time than this left before its request's time limit is not sent: it would most likely be cut
+# off once sent, and be charged its whole reservation for no answer. A chat answer takes seconds; an embedding
+# answers well within its minimum.
+CHAT_MIN_SECONDS_LEFT = 5.0
+EMBED_MIN_SECONDS_LEFT = 2.0
+
 _MAX_PORT = 65535
 
 # A lowercase name, IPv4 address or bracketed IPv6 address. nginx lowercases $host, and the SDK compares exactly,
@@ -310,6 +316,17 @@ class ServerSettings:
         if problems:
             raise ValueError("invalid server settings: " + "; ".join(problems))
 
+    def time_limit_warning(self) -> str | None:
+        """Why request_time_limit_s leaves no room for a chat call, or None. Such a limit is valid for the HTTP
+        boundary, and the tests of the time limit use one, but in a server every chat call would be refused before it
+        is sent (infra/upstage/paid_call.py), which looks like a provider outage. dure-serve logs it at startup."""
+        if self.request_time_limit_s > CHAT_MIN_SECONDS_LEFT:
+            return None
+        return (
+            f"{REQUEST_TIME_LIMIT_ENV}={self.request_time_limit_s} is not above the {CHAT_MIN_SECONDS_LEFT} s a chat "
+            "call needs before its request's time limit, so every chat call will be refused before it is sent"
+        )
+
     @classmethod
     def from_env(cls) -> ServerSettings:
         """Unset and empty both mean "not set" and keep the default."""
@@ -351,7 +368,8 @@ def check_endpoint(owner: str, base_url: str, timeout: float) -> None:
     """Refuses an endpoint the API key must not be sent to, or a timeout that is not a finite number of seconds above
     0. The key goes out as a Bearer header, so the URL must be https; plain http is allowed only to a loopback host,
     for a test server on the same machine."""
-    # urllib would strip or keep these and fail only when the request is sent; refuse them where they are read.
+    # httpx2 would percent-encode these into another URL and send the key there without a word; refuse them where
+    # they are read.
     if base_url != base_url.strip():
         raise ValueError(f"{owner}.base_url has spaces or other whitespace around it, got {base_url!r}")
     if not base_url.isprintable():
@@ -388,8 +406,9 @@ LLM_BUDGET_ENV = "DURE_LLM_BUDGET_USD"
 
 
 def llm_api_key_problem(api_key: str) -> str | None:
-    """Why the key cannot be sent as a header, or None. http.client rejects such a key only when the request is sent,
-    and its message prints the whole header, so LlmSettings checks it up front."""
+    """Why the key cannot be sent as a header, or None. httpx2 takes a key with a line break or a space until the
+    request is sent, and a non-ASCII key raises UnicodeEncodeError, not a transport error, so LlmSettings checks it up
+    front."""
     if not api_key:
         return "is empty"
     if not api_key.isascii() or not api_key.isprintable() or " " in api_key:

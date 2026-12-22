@@ -12,6 +12,9 @@ class CallSlots:
     The provider's rate limit is per API key, so the key limit caps all orgs together, and the org limit keeps one
     org's burst from taking the whole key. A slot is held through the 429 waits too, so a throttled org backs off
     instead of queueing more requests. The slots belong to the event loop they are first used on.
+
+    An org's semaphore is kept for the life of the process, not pruned when it is free: orgs are created by an
+    operator command, so there are as many as a deployment has tenants, and a semaphore is a few hundred bytes.
     """
 
     def __init__(self, *, per_org: int, per_key: int) -> None:

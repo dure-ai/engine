@@ -5,8 +5,8 @@ Each test file keeps its own date constant: the chat and embedding tests sit in 
 """
 
 import json
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Coroutine, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 
 import anyio
@@ -21,6 +21,8 @@ from dure_mem.ports.ledger import LedgerRow, LedgerSink
 
 SCOPE = ScopeRef("org-1", "team", "team-a")
 PROMPT_HMAC = hmac_sha256(b"test-hmac-key")
+# The key every rig sends with; a client's settings must name the same one.
+API_KEY = "test-key"
 
 type Request = dict[str, object]
 
@@ -100,14 +102,52 @@ class Gate:
         return self._answer(request)
 
 
-@dataclass
+class Hang:
+    """A Transport that hangs until cancelled, before or after it reports the body written whole."""
+
+    def __init__(self, *, written: bool) -> None:
+        self._written = written
+
+    async def __call__(
+        self, url: str, headers: Mapping[str, str], body: bytes, timeout: float, *, on_sent: Callable[[], None]
+    ) -> HttpResponse:
+        if self._written:
+            on_sent()
+        await anyio.sleep_forever()
+        raise AssertionError("sleep_forever returned")
+
+
+async def cancel_when_blocked(run: Callable[[], Coroutine[object, object, object]]) -> None:
+    """Starts run, cancels it once every task is waiting, and checks that the cancel left it."""
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run)
+            await anyio.wait_all_tasks_blocked()
+            scope.cancel()
+    assert scope.cancelled_caught
+
+
+class BlockingLedger:
+    """A ledger that keeps its rows and holds the first row's write until release is set."""
+
+    def __init__(self) -> None:
+        self.rows: list[LedgerRow] = []
+        self.release = anyio.Event()
+
+    async def __call__(self, row: LedgerRow) -> None:
+        self.rows.append(row)
+        if len(self.rows) == 1:
+            await self.release.wait()
+
+
+@dataclass(frozen=True)
 class Rig:
     """A PaidCalls on a transport double, and what a test reads after its calls."""
 
     calls: PaidCalls
     budget: BudgetGuard
-    rows: list[LedgerRow] = field(default_factory=list[LedgerRow])
-    sleeps: list[float] = field(default_factory=list[float])
+    rows: list[LedgerRow]
+    sleeps: list[float]
 
 
 def rig(  # noqa: PLR0913 - each is a collaborator a test may set
@@ -135,6 +175,7 @@ def rig(  # noqa: PLR0913 - each is a collaborator a test may set
 
     guard = BudgetGuard(cap) if budget is None else budget
     calls = PaidCalls(
+        api_key=API_KEY,
         budget=guard,
         slots=CallSlots(per_org=per_org, per_key=per_key),
         ledger=keep if ledger is None else ledger,

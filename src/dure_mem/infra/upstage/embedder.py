@@ -9,6 +9,10 @@ cap and one per-key limit.
 
 When a later batch fails, the earlier batches are paid and in the ledger, and the call still raises: the port returns
 all the vectors or none.
+
+The reader runs on the event loop: about 28 ms for a full batch (100 texts of 1024 values), 10 ms of it json.loads.
+It is pure and bounded by the batch size, and a worker thread would add a point where a cancel can land between a paid
+200 and its charge.
 """
 
 import json
@@ -17,21 +21,25 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import cast
 
-from dure_mem.config import EMBED_MAX_REQUEST_TOKENS, EMBED_PASSAGE_MODEL, EMBED_QUERY_MODEL, EmbedSettings
+from dure_mem.config import (
+    EMBED_MAX_REQUEST_TOKENS,
+    EMBED_MIN_SECONDS_LEFT,
+    EMBED_PASSAGE_MODEL,
+    EMBED_QUERY_MODEL,
+    EmbedSettings,
+)
 from dure_mem.domain.models import ScopeRef
-from dure_mem.domain.text_norm import nfc
+from dure_mem.domain.text_norm import nfc, nfc_texts
 from dure_mem.domain.vectors import vector_problem
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.upstage.model_ids import ModelIdWarnings
 from dure_mem.infra.upstage.paid_call import Endpoint, Paid, PaidCalls, paid_request
-from dure_mem.infra.upstage.pricing import EMBED_PRICES, reported_count
-from dure_mem.infra.upstage.transport import Unreadable
+from dure_mem.infra.upstage.pricing import EMBED_PRICES, PriceBand, reported_count
+from dure_mem.infra.upstage.transport import Unreadable, json_envelope, reported_model_id
 from dure_mem.ports.embedder import EMBEDDING_DIM, EmbedCallMeta, EmbeddedPassages, EmbeddedQuery, Vector
 from dure_mem.ports.ledger import TokenUsage
 
-# An embedding request with less time than this left before its request's time limit is not sent. An embedding
-# answers well within it.
-MIN_SECONDS_LEFT = 2.0
+CLIENT_NAME = "Embedding"  # in log lines
 
 
 @dataclass(frozen=True)
@@ -79,17 +87,24 @@ def _input_tokens(value: object) -> int | None:
 
 def read_embeddings_200(body: bytes, *, count: int, estimate: TokenUsage) -> Embedded | Unreadable:
     """The reader for an embeddings 200 body sent with count inputs, charged at estimate when it reports no usable
-    count.
+    count."""
+    fields = json_envelope(body)
+    if isinstance(fields, Unreadable):
+        return fields
+    vectors = _vectors_in_order(fields.get("data"), count)
+    if isinstance(vectors, Unreadable):
+        return vectors
+    tokens = _input_tokens(fields.get("usage"))
+    return Embedded(
+        vectors=vectors,
+        model_id=reported_model_id(fields.get("model")),
+        usage=estimate if tokens is None else TokenUsage(tokens, 0),
+    )
 
-    Each item names the input it belongs to by its index, so the vectors are put in input order by index, not by
-    their place in the list.
-    """
-    try:
-        out = json.loads(body)
-    except ValueError as e:
-        return Unreadable(f"envelope: {e}")
-    envelope = cast("dict[str, object]", out) if isinstance(out, dict) else {}
-    data = envelope.get("data")
+
+def _vectors_in_order(data: object, count: int) -> tuple[Vector, ...] | Unreadable:
+    """One valid vector per input, from the response's data list. Each item names the input it belongs to by its
+    index, so the vectors are put in input order by index, not by their place in the list."""
     if not isinstance(data, list):
         return Unreadable("envelope: no data list")
     items = cast("list[object]", data)
@@ -105,36 +120,38 @@ def read_embeddings_200(body: bytes, *, count: int, estimate: TokenUsage) -> Emb
         if isinstance(vector, str):
             return Unreadable(f"embedding {index} {vector}")
         by_index[index] = vector
-    model_id = envelope.get("model")
-    tokens = _input_tokens(envelope.get("usage"))
-    return Embedded(
-        vectors=tuple(by_index[i] for i in range(count)),
-        model_id=model_id if isinstance(model_id, str) and model_id else None,
-        usage=estimate if tokens is None else TokenUsage(tokens, 0),
-    )
+    return tuple(by_index[i] for i in range(count))
 
 
 class SolarEmbedder:
     """EmbedderPort on Upstage Solar Embedding 2."""
 
-    def __init__(self, settings: EmbedSettings, *, calls: PaidCalls, prompt_hmac: Callable[[bytes], bytes]) -> None:
+    def __init__(
+        self,
+        settings: EmbedSettings,
+        *,
+        calls: PaidCalls,
+        prompt_hmac: Callable[[bytes], bytes],
+        prices: tuple[PriceBand, ...] = EMBED_PRICES,
+    ) -> None:
         """calls is the PaidCalls that SolarLlm uses on the same API key, so both clients count against one cap and
-        one per-key limit. prompt_hmac is the keyed hash of a request body, so the texts themselves are never
-        stored."""
-        self._endpoint = Endpoint(
-            name="Embedding",
-            url=settings.base_url.rstrip("/") + "/embeddings",
-            headers={"Authorization": f"Bearer {settings.api_key}", "Content-Type": "application/json"},
+        one per-key limit; another key's is refused. prompt_hmac is the keyed hash of a request body, so the texts
+        themselves are never stored."""
+        calls.check_key(settings.api_key)
+        calls.check_prices_cover_now(prices)
+        self._endpoint = Endpoint.under(
+            settings.base_url,
+            "/embeddings",
+            name=CLIENT_NAME,
             timeout=settings.timeout,
-            prices=EMBED_PRICES,
-            min_seconds_left=MIN_SECONDS_LEFT,
+            prices=prices,
+            min_seconds_left=EMBED_MIN_SECONDS_LEFT,
         )
-        _ = calls.band_now(self._endpoint.prices)
         self._settings = settings
         self._calls = calls
         self._prompt_hmac = prompt_hmac
         self._model_id_warnings = {
-            model: ModelIdWarnings(model, "Embedder") for model in (EMBED_PASSAGE_MODEL, EMBED_QUERY_MODEL)
+            model: ModelIdWarnings(model, CLIENT_NAME) for model in (EMBED_PASSAGE_MODEL, EMBED_QUERY_MODEL)
         }
 
     @property
@@ -148,26 +165,24 @@ class SolarEmbedder:
     async def embed_passages(
         self, texts: Sequence[str], *, scope: ScopeRef, record_id: int | None = None
     ) -> EmbeddedPassages:
-        if isinstance(texts, str):
-            # A str is a sequence of its characters, and each one would be sent and paid for as an input.
-            raise TypeError("texts must be a sequence of texts, not one string")
-        # Every text is normalized before the first request, so a bad one raises before any batch is paid for.
-        sent = [nfc(text) for text in texts]
+        # Every text is checked before the first request, so a bad one raises before any batch is paid for.
+        sent = nfc_texts(texts)
         batches = [await self._call(self.passage_model, batch, scope, record_id) for batch in self._batches(sent)]
         if not batches:
             return EmbeddedPassages((), EmbedCallMeta(self.passage_model, TokenUsage(0, 0), 0.0))
+        rows = [b.row for b in batches]
         usage = TokenUsage(
-            sum(b.usage.input_tokens for b in batches), 0, is_estimate=any(b.usage.is_estimate for b in batches)
+            sum(r.usage.input_tokens for r in rows), 0, is_estimate=any(r.usage.is_estimate for r in rows)
         )
         return EmbeddedPassages(
             tuple(vector for b in batches for vector in b.answer.vectors),
-            EmbedCallMeta(_one_model([b.model for b in batches]), usage, sum(b.estimated_usd for b in batches)),
+            EmbedCallMeta(_one_model([r.model for r in rows]), usage, sum(r.estimated_usd for r in rows)),
         )
 
     async def embed_query(self, text: str, *, scope: ScopeRef) -> EmbeddedQuery:
         paid = await self._call(self.query_model, [nfc(text)], scope, None)
-        (vector,) = paid.answer.vectors
-        return EmbeddedQuery(vector, EmbedCallMeta(paid.model, paid.usage, paid.estimated_usd))
+        (vector,) = paid.answer.vectors  # the reader checked one vector per input
+        return EmbeddedQuery(vector, EmbedCallMeta(paid.row.model, paid.row.usage, paid.row.estimated_usd))
 
     def _batches(self, texts: list[str]) -> Iterator[list[str]]:
         """texts in order, cut into requests within both of the provider's limits.
@@ -198,8 +213,6 @@ class SolarEmbedder:
             max_output_tokens=0,
             prompt_hmac=self._prompt_hmac,
         )
-        paid = await self._calls.run(
-            request, partial(read_embeddings_200, count=len(texts), estimate=request.estimate)
-        )
-        self._model_id_warnings[model].note(paid.model)
+        paid = await self._calls.run(request, partial(read_embeddings_200, count=len(texts), estimate=request.estimate))
+        self._model_id_warnings[model].note(paid.row.model)
         return paid

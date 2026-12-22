@@ -6,7 +6,7 @@ from collections.abc import Sequence
 
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.terms import index_terms
-from dure_mem.domain.text_norm import nfc
+from dure_mem.domain.text_norm import nfc, nfc_texts
 from dure_mem.errors import LlmFailureReason, LlmUnavailableError
 from dure_mem.ports.embedder import EMBEDDING_DIM, EmbedCallMeta, EmbeddedPassages, EmbeddedQuery, Vector
 from dure_mem.ports.ledger import TokenUsage
@@ -41,7 +41,8 @@ class HashEmbedder:
 
     It checks its input in the real adapter's order, so a pipeline tested on it sees the same errors: a bare str
     raises TypeError and a surrogate raises SurrogateError, both before any call, and an empty list makes no call.
-    Only a call is recorded in `calls`, and only a call fails with `fail_with`.
+    Only a call is recorded in `calls`, and only a call fails with `fail_with`. It hashes on the event loop, which is
+    fine for tests and offline runs and is why it is not for a server under load.
     """
 
     passage_model = HASH_MODEL
@@ -61,10 +62,7 @@ class HashEmbedder:
     async def embed_passages(
         self, texts: Sequence[str], *, scope: ScopeRef, record_id: int | None = None
     ) -> EmbeddedPassages:
-        if isinstance(texts, str):
-            # The same refusal as SolarEmbedder, so a test on the fake finds the mistake too.
-            raise TypeError("texts must be a sequence of texts, not one string")
-        sent = [nfc(text) for text in texts]
+        sent = nfc_texts(texts)  # the same input rule as SolarEmbedder, so a test on the fake finds a mistake too
         if not sent:
             return EmbeddedPassages((), _FREE)
         return EmbeddedPassages(self._call("passages", sent), _FREE)

@@ -16,22 +16,24 @@ log = logging.getLogger(__name__)
 
 
 class Reservation:
-    """One call's hold on the budget. It closes once: charged with what the call may have cost, or released."""
+    """One call's hold on the budget. It closes once: charged with what the call may have cost, or released. A charge
+    after the reservation closed raises; a release after a charge does nothing, so the guard can release in a finally
+    whatever happened before."""
 
-    def __init__(self, estimate_usd: float, close: Callable[[float], None]) -> None:
-        self.estimate_usd = estimate_usd
-        self._close: Callable[[float], None] | None = close  # takes the USD spent; None once closed
+    def __init__(self, close: Callable[[float], None]) -> None:
+        """close settles the hold with the USD spent: the guard's own arithmetic for this reservation."""
+        self._close: Callable[[float], None] | None = close  # None once closed
 
     def charge(self, spent_usd: float) -> None:
         """Swap the estimate for spent_usd, so the call counts once, at its cost."""
-        self._take()(spent_usd)
+        self._closing()(spent_usd)
 
     def release(self) -> None:
         """Give the estimate back unspent. Does nothing once the reservation is charged."""
         if self._close is not None:
-            self._take()(0.0)
+            self._closing()(0.0)
 
-    def _take(self) -> Callable[[float], None]:
+    def _closing(self) -> Callable[[float], None]:
         close = self._close
         if close is None:
             raise RuntimeError("reservation already closed")
@@ -80,7 +82,7 @@ class BudgetGuard:
             self._reserved -= estimate_usd
             self._spent += spent_usd
 
-        reservation = Reservation(estimate_usd, close)
+        reservation = Reservation(close)
         try:
             yield reservation
         finally:

@@ -8,14 +8,15 @@ whole, so a failure or a cancel up to that point (connecting, the TLS handshake,
 is not billed. From then until its response, the provider may have billed it.
 """
 
+import json
 import logging
 import math
 import traceback
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from http import HTTPStatus
-from typing import Protocol
+from typing import Protocol, cast
 
 import httpx2
 
@@ -36,14 +37,14 @@ _LOGGED_FRAMES = 3
 class HttpResponse:
     status: int
     headers: Mapping[str, str]
-    body: bytes
+    body: bytes = field(repr=False)  # can quote the input, so it stays out of a repr that a log line might print
 
 
 class Transport(Protocol):
     """POSTs body to url and returns the response, an HTTP error status included.
 
-    Calls on_sent once the request body has been written whole, and not before. Raises httpx2.RequestError for a
-    failure that left no response; whether it counts as billed depends only on whether on_sent was called.
+    Calls on_sent once the request body has been written whole, and not before. Raises one of TRANSPORT_FAILURES for
+    a failure that left no response; whether it counts as billed depends only on whether on_sent was called.
     """
 
     async def __call__(
@@ -80,6 +81,13 @@ class HttpTransport:
         return HttpResponse(response.status_code, dict(response.headers.items()), response.content)
 
 
+# The httpcore2 trace events SentWhenWritten depends on (HTTP/1.1; the client does not use HTTP/2). The "started" event
+# carries the request as info["request"]. If an upgrade renames either, on_sent never fires and every call counts as
+# never sent: the real-socket tests in test_paid_call.py and the proxy test in test_solar_transport.py then fail.
+_BODY_STARTED = "http11.send_request_body.started"
+_BODY_COMPLETE = "http11.send_request_body.complete"
+
+
 class SentWhenWritten:
     """A trace hook that calls on_sent once the POST's body has been written whole.
 
@@ -91,14 +99,10 @@ class SentWhenWritten:
         self._writing_post = False
 
     async def __call__(self, event: str, info: Mapping[str, object]) -> None:
-        match event:
-            case "http11.send_request_body.started":
-                request = info.get("request")
-                self._writing_post = getattr(request, "method", None) == b"POST"
-            case "http11.send_request_body.complete" if self._writing_post:
-                self._on_sent()
-            case _:
-                pass
+        if event == _BODY_STARTED:
+            self._writing_post = getattr(info.get("request"), "method", None) == b"POST"
+        elif event == _BODY_COMPLETE and self._writing_post:
+            self._on_sent()
 
 
 def _finite_float(value: str) -> float | None:
@@ -158,7 +162,14 @@ class ErrorStatus:
     """A status other than 200 and 429. The provider does not bill these."""
 
     status: int
-    body: bytes
+    body: bytes = field(repr=False)  # can quote the input
+
+
+@dataclass(frozen=True)
+class Ok[T]:
+    """A 200 that the endpoint's reader read as T."""
+
+    answer: T
 
 
 @dataclass(frozen=True)
@@ -168,8 +179,13 @@ class Unreadable:
     problem: str
 
 
-# T is what the endpoint's reader makes of a readable 200.
-type Outcome[T] = NeverSent | SentAndLost | RateLimited | ErrorStatus | Unreadable | T
+# T is what the endpoint's reader makes of a readable 200. The answer is wrapped, so a match over the six classes is
+# exhaustive and a new outcome class cannot pass for an answer.
+type Outcome[T] = NeverSent | SentAndLost | RateLimited | ErrorStatus | Unreadable | Ok[T]
+
+# What the transport raises for a failure that left no response: httpx2's documented bases. StreamError and InvalidURL
+# are not RequestErrors.
+TRANSPORT_FAILURES = (httpx2.RequestError, httpx2.StreamError, httpx2.InvalidURL)
 
 # One POST of the request, given the hook to call once its body is written whole.
 type Post = Callable[[Callable[[], None]], Awaitable[HttpResponse]]
@@ -187,10 +203,10 @@ class SendProgress:
     def is_out(self) -> bool:
         return self._out
 
-    def sent(self) -> None:
+    def mark_sent(self) -> None:
         self._out = True
 
-    def answered(self) -> None:
+    def mark_answered(self) -> None:
         self._out = False
 
 
@@ -207,7 +223,7 @@ async def send[T](
     that is cancelled meanwhile can tell whether it may have been billed."""
     try:
         resp = await _post_until_not_limited(post, progress, sleep, clock)
-    except httpx2.RequestError as e:
+    except TRANSPORT_FAILURES as e:
         return SentAndLost(e) if progress.is_out else NeverSent(e)
     match resp.status:
         case HTTPStatus.OK:
@@ -232,12 +248,12 @@ async def _post_until_not_limited(
 
 
 async def _post_once(post: Post, progress: SendProgress) -> HttpResponse:
-    resp = await post(progress.sent)
-    progress.answered()
+    resp = await post(progress.mark_sent)
+    progress.mark_answered()
     return resp
 
 
-def _read_or_unreadable[T](read: Callable[[bytes], T | Unreadable], body: bytes) -> T | Unreadable:
+def _read_or_unreadable[T](read: Callable[[bytes], T | Unreadable], body: bytes) -> Ok[T] | Unreadable:
     """read(body), with any exception it raises turned into Unreadable, so a body no reader foresaw, such as JSON
     nested deep enough to raise RecursionError, still fails as a paid, unreadable 200 and not past the port.
 
@@ -245,13 +261,28 @@ def _read_or_unreadable[T](read: Callable[[bytes], T | Unreadable], body: bytes)
     logged at ERROR. Its message is not: it can quote the body, as int() does with a bad literal.
     """
     try:
-        return read(body)
+        answer = read(body)
     except Exception as e:  # noqa: BLE001 - any failure to read a paid 200 is an unreadable answer
         log.error("A 200 reader raised %s at %s", type(e).__name__, _raised_at(e))
         return Unreadable(f"envelope: {type(e).__name__}")
+    return answer if isinstance(answer, Unreadable) else Ok(answer)
 
 
 def _raised_at(e: BaseException) -> str:
     """The innermost frames of e's traceback as file:line in function, without e's message or any local value."""
     frames = traceback.extract_tb(e.__traceback__)[-_LOGGED_FRAMES:]
     return " <- ".join(f"{f.filename.rsplit('/', 1)[-1]}:{f.lineno} in {f.name}" for f in reversed(frames))
+
+
+def json_envelope(body: bytes) -> dict[str, object] | Unreadable:
+    """A 200 body as a JSON object, or Unreadable. The first step of every endpoint's reader."""
+    try:
+        out = json.loads(body)
+    except ValueError as e:
+        return Unreadable(f"envelope: {e}")
+    return cast("dict[str, object]", out) if isinstance(out, dict) else Unreadable("envelope: not a JSON object")
+
+
+def reported_model_id(value: object) -> str | None:
+    """The model id an answer names, or None when it names none: a missing, empty or non-string id is no id."""
+    return value if isinstance(value, str) and value else None

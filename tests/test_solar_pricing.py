@@ -9,8 +9,8 @@ from dure_mem.ports.ledger import TokenUsage
 
 
 def test_price_band_switches_at_the_end_of_the_promotion():
-    assert price_at(datetime(2026, 12, 15, 23, 59, tzinfo=UTC)).id == "solar-mini-4-5/promo-2026-12"
-    assert price_at(datetime(2026, 12, 16, 0, 0, tzinfo=UTC)).id == "solar-mini-4-5/list"
+    assert price_at(datetime(2026, 12, 15, 23, 59, tzinfo=UTC), PRICES).id == "solar-mini-4-5/promo-2026-12"
+    assert price_at(datetime(2026, 12, 16, 0, 0, tzinfo=UTC), PRICES).id == "solar-mini-4-5/list"
 
 
 def test_list_price_cost():

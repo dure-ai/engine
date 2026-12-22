@@ -22,10 +22,8 @@ from dure_mem.errors import LockTimeoutError, StoreError, StoreUnavailableError
 from dure_mem.infra.postgres import session, usage_ledger
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool
 from dure_mem.infra.postgres.usage_ledger import COLUMNS, ledger_params, pg_ledger_sink
-from dure_mem.infra.upstage.budget import BudgetGuard
 from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.paid_call import PaidCalls
-from dure_mem.infra.upstage.slots import CallSlots
 from dure_mem.infra.upstage.transport import HttpResponse
 from dure_mem.ports.ledger import LedgerPurpose, LedgerRow, LedgerSink, TokenUsage
 from dure_mem.ports.llm import ExistingKnowledgeBrief, ExtractedClaimDraft
@@ -502,14 +500,11 @@ async def test_a_solar_call_writes_its_row_through_the_sink(pool: AsyncPool, fre
     """The client awaits the sink the entry point will pass it; the scope it was called for lands in the row."""
     script = Script(judge_answer())
     key = b"test-hmac-key"
-    calls = PaidCalls(
-        budget=BudgetGuard(1.0),
-        slots=CallSlots(per_org=1, per_key=1),
-        ledger=pg_ledger_sink(pool, TEST_SETTINGS),
-        transport=script,
-        clock=lambda: datetime(2026, 12, 20, tzinfo=UTC),
+    settings = LlmSettings("test-key", budget_usd=1.0)
+    calls = PaidCalls.from_settings(
+        settings, ledger=pg_ledger_sink(pool, TEST_SETTINGS), transport=script, clock=lambda: datetime(2026, 12, 20, tzinfo=UTC)
     )
-    llm = SolarLlm(LlmSettings("test-key", budget_usd=1.0), calls=calls, prompt_hmac=hmac_sha256(key))
+    llm = SolarLlm(settings, calls=calls, prompt_hmac=hmac_sha256(key))
 
     _ = await llm.compare_claim(
         ExtractedClaimDraft("Deploys freeze on Fridays", "Deploys freeze on Fridays", ()),

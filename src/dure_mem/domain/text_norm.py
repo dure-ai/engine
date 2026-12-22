@@ -64,6 +64,16 @@ def nfc(text: str) -> str:
     return unicodedata.normalize("NFC", _encodable(text))
 
 
+def nfc_texts(texts: Sequence[str]) -> list[str]:
+    """Each text in NFC, every one checked before any is used, so a bad text fails a whole batch before it starts.
+
+    Raises TypeError for one str: a str is a sequence of its characters, and each would be taken as a text.
+    """
+    if isinstance(texts, str):
+        raise TypeError("texts must be a sequence of texts, not one string")
+    return [nfc(text) for text in texts]
+
+
 def fold_whitespace(text: str) -> str:
     """text in NFC with each run of whitespace as one space and none at either end.
 

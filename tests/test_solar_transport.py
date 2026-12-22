@@ -2,6 +2,7 @@
 
 import http.server
 import logging
+import socket
 import threading
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -150,12 +151,21 @@ def no_proxy_settings(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     return monkeypatch
 
 
-async def post_once(url: str) -> HttpResponse:
+async def post_once(url: str, sent: list[str] | None = None) -> HttpResponse:
+    """One POST on a new transport. sent, when given, records each time the transport reports the body sent."""
     transport = HttpTransport()
+    record = [] if sent is None else sent
     try:
-        return await transport(url, {"Authorization": "Bearer k"}, b"{}", 5.0, on_sent=lambda: None)
+        return await transport(url, {"Authorization": "Bearer k"}, b"{}", 5.0, on_sent=lambda: record.append("sent"))
     finally:
         await transport.aclose()
+
+
+def closed_port() -> int:
+    """A loopback port nothing listens on, so a connection to it is refused at once."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 @pytest.mark.parametrize("variable", ["http_proxy", "HTTP_PROXY", "all_proxy"])
@@ -176,23 +186,26 @@ async def test_plain_http_to_a_loopback_host_does_not_go_through_a_proxy(
 @pytest.mark.parametrize("variable", ["https_proxy", "HTTPS_PROXY", "all_proxy"])
 async def test_https_goes_through_the_proxy_https_proxy_names(no_proxy_settings: pytest.MonkeyPatch, variable: str):
     """A team server may reach the API only through a proxy. The proxy here refuses the tunnel and records the
-    CONNECT it got."""
+    CONNECT it got. The CONNECT goes out on the same trace hook as the POST, and its body does not count as the
+    request sent: nothing reached the provider."""
+    sent: list[str] = []
     with recording_server() as (proxy_port, proxy_seen):
         no_proxy_settings.setenv(variable, f"http://127.0.0.1:{proxy_port}")
 
         with pytest.raises(httpx2.ProxyError):
-            await post_once("https://api.upstage.invalid/v1/embeddings")
+            await post_once("https://api.upstage.invalid/v1/embeddings", sent)
 
     assert proxy_seen == ["CONNECT api.upstage.invalid:443 HTTP/1.1"]
+    assert sent == []
 
 
 async def test_a_host_that_no_proxy_names_goes_direct(no_proxy_settings: pytest.MonkeyPatch):
     with recording_server() as (proxy_port, proxy_seen):
         no_proxy_settings.setenv("https_proxy", f"http://127.0.0.1:{proxy_port}")
-        no_proxy_settings.setenv("no_proxy", "api.upstage.invalid")
+        no_proxy_settings.setenv("no_proxy", "127.0.0.1")
 
-        with pytest.raises(httpx2.ConnectError):  # the .invalid name does not resolve
-            await post_once("https://api.upstage.invalid/v1/embeddings")
+        with pytest.raises(httpx2.ConnectError):  # refused by the closed port, not by the proxy
+            await post_once(f"https://127.0.0.1:{closed_port()}/v1/embeddings")
 
     assert proxy_seen == []
 
@@ -200,8 +213,10 @@ async def test_a_host_that_no_proxy_names_goes_direct(no_proxy_settings: pytest.
 @pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
 async def test_a_redirect_is_returned_and_not_followed(no_proxy_settings: pytest.MonkeyPatch, code: int):
     """Following it would resend the Authorization header to another host."""
+    sent: list[str] = []
     with serving_redirects(code) as servers:
-        response = await post_once(f"http://127.0.0.1:{servers.api_port}/v1/embeddings")
+        response = await post_once(f"http://127.0.0.1:{servers.api_port}/v1/embeddings", sent)
 
     assert response.status == code
+    assert sent == ["sent"]  # the real hook fires once, for the POST's body
     assert servers.seen_elsewhere == []

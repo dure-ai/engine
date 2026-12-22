@@ -1,5 +1,6 @@
 """The Solar embedding adapter and the hash fake, with a scripted transport (no network, no waiting)."""
 
+import dataclasses
 import json
 import logging
 import math
@@ -13,21 +14,32 @@ import anyio
 import httpx2
 import pytest
 
-from dure_mem.config import EMBED_MAX_REQUEST_TOKENS, EmbedSettings, LlmSettings
+from dure_mem.config import EMBED_MAX_REQUEST_TOKENS, EMBED_MIN_SECONDS_LEFT, EmbedSettings, LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import SurrogateError, embed_text_hmac
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.hash_embedder import HashEmbedder, hash_vector
-from dure_mem.infra.upstage import embedder as embedder_module
 from dure_mem.infra.upstage.embedder import SolarEmbedder
 from dure_mem.infra.upstage.llm_client import SolarLlm
-from dure_mem.infra.upstage.pricing import PriceBand
+from dure_mem.infra.upstage.pricing import EMBED_PRICES, PriceBand
 from dure_mem.infra.upstage.transport import HttpResponse, HttpTransport, Transport
-from dure_mem.ports.embedder import EMBEDDING_DIM, EmbeddedQuery, EmbedderPort, Vector
+from dure_mem.ports.deadline import REQUEST_DEADLINE
+from dure_mem.ports.embedder import EMBEDDING_DIM, EmbedCallMeta, EmbeddedPassages, EmbeddedQuery, EmbedderPort, Vector
 from dure_mem.ports.ledger import LedgerRow, LedgerSink, TokenUsage
 from tests.db import SQL_DIR
 from tests.redirect_servers import RedirectServers, serving_redirects
-from tests.solar_doubles import PROMPT_HMAC, SCOPE, Gate, Request, Rig, Script, Unsent, rig
+from tests.solar_doubles import (
+    API_KEY,
+    PROMPT_HMAC,
+    SCOPE,
+    Gate,
+    Hang,
+    Request,
+    Rig,
+    Script,
+    cancel_when_blocked,
+    rig,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -89,16 +101,12 @@ def embedder(  # noqa: PLR0913 - each is a setting or a collaborator a test may 
     per_key: int = 8,
     clock: Callable[[], datetime] | None = None,
     ledger: LedgerSink | None = None,
+    prices: tuple[PriceBand, ...] = EMBED_PRICES,
 ) -> tuple[SolarEmbedder, Rig]:
     """A SolarEmbedder on script, and the rig whose ledger rows, sleeps and budget a test reads."""
     r = rig(script, now=NOW, cap=cap, per_org=per_org, per_key=per_key, clock=clock, ledger=ledger)
-    return solar_on(r, base_url=base_url, batch_size=batch_size), r
-
-
-def solar_on(r: Rig, *, base_url: str = "https://api.upstage.ai/v1", batch_size: int = 100) -> SolarEmbedder:
-    return SolarEmbedder(
-        EmbedSettings("test-key", base_url=base_url, batch_size=batch_size), calls=r.calls, prompt_hmac=PROMPT_HMAC
-    )
+    settings = EmbedSettings(API_KEY, base_url=base_url, batch_size=batch_size)
+    return SolarEmbedder(settings, calls=r.calls, prompt_hmac=PROMPT_HMAC, prices=prices), r
 
 
 # The port's promises, for both implementations
@@ -422,7 +430,7 @@ async def test_an_answer_from_another_model_is_recorded_under_that_model_and_war
     assert [row.model for row in r.rows] == [other] * 2
     assert meta.model == other
     assert [r.getMessage() for r in caplog.records if other in r.getMessage()] == [
-        f"Embedder answered with model {other!r}, not the pinned {PASSAGE!r}"
+        f"Embedding answered with model {other!r}, not the pinned {PASSAGE!r}"
     ]
 
 
@@ -522,7 +530,7 @@ async def test_an_error_body_that_quotes_the_input_is_not_logged(caplog: pytest.
     solar, _ = embedder(Script(HttpResponse(400, {}, body)))
     with caplog.at_level(logging.WARNING), pytest.raises(LlmUnavailableError):
         await solar.embed_query("private note", scope=SCOPE)
-    assert [r.getMessage() for r in caplog.records] == [f"Embedding HTTP 400 ({len(body)}-byte body)"]
+    assert [r.getMessage() for r in caplog.records] == [f"Embedding HTTP 400 ({len(body)}-byte body); not charged"]
 
 
 async def test_a_redirect_status_fails_as_llm_error():
@@ -553,16 +561,7 @@ async def test_a_real_redirect_is_not_followed_so_the_key_stays_on_base_url(redi
     assert redirecting_api.seen_elsewhere == []
 
 
-async def test_a_request_that_never_arrived_costs_nothing():
-    solar, r = embedder(Script(Unsent(httpx2.ConnectError("refused"))))
-    with pytest.raises(LlmUnavailableError) as e:
-        await solar.embed_query("q", scope=SCOPE)
-    assert e.value.reason == "llm_error"
-    assert r.rows == []
-    assert r.budget.spent_usd == 0.0
-
-
-async def test_a_request_lost_after_sending_is_charged_its_estimate():
+async def test_a_query_lost_after_sending_is_charged_the_estimate_of_its_own_payload():
     solar, r = embedder(Script(httpx2.ReadError("reset")))
     with pytest.raises(LlmUnavailableError) as e:
         await solar.embed_query("q", scope=SCOPE)
@@ -619,11 +618,10 @@ async def test_one_budget_counts_the_llm_and_the_embedder_together():
     assert e.value.reason == "budget_exceeded"
 
 
-async def test_a_price_table_without_a_band_for_now_fails_at_startup(monkeypatch: pytest.MonkeyPatch):
+async def test_a_price_table_without_a_band_for_now_fails_at_startup():
     ended = PriceBand("ended", None, NOW, 0.02, 0.0, 0.0)
-    monkeypatch.setattr(embedder_module, "EMBED_PRICES", (ended,))
     with pytest.raises(LookupError, match="no price band covers"):
-        embedder(Script())
+        embedder(Script(), prices=(ended,))
 
 
 # Solar: slots
@@ -714,20 +712,14 @@ async def test_an_embedding_waiting_for_a_key_slot_holds_no_reservation():
     assert no_errors(results)
 
 
-async def test_a_request_that_waits_for_its_slot_across_a_price_change_is_priced_at_the_later_band(
-    monkeypatch: pytest.MonkeyPatch,
-):
+async def test_a_request_that_waits_for_its_slot_across_a_price_change_is_priced_at_the_later_band():
     """The band is read once the request holds its slots, not when it is built: a request queued before a price change
     and sent after it is reserved, charged and logged at the later band."""
     change = NOW + timedelta(hours=1)
-    monkeypatch.setattr(
-        embedder_module,
-        "EMBED_PRICES",
-        (PriceBand("early", None, change, 0.02, 0.0, 0.0), PriceBand("late", change, None, 0.20, 0.0, 0.0)),
-    )
+    prices = (PriceBand("early", None, change, 0.02, 0.0, 0.0), PriceBand("late", change, None, 0.20, 0.0, 0.0))
     now = [change - timedelta(seconds=1)]
     gate = Gate(org_in_input, lambda request: ok([unit(0)], model=QUERY, usage={"prompt_tokens": 1000}))
-    solar, r = embedder(gate, cap=None, per_org=1, clock=lambda: now[0])
+    solar, r = embedder(gate, cap=None, per_org=1, clock=lambda: now[0], prices=prices)
     results: list[object] = []
     async with anyio.create_task_group() as tg:
         await start_queries(tg, solar, ["org-a"], results)  # holds org-a's slot until the gate opens
@@ -739,35 +731,6 @@ async def test_a_request_that_waits_for_its_slot_across_a_price_change_is_priced
         ("early", pytest.approx(1000 * 0.02 / 1e6)),
         ("late", pytest.approx(1000 * 0.20 / 1e6)),
     ]
-
-
-class BlockingLedger:
-    """A ledger that keeps its rows and holds the first row's write until release is set."""
-
-    def __init__(self) -> None:
-        self.rows: list[LedgerRow] = []
-        self.release = anyio.Event()
-
-    async def __call__(self, row: LedgerRow) -> None:
-        self.rows.append(row)
-        if len(self.rows) == 1:
-            await self.release.wait()
-
-
-async def test_a_slow_ledger_write_does_not_hold_the_key_slot():
-    """The ledger row is written after the slots are released: with one key slot, another org's request is sent
-    while the first request's sink is still writing."""
-    ledger = BlockingLedger()
-    script = Script(ok([unit(0)], model=QUERY), ok([unit(0)], model=QUERY))
-    solar, _ = embedder(script, cap=None, per_key=1, ledger=ledger)
-    results: list[object] = []
-    async with anyio.create_task_group() as tg:
-        await start_queries(tg, solar, ["org-a"], results)  # waits in the ledger write
-        with anyio.fail_after(30):  # above the embedding's MIN_SECONDS_LEFT, so the request is sent
-            results.append(await query_for(solar, "org-b"))
-        assert len(script.sent) == 2
-        ledger.release.set()
-    assert no_errors(results)
 
 
 async def test_an_llm_call_waits_for_the_key_slot_an_embedding_holds():
@@ -799,3 +762,75 @@ async def test_an_llm_call_waits_for_the_key_slot_an_embedding_holds():
         gate.release.set()
     assert llm_sent.is_set()
     assert [type(result) for result in results] == [EmbeddedQuery, LlmUnavailableError]
+
+
+# The minimum time an embedding needs, and a cancel through the client
+
+
+async def test_an_embedding_needs_two_seconds_before_its_requests_time_limit():
+    assert EMBED_MIN_SECONDS_LEFT == 2.0
+
+
+@pytest.mark.parametrize(("left", "sent"), [(1.5, False), (2.5, True)], ids=["short", "enough"])
+async def test_an_embedding_is_sent_only_with_its_minimum_time_left(left: float, sent: bool):
+    script = Script(ok([unit(0)], model=QUERY))
+    solar, r = embedder(script)
+    token = REQUEST_DEADLINE.set(anyio.current_time() + left)
+    try:
+        result = await query_for(solar, "org-1")
+    finally:
+        REQUEST_DEADLINE.reset(token)
+    assert (len(script.sent), isinstance(result, LlmUnavailableError)) == (int(sent), not sent)
+    assert len(r.rows) == int(sent)
+
+
+@pytest.mark.parametrize(("written", "rows"), [(False, 0), (True, 1)], ids=["not-sent", "request-out"])
+async def test_a_cancelled_query_goes_on_as_a_cancel_and_is_charged_only_with_its_request_out(written: bool, rows: int):
+    solar, r = embedder(Hang(written=written))
+
+    await cancel_when_blocked(lambda: solar.embed_query("q", scope=SCOPE))
+
+    assert len(r.rows) == rows
+    assert r.budget.reserved_usd == 0
+
+
+class AnswerThenHang:
+    """Answers the first request with echo and hangs on the next, once its body is written whole."""
+
+    def __init__(self) -> None:
+        self._answered = False
+
+    async def __call__(
+        self, url: str, headers: Mapping[str, str], body: bytes, timeout: float, *, on_sent: Callable[[], None]
+    ) -> HttpResponse:
+        on_sent()
+        if not self._answered:
+            self._answered = True
+            return echo(json.loads(body))
+        await anyio.sleep_forever()
+        raise AssertionError("sleep_forever returned")
+
+
+async def test_a_cancel_during_a_later_batch_keeps_the_earlier_rows_and_charges_the_batch_that_was_out():
+    """Batch 1 was answered and is in the ledger; batch 2 was out when the cancel came, so it is charged its estimate;
+    batch 3 was never sent."""
+    solar, r = embedder(AnswerThenHang(), batch_size=1)
+
+    await cancel_when_blocked(lambda: solar.embed_passages(["text 0", "text 1", "text 2"], scope=SCOPE))
+
+    assert [row.usage.is_estimate for row in r.rows] == [False, True]
+    assert r.budget.reserved_usd == 0
+
+
+@pytest.mark.parametrize(
+    ("value", "field"),
+    [
+        (EmbeddedPassages((), EmbedCallMeta("m", TokenUsage(0, 0), 0.0)), "vectors"),
+        (EmbeddedQuery((1.0,), EmbedCallMeta("m", TokenUsage(0, 0), 0.0)), "vector"),
+        (EmbedCallMeta("m", TokenUsage(0, 0), 0.0), "usage"),
+    ],
+    ids=["passages", "query", "meta"],
+)
+async def test_the_port_values_are_frozen(value: object, field: str):
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(value, field, None)
