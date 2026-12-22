@@ -9,8 +9,8 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 from dure_mem.domain.principals import PrincipalRecord
-from dure_mem.infra.postgres.pool import Pool
 from dure_mem.infra.postgres.session import store_error
+from dure_mem.infra.postgres.sync_pool import SyncPool  # noqa: TID251 - sync until #122
 from dure_mem.ports.tokens import TokenMatch, TokenRecord
 
 # One statement for both rows, so the token and its principal come from one snapshot. LEFT JOIN keeps a token
@@ -28,8 +28,8 @@ class PgTokenStore:
     """Takes one pooled connection per lookup and returns it. Safe to call from several threads at once, as the
     pool is."""
 
-    def __init__(self, pool: Pool) -> None:
-        self._pool: Pool = pool
+    def __init__(self, pool: SyncPool) -> None:
+        self._pool: SyncPool = pool
 
     def find_token(self, token_hash: bytes) -> TokenMatch | None:
         try:

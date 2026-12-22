@@ -25,7 +25,6 @@ from dure_mem.errors import (
     ErrorCode,
     IndexInputMissingError,
     IndexReason,
-    LlmFailureReason,
     RevisionNotIndexableError,
     StoreAccessError,
     StoreError,
@@ -33,7 +32,16 @@ from dure_mem.errors import (
 from dure_mem.infra.postgres.session import Query, Session
 from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRejection
 from dure_mem.ports.embedder import EMBEDDING_DIM, Vector
-from dure_mem.ports.store import Lease, LineageInput, LineageInputType, LiveRecord, LiveStatus, Neighbour, NewRecord
+from dure_mem.ports.store import (
+    Lease,
+    LineageInput,
+    LineageInputType,
+    LiveRecord,
+    LiveStatus,
+    Neighbour,
+    NewRecord,
+    PendingReason,
+)
 
 # The SQL form of domain.access.can_see_scope. It is written apart from that function on purpose:
 # tests/test_access_contract.py compares the two for every caller and scope.
@@ -80,17 +88,17 @@ class PgReleases:
     _session: Session
     _admission: Admission
 
-    def current_id(self) -> int:
-        return self._pointer(_CURRENT_RELEASE)
+    async def current_id(self) -> int:
+        return await self._pointer(_CURRENT_RELEASE)
 
-    def lock_current(self) -> int:
+    async def lock_current(self) -> int:
         """Lock the pointer with FOR UPDATE until the transaction ends, and return the release it names once
         the lock is granted."""
-        return self._pointer(sql.SQL("{} FOR UPDATE").format(_CURRENT_RELEASE))
+        return await self._pointer(sql.SQL("{} FOR UPDATE").format(_CURRENT_RELEASE))
 
-    def _pointer(self, query: Query) -> int:
+    async def _pointer(self, query: Query) -> int:
         with self._session.guarded():
-            rows = self._session.rows(query, {"org": self._admission.caller.org_id}, _Pointer)
+            rows = await self._session.rows(query, {"org": self._admission.caller.org_id}, _Pointer)
             match rows:
                 case [row]:
                     return row.current_release_id
@@ -131,7 +139,7 @@ class PgKnowledge:
     _session: Session
     _admission: Admission
 
-    def list_visible(self, release_id: int, *, limit: int) -> list[KnowledgeRevision]:
+    async def list_visible(self, release_id: int, *, limit: int) -> list[KnowledgeRevision]:
         with self._session.guarded():
             if limit < 1:
                 raise ValueError(f"limit must be at least 1, got {limit}")
@@ -140,10 +148,10 @@ class PgKnowledge:
                 "SELECT {columns} FROM knowledge_revisions WHERE {scope} AND {live}"
                 + " ORDER BY revision_id LIMIT %(limit)s"
             ).format(columns=_REVISION_COLUMNS, scope=scope, live=_LIVE_AT)
-            rows = self._session.rows(query, {**params, "release_id": release_id, "limit": limit}, _RevisionRow)
+            rows = await self._session.rows(query, {**params, "release_id": release_id, "limit": limit}, _RevisionRow)
             return [row.to_revision() for row in rows]
 
-    def get(self, revision_id: int, release_id: int) -> KnowledgeRevision | None:
+    async def get(self, revision_id: int, release_id: int) -> KnowledgeRevision | None:
         with self._session.guarded():
             scope, params = _scope_filter(self._admission)
             query = sql.SQL(
@@ -151,7 +159,7 @@ class PgKnowledge:
                 + " WHERE revision_id = %(revision_id)s AND {scope} AND {live}"
             ).format(columns=_REVISION_COLUMNS, scope=scope, live=_LIVE_AT)
             params = {**params, "release_id": release_id, "revision_id": revision_id}
-            match self._session.rows(query, params, _RevisionRow):
+            match await self._session.rows(query, params, _RevisionRow):
                 case [row]:
                     return row.to_revision()
                 case _:
@@ -172,7 +180,7 @@ class PgAuditLog:
     _session: Session
     _admission: Admission
 
-    def add_entry_rejection(self, tool: str, result: EntryRejection, error_code: ErrorCode) -> None:
+    async def add_entry_rejection(self, tool: str, result: EntryRejection, error_code: ErrorCode) -> None:
         with self._session.guarded():
             caller = self._admission.caller
             params = {
@@ -185,7 +193,7 @@ class PgAuditLog:
                 "result": result,
                 "error_code": error_code,
             }
-            self._session.run(_AUDIT_INSERT, params)
+            await self._session.run(_AUDIT_INSERT, params)
 
 
 # The length of an HMAC-SHA256, the only digest embed_cache keys on.
@@ -257,7 +265,7 @@ class PgEmbedCache:
     _session: Session
     _admission: Admission
 
-    def get(self, scope: ScopeRef, model: str, text_hmac: bytes) -> Vector | None:
+    async def get(self, scope: ScopeRef, model: str, text_hmac: bytes) -> Vector | None:
         with self._session.guarded():
             _check_visible(self._admission, scope)
             _check_model(model)
@@ -265,13 +273,13 @@ class PgEmbedCache:
             query = sql.SQL("SELECT emb::text AS emb FROM embed_cache WHERE {key}").format(
                 key=_cache_key("embed_cache")
             )
-            match self._session.rows(query, _cache_params(scope, model, text_hmac), _CachedVector):
+            match await self._session.rows(query, _cache_params(scope, model, text_hmac), _CachedVector):
                 case [row]:
                     return _parse_vector(row.emb)
                 case _:
                     return None
 
-    def put(
+    async def put(
         self, scope: ScopeRef, model: str, text_hmac: bytes, emb: Vector, *, lineage: Sequence[LineageInput]
     ) -> bool:
         with self._session.guarded():
@@ -287,7 +295,7 @@ class PgEmbedCache:
             params = _cache_params(scope, model, text_hmac)
             # One vector per key, the first stored: a judge that read it must find the same one at confirm, whatever
             # the provider would answer for the same text another time.
-            stored = self._session.run(
+            stored = await self._session.run(
                 sql.SQL(
                     "INSERT INTO embed_cache (org_id, scope_type, owner_id, model, text_hmac, emb)"
                     + " VALUES (%(org)s, %(scope_type)s, %(owner)s, %(model)s, %(text_hmac)s, %(emb)s::vector)"
@@ -295,7 +303,7 @@ class PgEmbedCache:
                 ),
                 {**params, "emb": literal},
             )
-            self._session.run(
+            await self._session.run(
                 sql.SQL(
                     "INSERT INTO lineage_edges"
                     + " (org_id, scope_type, owner_id, artifact_type, artifact_id, input_type, input_id)"
@@ -353,14 +361,16 @@ class PgRevisionIndex:
     _session: Session
     _admission: Admission
 
-    def write_at_confirm(self, revision_id: int, *, model: str, text_hmac: bytes, terms: Mapping[str, int]) -> None:
+    async def write_at_confirm(
+        self, revision_id: int, *, model: str, text_hmac: bytes, terms: Mapping[str, int]
+    ) -> None:
         with self._session.guarded():
             _check_model(model)
             _check_hmac(text_hmac)
             _check_terms(terms)
-            own = self._lock_revision(revision_id)
+            own = await self._lock_revision(revision_id)
             # The vector comes from the revision's own scope: a cache row of another org or scope is never copied in.
-            updated = self._session.run(
+            updated = await self._session.run(
                 sql.SQL(
                     "UPDATE knowledge_revisions SET emb = cache.emb, emb_model = cache.model, doc_len = %(doc_len)s"
                     + " FROM embed_cache AS cache"
@@ -371,7 +381,7 @@ class PgRevisionIndex:
             if updated == 0:
                 raise IndexInputMissingError("embed_cache has no vector for this revision's passage under this model")
             # unnest of empty arrays inserts no rows, so a passage without terms needs no branch.
-            self._session.run(
+            await self._session.run(
                 sql.SQL(
                     "INSERT INTO revision_terms (org_id, scope_type, owner_id, term, revision_id, tf)"
                     + " SELECT %(org)s, %(scope_type)s, %(owner)s, term, %(revision_id)s, tf"
@@ -385,11 +395,11 @@ class PgRevisionIndex:
                 },
             )
 
-    def _lock_revision(self, revision_id: int) -> ScopeRef:
+    async def _lock_revision(self, revision_id: int) -> ScopeRef:
         """Locks the revision through the caller's scope filter and returns its scope, or raises
         RevisionNotIndexableError. FOR UPDATE makes a racing confirm wait and then see it as already indexed."""
         scope, params = _scope_filter(self._admission)
-        target = self._session.rows(
+        target = await self._session.rows(
             sql.SQL(
                 "SELECT org_id, scope_type, owner_id, status, emb_model IS NOT NULL AS indexed"
                 + " FROM knowledge_revisions WHERE revision_id = %(revision_id)s AND {scope} FOR UPDATE"
@@ -415,7 +425,7 @@ class PgRevisionSearch:
     _session: Session
     _admission: Admission
 
-    def nearest(self, emb: Vector, release_id: int, *, model: str, k: int) -> list[Neighbour]:
+    async def nearest(self, emb: Vector, release_id: int, *, model: str, k: int) -> list[Neighbour]:
         with self._session.guarded():
             if k < 1:
                 raise ValueError(f"k must be at least 1, got {k}")
@@ -430,7 +440,7 @@ class PgRevisionSearch:
                 + " ORDER BY cosine_distance, revision_id LIMIT %(k)s"
             ).format(scope=scope, live=_LIVE_AT)
             params = {**params, "release_id": release_id, "model": model, "query": literal, "k": k}
-            return self._session.rows(query, params, Neighbour)
+            return await self._session.rows(query, params, Neighbour)
 
 
 def _require_own_scope(admission: Admission, scope: ScopeRef) -> None:
@@ -453,11 +463,12 @@ def _content_lock_key(scope: ScopeRef, content_hmac: bytes) -> str:
     return json.dumps(["raw_records.content", scope.org_id, scope.scope_type, scope.owner_id, content_hmac.hex()])
 
 
-# While a request works on a collected record, next_retry_at holds the end of its lease. Nothing ends a request's
-# work when its lease runs out: the request time limit ends only the caller's wait, and a sync tool runs on to its
-# end. So a record whose lease has run out was left by a request that either stopped or is still running slowly, and
-# the next request for the same text takes it over. Every state write compares the lease, so after a takeover the
-# slow request writes nothing; the length only sets how long an abandoned record waits for that next request.
+# While a request works on a collected record, next_retry_at holds the end of its lease. A cancelled request moves
+# its record to judging_pending itself, but one that crashed, or whose last write failed, leaves it collected, and
+# nothing ends a request's work when its lease runs out. So a record whose lease has run out was left by a request
+# that either stopped or is still running slowly, and the next request for the same text takes it over. Every state
+# write compares the lease, so after a takeover the slow request writes nothing; the length only sets how long an
+# abandoned record waits for that next request.
 _LEASE_END = sql.SQL("now() + interval '10 minutes'")
 
 # A failure other than invalid_response is retried by the judging retry job; the first try is due a minute later.
@@ -506,27 +517,27 @@ class PgRecords:
     _session: Session
     _admission: Admission
 
-    def lock_content(self, scope: ScopeRef, content_hmac: bytes) -> None:
+    async def lock_content(self, scope: ScopeRef, content_hmac: bytes) -> None:
         with self._session.guarded():
             _require_own_scope(self._admission, scope)
-            self._session.run(_LOCK_CONTENT, {"key": _content_lock_key(scope, content_hmac)})
+            await self._session.run(_LOCK_CONTENT, {"key": _content_lock_key(scope, content_hmac)})
 
-    def is_tombstoned(self, scope: ScopeRef, content_hmac: bytes) -> bool:
+    async def is_tombstoned(self, scope: ScopeRef, content_hmac: bytes) -> bool:
         with self._session.guarded():
             _require_own_scope(self._admission, scope)
             query = sql.SQL(
                 "SELECT EXISTS (SELECT 1 FROM raw_records WHERE {} AND ingest_status = 'tombstoned') AS hit"
             ).format(_SAME_CONTENT)
-            [row] = self._session.rows(query, {**_scope_params(scope), "content_hmac": content_hmac}, _Hit)
+            [row] = await self._session.rows(query, {**_scope_params(scope), "content_hmac": content_hmac}, _Hit)
             return row.hit
 
-    def find_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
-        return self._live(scope, content_hmac, locking=False)
+    async def find_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
+        return await self._live(scope, content_hmac, locking=False)
 
-    def lock_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
-        return self._live(scope, content_hmac, locking=True)
+    async def lock_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
+        return await self._live(scope, content_hmac, locking=True)
 
-    def _live(self, scope: ScopeRef, content_hmac: bytes, *, locking: bool) -> LiveRecord | None:
+    async def _live(self, scope: ScopeRef, content_hmac: bytes, *, locking: bool) -> LiveRecord | None:
         with self._session.guarded():
             _require_own_scope(self._admission, scope)
             query = sql.SQL(
@@ -536,13 +547,13 @@ class PgRecords:
                 + " FROM raw_records WHERE {scope}"
                 + " AND ingest_status IN ('collected', 'judging_pending', 'judged') ORDER BY record_id LIMIT 1{lock}"
             ).format(scope=_SAME_CONTENT, lock=sql.SQL(" FOR NO KEY UPDATE" if locking else ""))
-            match self._session.rows(query, {**_scope_params(scope), "content_hmac": content_hmac}, _LiveRow):
+            match await self._session.rows(query, {**_scope_params(scope), "content_hmac": content_hmac}, _LiveRow):
                 case [row]:
                     return row.to_live_record()
                 case _:
                     return None
 
-    def add(self, record: NewRecord) -> Lease:
+    async def add(self, record: NewRecord) -> Lease:
         with self._session.guarded():
             _require_own_scope(self._admission, record.scope)
             if record.author_principal_id != self._admission.caller.principal_id:
@@ -554,7 +565,7 @@ class PgRecords:
                 "key_id": record.hmac_key_id,
                 "external_doc_id": record.external_doc_id,
             }
-            [lease] = self._session.rows(
+            [lease] = await self._session.rows(
                 sql.SQL(
                     "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, external_doc_id,"
                     + " author_principal_id, content_hmac, hmac_key_id, next_retry_at)"
@@ -564,7 +575,7 @@ class PgRecords:
                 params,
                 Lease,
             )
-            self._session.run(
+            await self._session.run(
                 sql.SQL(
                     "INSERT INTO record_blobs (record_id, org_id, scope_type, owner_id, raw_text)"
                     + " VALUES (%(record_id)s, %(org)s, %(scope_type)s, %(owner)s, %(text)s)"
@@ -573,7 +584,7 @@ class PgRecords:
             )
             return lease
 
-    def take_over(self, record_id: int) -> Lease:
+    async def take_over(self, record_id: int) -> Lease:
         with self._session.guarded():
             scope, params = _own_scope_filter(self._admission)
             query = sql.SQL(
@@ -581,34 +592,34 @@ class PgRecords:
                 + " AND ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())"
                 + " RETURNING {columns}"
             ).format(lease=_LEASE_END, scope=scope, columns=_LEASE_COLUMNS)
-            match self._session.rows(query, {**params, "record_id": record_id}, Lease):
+            match await self._session.rows(query, {**params, "record_id": record_id}, Lease):
                 case [lease]:
                     return lease
                 case _:
                     raise StoreError("no collected record with an expired lease and this id is visible to the caller")
 
-    def renew(self, lease: Lease) -> Lease | None:
-        match self._update_leased(lease, sql.SQL("next_retry_at = {}").format(_LEASE_END), {}):
+    async def renew(self, lease: Lease) -> Lease | None:
+        match await self._update_leased(lease, sql.SQL("next_retry_at = {}").format(_LEASE_END), {}):
             case [renewed]:
                 return renewed
             case _:
                 return None
 
-    def mark_judging_pending(self, lease: Lease, reason: LlmFailureReason) -> bool:
+    async def mark_judging_pending(self, lease: Lease, reason: PendingReason) -> bool:
         retry_at = sql.SQL("NULL") if reason == "invalid_response" else _FIRST_RETRY
         assignments = sql.SQL(
             "ingest_status = 'judging_pending', last_error_code = %(reason)s, next_retry_at = {}"
         ).format(retry_at)
-        return bool(self._update_leased(lease, assignments, {"reason": reason}))
+        return bool(await self._update_leased(lease, assignments, {"reason": reason}))
 
-    def mark_judged(self, lease: Lease, *, no_change_reasons: Sequence[str] = ()) -> bool:
+    async def mark_judged(self, lease: Lease, *, no_change_reasons: Sequence[str] = ()) -> bool:
         assignments = sql.SQL(
             "ingest_status = 'judged', next_retry_at = NULL,"
             + " provenance = provenance || jsonb_build_object('no_change_reasons', %(reasons)s::jsonb)"
         )
-        return bool(self._update_leased(lease, assignments, {"reasons": json.dumps(list(no_change_reasons))}))
+        return bool(await self._update_leased(lease, assignments, {"reasons": json.dumps(list(no_change_reasons))}))
 
-    def _update_leased(self, lease: Lease, assignments: Query, extra: dict[str, object]) -> list[Lease]:
+    async def _update_leased(self, lease: Lease, assignments: Query, extra: dict[str, object]) -> list[Lease]:
         """Update the record only while lease is the one it holds, and return the lease it holds afterwards. An
         expired lease that nobody has taken over still matches: its request may finish, as long as no other request
         has started on the record."""
@@ -619,7 +630,7 @@ class PgRecords:
                 + " AND ingest_status = 'collected' AND next_retry_at = %(until)s RETURNING {columns}"
             ).format(assignments=assignments, scope=scope, columns=_LEASE_COLUMNS)
             params = {**params, **extra, "record_id": lease.record_id, "until": lease.until}
-            return self._session.rows(query, params, Lease)
+            return await self._session.rows(query, params, Lease)
 
 
 @dataclass(frozen=True)
@@ -634,7 +645,7 @@ class PgSuppressions:
     _session: Session
     _admission: Admission
 
-    def suppressed_quotes(self, scope: ScopeRef, quote_hmacs: Collection[bytes]) -> frozenset[bytes]:
+    async def suppressed_quotes(self, scope: ScopeRef, quote_hmacs: Collection[bytes]) -> frozenset[bytes]:
         with self._session.guarded():
             _require_own_scope(self._admission, scope)
             wanted = list(quote_hmacs)
@@ -643,5 +654,5 @@ class PgSuppressions:
             query = sql.SQL(
                 "SELECT quote_norm_hmac FROM suppressed_hmacs WHERE {} AND quote_norm_hmac = ANY(%(hmacs)s)"
             ).format(_SAME_SCOPE)
-            rows = self._session.rows(query, {**_scope_params(scope), "hmacs": wanted}, _QuoteHmac)
+            rows = await self._session.rows(query, {**_scope_params(scope), "hmacs": wanted}, _QuoteHmac)
             return frozenset(row.quote_norm_hmac for row in rows)

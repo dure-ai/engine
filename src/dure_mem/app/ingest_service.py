@@ -9,16 +9,20 @@ hands them over as an Admitted.
 """
 
 import logging
-from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Literal, TypeIs, get_args
+
+import anyio
+import anyio.to_thread
 
 from dure_mem.domain.access import WRITE_SCOPE, may_write, own_scope
 from dure_mem.domain.gates import conditions_quoted, quote_span
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef, ScopeType
 from dure_mem.domain.text_norm import content_hmac, fold_whitespace, nfc, quote_norm_hmac
-from dure_mem.errors import DureError, LlmUnavailableError
+from dure_mem.errors import DureError, LlmUnavailableError, StoreError
 from dure_mem.ports.audit import AuditPort
 from dure_mem.ports.llm import Condition, ExtractedClaimDraft, LlmPort, Verdict
 from dure_mem.ports.store import Lease, LiveRecord, NewRecord, StorePort
@@ -217,16 +221,8 @@ class Admitted:
         return self.lease.record_id
 
 
-@contextmanager
-def failure_logged(record_id: int) -> Generator[None]:
-    """Log the id of a stored record whose processing raises, and let the error pass. The record stays collected
-    until its lease runs out, and the traceback the server logs does not name it. Only the error's class is logged
-    here: its message, or that of an error it was raised from, can repeat the recorded text."""
-    try:
-        yield
-    except Exception as e:
-        logger.error("%s failed on stored record %d: %s", TOOL, record_id, type(e).__name__)
-        raise
+# How long a cancelled request may take to move its record to judging_pending before the cancel goes on.
+PARK_S = 5.0
 
 
 class IngestService:
@@ -236,7 +232,7 @@ class IngestService:
         self._audit: AuditPort = audit
         self._key: HmacKey = key
 
-    def record(
+    async def record(
         self, caller: CallerPrincipal, text: str, *, scope_type: str = "team", external_doc_id: str | None = None
     ) -> RecordOutcome | Admitted:
         """Store text once in caller's own scope of scope_type and run it up to judging.
@@ -245,79 +241,112 @@ class IngestService:
         INSUFFICIENT_SCOPE or PERMISSION_DENIED (both audited) for a scope the caller may not write, and
         SUPPRESSED_CONTENT for a text that was deleted from this scope. A refused call stores nothing.
         """
-        scope = self._target(caller, scope_type)
+        scope = await self._target(caller, scope_type)
         stored = _checked_text(text, external_doc_id)
-        claimed = self._claim(
+        claimed = await self._claim(
             caller, NewRecord(scope, caller.principal_id, b"", self._key.key_id, stored, external_doc_id)
         )
         if isinstance(claimed, RecordOutcome):
             return claimed
-        with failure_logged(claimed.record_id):
-            return self._extract_and_gate(caller, claimed, scope, stored)
+        async with self.holding(caller, claimed):
+            return await self._extract_and_gate(caller, claimed, scope, stored)
 
-    def _claim(self, caller: CallerPrincipal, record: NewRecord) -> Lease | RecordOutcome:
+    @asynccontextmanager
+    async def holding(self, caller: CallerPrincipal, lease: Lease) -> AsyncGenerator[None]:
+        """The work this request does on a stored record while it holds lease: extracting and gating here, judging
+        in the tool. When the request is cancelled (the time limit, a client that went away), the record moves to
+        judging_pending before the cancel goes on, so the retry job picks it up instead of it waiting out a lease
+        nobody holds. No LLM call is shielded; only that one write is. Any other failure leaves the record collected
+        until its lease runs out, and its id is logged."""
+        try:
+            yield
+        except anyio.get_cancelled_exc_class():
+            await self._park(caller, lease)
+            raise
+        except Exception as e:
+            # Only the class: the message, or that of an error it was raised from, can repeat the recorded text.
+            logger.error("%s failed on stored record %d: %s", TOOL, lease.record_id, type(e).__name__)
+            raise
+
+    async def _park(self, caller: CallerPrincipal, lease: Lease) -> None:
+        async def mark() -> None:
+            async with self._store.write_tx(caller) as uow:
+                _ = await uow.records.mark_judging_pending(lease, "request_cancelled")
+
+        with anyio.move_on_after(PARK_S, shield=True) as bound:
+            try:
+                await mark()
+            except StoreError as e:
+                # The cancel stays the error that leaves; the record waits out its lease instead.
+                logger.error("%s could not queue cancelled record %d: %s", TOOL, lease.record_id, type(e).__name__)
+        if bound.cancelled_caught:
+            logger.warning("%s ran out of time queueing cancelled record %d", TOOL, lease.record_id)
+
+    async def _claim(self, caller: CallerPrincipal, record: NewRecord) -> Lease | RecordOutcome:
         """Under the content lock: refuse a deleted text, answer for a text that a live record holds, and otherwise
         lease a record to this request, a new one or one whose lease ran out."""
         record = replace(record, content_hmac=content_hmac(self._key.secret, record.text))
-        with self._store.write_tx(caller) as uow:
-            uow.records.lock_content(record.scope, record.content_hmac)
-            if uow.records.is_tombstoned(record.scope, record.content_hmac):
+        async with self._store.write_tx(caller) as uow:
+            await uow.records.lock_content(record.scope, record.content_hmac)
+            if await uow.records.is_tombstoned(record.scope, record.content_hmac):
                 raise DureError(
                     "SUPPRESSED_CONTENT", "this text was deleted from this scope and cannot be recorded again"
                 )
-            existing = uow.records.lock_live(record.scope, record.content_hmac)
+            existing = await uow.records.lock_live(record.scope, record.content_hmac)
             if existing is None:
-                return uow.records.add(record)
+                return await uow.records.add(record)
             if existing.lease_expired:
                 # The lease holder stopped or is too slow; this request carries on in its place.
-                return uow.records.take_over(existing.record_id)
+                return await uow.records.take_over(existing.record_id)
             return _answer_for(existing)
 
-    def _extract_and_gate(
+    async def _extract_and_gate(
         self, caller: CallerPrincipal, lease: Lease, scope: ScopeRef, text: str
     ) -> RecordOutcome | Admitted:
         """Every write here goes through lease, so a request that another took the record over from writes nothing
         and does not go on to judging."""
         record_id = lease.record_id
         try:
-            drafts, unclaimed, _ = self._llm.extract_claims(text, previous_text=None, scope=scope, record_id=record_id)
+            # LlmPort is sync: a named exception to "nothing waits on the event loop", run in a worker thread and left
+            # to finish there when the request is cancelled. #119 makes the port async and replaces this line.
+            drafts, unclaimed, _ = await anyio.to_thread.run_sync(partial(self._llm.extract_claims, text, previous_text=None, scope=scope, record_id=record_id), abandon_on_cancel=True)
         except LlmUnavailableError as e:
-            with self._store.write_tx(caller) as uow:
-                held = uow.records.mark_judging_pending(lease, e.reason)
+            async with self._store.write_tx(caller) as uow:
+                held = await uow.records.mark_judging_pending(lease, e.reason)
             return (
                 RecordOutcome("queued_for_judging", record_id, reason=_QUEUED_REASON[e.reason])
                 if held
                 else _taken_over(record_id)
             )
 
-        kept, dropped = self._gate(caller, scope, text, drafts)
+        kept, dropped = await self._gate(caller, scope, text, drafts)
         reasons = tuple(dict.fromkeys(dropped))
-        with self._store.write_tx(caller) as uow:
+        async with self._store.write_tx(caller) as uow:
             if kept:
-                renewed = uow.records.renew(lease)
+                renewed = await uow.records.renew(lease)
                 held = renewed is not None
             else:
                 renewed = None
-                held = uow.records.mark_judged(lease, no_change_reasons=reasons)
+                held = await uow.records.mark_judged(lease, no_change_reasons=reasons)
         if not held:
             return _taken_over(record_id)
         if renewed is not None:
             return Admitted(renewed, scope, text, tuple(kept), tuple(unclaimed))
         return RecordOutcome("no_change", record_id, reasons=reasons)
 
-    def _target(self, caller: CallerPrincipal, scope_type: str) -> ScopeRef:
+    async def _target(self, caller: CallerPrincipal, scope_type: str) -> ScopeRef:
         if not _is_scope_type(scope_type):
             raise DureError("INVALID_ARGUMENT", f"scope must be one of {get_args(ScopeType)}", field="scope")
         kind = scope_type
         if WRITE_SCOPE[kind] not in caller.scopes:
-            self._audit.record_entry_rejection(caller, TOOL, "rejected_scope", "INSUFFICIENT_SCOPE")
+            await self._audit.record_entry_rejection(caller, TOOL, "rejected_scope", "INSUFFICIENT_SCOPE")
             raise DureError("INSUFFICIENT_SCOPE", f"writing to the {kind} scope needs {WRITE_SCOPE[kind]}")
         if not may_write(caller, kind):
-            self._audit.record_entry_rejection(caller, TOOL, "rejected_role", "PERMISSION_DENIED")
+            await self._audit.record_entry_rejection(caller, TOOL, "rejected_role", "PERMISSION_DENIED")
             raise DureError("PERMISSION_DENIED", f"the {caller.role} role may not write to the {kind} scope")
         return own_scope(caller, kind)
 
-    def _gate(
+    async def _gate(
         self, caller: CallerPrincipal, scope: ScopeRef, text: str, drafts: Sequence[ExtractedClaimDraft]
     ) -> tuple[list[GatedCandidate], list[DropReason]]:
         dropped: list[DropReason] = []
@@ -329,7 +358,7 @@ class IngestService:
             else:
                 found.append((draft, span))
         hmacs = [quote_norm_hmac(self._key.secret, draft.quote_text) for draft, _ in found]
-        suppressed = self._store.read(caller, lambda uow: uow.suppressions.suppressed_quotes(scope, hmacs))
+        suppressed = await self._store.read(caller, lambda uow: uow.suppressions.suppressed_quotes(scope, hmacs))
         kept: list[GatedCandidate] = []
         for (draft, (start, end)), digest in zip(found, hmacs, strict=True):
             if digest in suppressed:

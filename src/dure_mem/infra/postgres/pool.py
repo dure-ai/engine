@@ -1,17 +1,18 @@
-"""The app role's connection pool."""
+"""The app role's connection pool for the store, on the event loop."""
 
 import math
 
-from psycopg_pool import ConnectionPool, PoolTimeout
+import anyio
+from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from dure_mem.config import DbUrl, PoolSettings
 from dure_mem.errors import DbConnectError
-from dure_mem.infra.postgres.connection_type import Connection
+from dure_mem.infra.postgres.connection_type import AsyncConnection
 
-Pool = ConnectionPool[Connection]
+type AsyncPool = AsyncConnectionPool[AsyncConnection]
 
 
-def _server_timeouts(settings: PoolSettings) -> dict[str, str]:
+def server_timeouts(settings: PoolSettings) -> dict[str, str]:
     """The Postgres timeout settings each pooled connection gets, in the whole milliseconds the server takes."""
     seconds = {
         "lock_timeout": settings.lock_timeout_s,
@@ -24,7 +25,7 @@ def _server_timeouts(settings: PoolSettings) -> dict[str, str]:
 # A dead network path leaves a socket read blocked, and no server timeout reaches it. Keepalives probe an idle
 # connection after 30 s, every 10 s, 3 times; tcp_user_timeout drops one whose sent data stays unacknowledged
 # for 60 s, where the platform supports it.
-_TCP_KEEPALIVES: dict[str, int] = {
+TCP_KEEPALIVES: dict[str, int] = {
     "keepalives": 1,
     "keepalives_idle": 30,
     "keepalives_interval": 10,
@@ -33,47 +34,64 @@ _TCP_KEEPALIVES: dict[str, int] = {
 }
 
 
-def open_pool(url: str, settings: PoolSettings, *, open_wait_s: float | None = None) -> Pool:
+def open_wait(settings: PoolSettings, open_wait_s: float | None) -> float:
+    """How long an open waits for its first connections: open_wait_s, or checkout_timeout_s when it is None."""
+    if open_wait_s is not None and not (math.isfinite(open_wait_s) and open_wait_s > 0):
+        raise ValueError("open_wait_s must be a finite number above 0")
+    return settings.checkout_timeout_s if open_wait_s is None else open_wait_s
+
+
+def checked_url(url: str) -> DbUrl:
+    """url, refused before any pool tries to connect, so neither the error nor the pool's warnings show a string
+    that libpq may have split inside the password, or quote one it cannot parse."""
+    db_url = DbUrl(url)
+    if not db_url.is_unambiguous:
+        raise DbConnectError(f"cannot connect to {db_url.redacted()}")
+    return db_url
+
+
+async def open_pool(url: str, settings: PoolSettings, *, open_wait_s: float | None = None) -> AsyncPool:
     """Open the pool and wait for min_size connections, or raise DbConnectError naming the server but not the
     password. Each connection gets TCP keepalives and the server timeouts when it is created; the pool checks
     a connection when it is checked out and replaces it if it is dead, before any transaction starts on it.
 
-    The open waits open_wait_s, or checkout_timeout_s when it is None; every checkout waits checkout_timeout_s."""
-    if open_wait_s is not None and not (math.isfinite(open_wait_s) and open_wait_s > 0):
-        raise ValueError("open_wait_s must be a finite number above 0")
-    wait_s = settings.checkout_timeout_s if open_wait_s is None else open_wait_s
-    db_url = DbUrl(url)
-    # Refused before the pool tries to connect, so neither this error nor the pool's warnings show a string that
-    # libpq may have split inside the password, or quote one it cannot parse.
-    if not db_url.is_unambiguous:
-        raise DbConnectError(f"cannot connect to {db_url.redacted()}")
+    The open waits open_wait_s, or checkout_timeout_s when it is None; every checkout waits checkout_timeout_s.
+    When the open fails or is cancelled, the pool is closed before the error leaves, so none of its tasks or
+    connection attempts is left running."""
+    wait_s = open_wait(settings, open_wait_s)
+    db_url = checked_url(url)
+    timeouts = server_timeouts(settings)
 
-    timeouts = _server_timeouts(settings)
-
-    def configure(conn: Connection) -> None:
+    async def configure(conn: AsyncConnection) -> None:
         for name, value in timeouts.items():
-            _ = conn.execute("SELECT set_config(%s, %s, false)", (name, value))
-        conn.commit()
+            _ = await conn.execute("SELECT set_config(%s, %s, false)", (name, value))
+        await conn.commit()
 
-    pool: Pool = ConnectionPool(
+    pool: AsyncPool = AsyncConnectionPool(
         url,
         min_size=settings.min_size,
         max_size=settings.max_size,
         timeout=settings.checkout_timeout_s,
-        kwargs=_TCP_KEEPALIVES,
+        kwargs=TCP_KEEPALIVES,
         configure=configure,
-        check=ConnectionPool.check_connection,
+        check=AsyncConnectionPool.check_connection,
         open=False,
     )
     try:
-        pool.open(wait=True, timeout=wait_s)
+        await pool.open(wait=True, timeout=wait_s)
     except PoolTimeout as e:
-        pool.close()
+        await close_pool(pool)
         # The pool logs why each attempt failed; the timeout itself carries no server detail or secret.
         raise DbConnectError(f"cannot connect to {db_url.redacted()}: no connection within {wait_s} s") from e
     except BaseException:
-        # The open starts the pool's threads before it waits, so any failure of the wait, such as a timeout above
-        # threading.TIMEOUT_MAX or an interrupt, would leave them running.
-        pool.close()
+        # The open starts the pool's tasks before it waits, so a cancel scope or wait_for around it, or any other
+        # failure of the wait, would leave them running.
+        await close_pool(pool)
         raise
     return pool
+
+
+async def close_pool(pool: AsyncPool) -> None:
+    """Close pool and wait for its tasks, even inside a cancelled scope; the pool bounds the wait itself."""
+    with anyio.CancelScope(shield=True):
+        await pool.close()

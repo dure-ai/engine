@@ -1,5 +1,6 @@
 """The connection pool: its settings, one connection per transaction, its timeouts and connect failures."""
 
+import asyncio
 import logging
 import math
 import threading
@@ -8,14 +9,16 @@ import traceback
 from collections.abc import Callable
 from dataclasses import replace
 
+import anyio
 import psycopg
 import pytest
 from psycopg import conninfo
-from psycopg_pool import ConnectionPool, PoolTimeout
+from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolTimeout
 
 from dure_mem.config import DbSettings, DbUrl, OperatorSettings, PoolSettings
 from dure_mem.errors import DbConnectError, LockTimeoutError, StoreUnavailableError
-from dure_mem.infra.postgres.pool import open_pool
+from dure_mem.infra.postgres.pool import close_pool, open_pool
+from dure_mem.infra.postgres.sync_pool import open_sync_pool
 from tests.db import DbUnderTest
 from tests.store_db import Seeded, caller, open_store, open_test_pool, pointer_locked
 
@@ -103,57 +106,57 @@ def test_pool_settings_accept_the_server_timeouts_at_their_limits(overrides: dic
     assert {name: getattr(settings, name) for name in overrides} == overrides
 
 
-def test_every_pool_connection_has_the_server_timeouts(fresh_db: DbUnderTest) -> None:
-    pool = open_test_pool(fresh_db.app_url, PoolSettings(min_size=2, max_size=2))
+@pytest.mark.anyio
+async def test_every_pool_connection_has_the_server_timeouts(fresh_db: DbUnderTest) -> None:
+    pool = await open_test_pool(fresh_db.app_url, PoolSettings(min_size=2, max_size=2))
     names = ("lock_timeout", "statement_timeout", "idle_in_transaction_session_timeout")
+    query = "SELECT array_agg(current_setting(n)) FROM unnest(%s::text[]) AS n"
     try:
-        with pool.connection() as first, pool.connection() as second:
-            values = [
-                conn.execute("SELECT array_agg(current_setting(n)) FROM unnest(%s::text[]) AS n", (list(names),))
-                .fetchone()
-                for conn in (first, second)
-            ]
+        async with pool.connection() as first, pool.connection() as second:
+            values = [await (await conn.execute(query, (list(names),))).fetchone() for conn in (first, second)]
     finally:
-        pool.close()
+        await close_pool(pool)
 
     assert values == [(["5s", "30s", "30s"],), (["5s", "30s", "30s"],)]
 
 
-def test_a_statement_past_statement_timeout_fails(seeded: Seeded) -> None:
+@pytest.mark.anyio
+async def test_a_statement_past_statement_timeout_fails(seeded: Seeded) -> None:
     settings = PoolSettings(min_size=1, max_size=1, lock_timeout_s=0.1, statement_timeout_s=0.2)
-    pool = open_test_pool(seeded.db.app_url, settings)
+    pool = await open_test_pool(seeded.db.app_url, settings)
     try:
-        with pytest.raises(psycopg.errors.QueryCanceled), pool.connection() as conn:
-            _ = conn.execute("SELECT pg_sleep(2)")
+        with pytest.raises(psycopg.errors.QueryCanceled):
+            async with pool.connection() as conn:
+                _ = await conn.execute("SELECT pg_sleep(2)")
     finally:
-        pool.close()
+        await close_pool(pool)
 
 
-def test_a_stalled_write_tx_loses_the_release_lock_after_the_idle_timeout(seeded: Seeded) -> None:
+@pytest.mark.anyio
+async def test_a_stalled_write_tx_loses_the_release_lock_after_the_idle_timeout(seeded: Seeded) -> None:
     # The first write takes the release lock and then stalls with its transaction open. The server ends its
     # session after the idle timeout, so the second write gets the lock within its lock_timeout.
     settings = PoolSettings(
         min_size=2, max_size=2, checkout_timeout_s=2.0, lock_timeout_s=2.0, idle_in_transaction_timeout_s=0.2
     )
-    with (
-        open_store(seeded.db.app_url, settings) as (store, _),
-        pytest.raises(StoreUnavailableError) as caught,
-        store.write_tx(caller()) as stalled,
-    ):
-        stalled.commit_release_lock()
-        time.sleep(0.5)
-        with store.write_tx(caller()) as next_write:
-            next_write.commit_release_lock()
+    async with open_store(seeded.db.app_url, settings) as (store, _):
+        with pytest.raises(StoreUnavailableError) as caught:
+            async with store.write_tx(caller()) as stalled:
+                _ = await stalled.commit_release_lock()
+                await anyio.sleep(0.5)
+                async with store.write_tx(caller()) as next_write:
+                    _ = await next_write.commit_release_lock()
 
     assert caught.value.retryable is False
 
 
-def test_a_password_that_is_not_utf8_is_refused_without_echoing_it() -> None:
+@pytest.mark.anyio
+async def test_a_password_that_is_not_utf8_is_refused_without_echoing_it() -> None:
     # %FF decodes to a byte that is not UTF-8; the driver's UnicodeDecodeError would carry the password bytes.
     url = f"postgresql://dure_app:%FF{SECRET}@127.0.0.1:5432/dure"
 
     with pytest.raises(DbConnectError) as caught:
-        _ = open_pool(url, PoolSettings())
+        _ = await open_pool(url, PoolSettings())
 
     shown = [str(caught.value), repr(caught.value), "".join(traceback.format_exception(caught.value))]
     assert [text for text in shown if SECRET in text] == []
@@ -187,14 +190,15 @@ def test_settings_refuse_a_password_that_is_not_utf8_without_echoing_it(
     assert repr(url) == "DbUrl('<unparseable database url>')"
 
 
-def test_every_pool_connection_has_tcp_keepalives(fresh_db: DbUnderTest) -> None:
+@pytest.mark.anyio
+async def test_every_pool_connection_has_tcp_keepalives(fresh_db: DbUnderTest) -> None:
     # A dead network path would otherwise leave a socket read blocked with no limit.
-    pool = open_test_pool(fresh_db.app_url, PoolSettings(min_size=1, max_size=1))
+    pool = await open_test_pool(fresh_db.app_url, PoolSettings(min_size=1, max_size=1))
     try:
-        with pool.connection() as conn:
+        async with pool.connection() as conn:
             params = conn.info.get_parameters()
     finally:
-        pool.close()
+        await close_pool(pool)
 
     names = ("keepalives", "keepalives_idle", "keepalives_interval", "keepalives_count", "tcp_user_timeout")
     assert {name: params.get(name) for name in names} == {
@@ -206,55 +210,63 @@ def test_every_pool_connection_has_tcp_keepalives(fresh_db: DbUnderTest) -> None
     }
 
 
-def test_connection_returns_to_the_pool_when_the_transaction_ends(seeded: Seeded) -> None:
+@pytest.mark.anyio
+async def test_connection_returns_to_the_pool_when_the_transaction_ends(seeded: Seeded) -> None:
     settings = PoolSettings(min_size=1, max_size=1, checkout_timeout_s=0.5, lock_timeout_s=0.2)
-    with open_store(seeded.db.app_url, settings) as (store, _):
+    async with open_store(seeded.db.app_url, settings) as (store, _):
         for _ in range(3):
-            with store.read_tx(caller()) as uow:
-                _ = uow.releases.current_id()
-            with store.write_tx(caller()) as uow:
-                uow.commit_release_lock()
+            async with store.read_tx(caller()) as uow:
+                _ = await uow.releases.current_id()
+            async with store.write_tx(caller()) as uow:
+                _ = await uow.commit_release_lock()
 
 
-def test_checkout_timeout_raises_a_retryable_store_error(seeded: Seeded) -> None:
+@pytest.mark.anyio
+async def test_checkout_timeout_raises_a_retryable_store_error(seeded: Seeded) -> None:
     settings = PoolSettings(min_size=1, max_size=1, checkout_timeout_s=0.2, lock_timeout_s=0.2)
-    with open_store(seeded.db.app_url, settings) as (store, pool), pool.connection():  # noqa: SIM117
-        with pytest.raises(StoreUnavailableError) as caught, store.read_tx(caller()):
-            pass
+    async with open_store(seeded.db.app_url, settings) as (store, pool), pool.connection():
+        with pytest.raises(StoreUnavailableError) as caught:
+            async with store.read_tx(caller()):
+                pass
 
     assert caught.value.retryable is True
 
 
-def test_lock_wait_past_lock_timeout_rolls_back_with_lock_timeout(seeded: Seeded) -> None:
-    with open_store(seeded.db.app_url) as (store, _), pointer_locked(seeded.db.migrator_url, "acme-org"):  # noqa: SIM117
-        with pytest.raises(LockTimeoutError), store.write_tx(caller()) as uow:
-            uow.commit_release_lock()
+@pytest.mark.anyio
+async def test_lock_wait_past_lock_timeout_rolls_back_with_lock_timeout(seeded: Seeded) -> None:
+    async with open_store(seeded.db.app_url) as (store, _):
+        with pointer_locked(seeded.db.migrator_url, "acme-org"), pytest.raises(LockTimeoutError):
+            async with store.write_tx(caller()) as uow:
+                _ = await uow.commit_release_lock()
 
 
-def test_pool_connect_failure_hides_the_password(
+@pytest.mark.anyio
+async def test_pool_connect_failure_hides_the_password(
     fresh_db: DbUnderTest, caplog: pytest.LogCaptureFixture
 ) -> None:
     url = conninfo.make_conninfo(fresh_db.app_url, password=SECRET)
     assert SECRET in url
 
     with caplog.at_level(logging.DEBUG), pytest.raises(DbConnectError) as caught:
-        _ = open_pool(url, PoolSettings(checkout_timeout_s=0.5))
+        _ = await open_pool(url, PoolSettings(checkout_timeout_s=0.5))
 
     shown = [str(caught.value), repr(caught.value), "".join(traceback.format_exception(caught.value)), caplog.text]
     assert [text for text in shown if SECRET in text] == []
 
 
-def test_open_pool_refuses_an_unparseable_url_without_echoing_it() -> None:
+@pytest.mark.anyio
+async def test_open_pool_refuses_an_unparseable_url_without_echoing_it() -> None:
     url = f"postgresql://dure_app:{SECRET}@[::1"
 
     with pytest.raises(DbConnectError) as caught:
-        _ = open_pool(url, PoolSettings())
+        _ = await open_pool(url, PoolSettings())
 
     assert SECRET not in str(caught.value)
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize("prefix", ["pw@", "pw/", "123/"], ids=["at-sign", "slash", "slash-after-digits"])
-def test_a_password_with_an_unescaped_separator_is_hidden(
+async def test_a_password_with_an_unescaped_separator_is_hidden(
     fresh_db: DbUnderTest, caplog: pytest.LogCaptureFixture, prefix: str
 ) -> None:
     # Written unescaped on purpose: libpq then splits the URL inside the password. After "123/" the port it
@@ -264,12 +276,13 @@ def test_a_password_with_an_unescaped_separator_is_hidden(
     assert SECRET in "".join(str(v) for v in conninfo.conninfo_to_dict(url).values() if v is not None)
 
     with caplog.at_level(logging.DEBUG), pytest.raises(DbConnectError) as caught:
-        _ = open_pool(url, PoolSettings(checkout_timeout_s=0.5))
+        _ = await open_pool(url, PoolSettings(checkout_timeout_s=0.5))
 
     shown = [str(caught.value), repr(caught.value), "".join(traceback.format_exception(caught.value)), caplog.text]
     assert [text for text in shown if SECRET in text] == []
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("url", "named"),
     [
@@ -281,13 +294,14 @@ def test_a_password_with_an_unescaped_separator_is_hidden(
     ],
     ids=["ipv6-host", "socket-directory", "encoded-at-in-user", "default-port-last", "default-port-first"],
 )
-def test_a_valid_url_is_not_taken_for_a_split_url(url: str, named: str) -> None:
+async def test_a_valid_url_is_not_taken_for_a_split_url(url: str, named: str) -> None:
     with pytest.raises(DbConnectError) as caught:
-        _ = open_pool(url, PoolSettings(checkout_timeout_s=0.2))
+        _ = await open_pool(url, PoolSettings(checkout_timeout_s=0.2))
 
     assert named in str(caught.value)
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("settings", "open_args", "waited_s", "named"),
     [
@@ -296,54 +310,57 @@ def test_a_valid_url_is_not_taken_for_a_split_url(url: str, named: str) -> None:
     ],
     ids=["checkout-timeout-by-default", "open-wait"],
 )
-def test_open_pool_waits_for_the_first_connection_and_names_the_wait(
+async def test_open_pool_waits_for_the_first_connection_and_names_the_wait(
     settings: PoolSettings, open_args: dict[str, float], waited_s: float, named: str
 ) -> None:
     started = time.monotonic()
     with pytest.raises(DbConnectError) as caught:
-        _ = open_pool(UNREACHABLE, settings, **open_args)
+        _ = await open_pool(UNREACHABLE, settings, **open_args)
     elapsed = time.monotonic() - started
 
     assert elapsed >= waited_s
     assert named in str(caught.value)
 
 
-def test_a_test_pool_checkout_waits_its_own_checkout_timeout(fresh_db: DbUnderTest) -> None:
+@pytest.mark.anyio
+async def test_a_test_pool_checkout_waits_its_own_checkout_timeout(fresh_db: DbUnderTest) -> None:
     # open_test_pool gives the open a longer wait than this checkout timeout, and the checkout must not get it.
     settings = PoolSettings(min_size=1, max_size=1, checkout_timeout_s=0.2)
-    pool = open_test_pool(fresh_db.app_url, settings)
+    pool = await open_test_pool(fresh_db.app_url, settings)
     try:
-        with pool.connection(), pytest.raises(PoolTimeout) as caught:
-            _ = pool.getconn()
+        async with pool.connection():
+            with pytest.raises(PoolTimeout) as caught:
+                _ = await pool.getconn()
     finally:
-        pool.close()
+        await close_pool(pool)
 
     # psycopg_pool names the time the checkout waited.
     assert "after 0.20 sec" in str(caught.value)
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize("open_wait_s", [math.nan, math.inf, 0.0, -1.0], ids=["nan", "inf", "zero", "negative"])
-def test_open_pool_refuses_an_open_wait_that_is_not_a_finite_number_above_0(open_wait_s: float) -> None:
+async def test_open_pool_refuses_an_open_wait_that_is_not_a_finite_number_above_0(open_wait_s: float) -> None:
     with pytest.raises(ValueError, match="open_wait_s"):
-        _ = open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=0.2), open_wait_s=open_wait_s)
+        _ = await open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=0.2), open_wait_s=open_wait_s)
 
 
 def _threads_started_since(before: set[threading.Thread]) -> list[str]:
     return [thread.name for thread in threading.enumerate() if thread not in before]
 
 
-def test_an_open_past_the_platform_wait_limit_leaves_no_pool_thread_running() -> None:
+def test_a_sync_open_past_the_platform_wait_limit_leaves_no_pool_thread_running() -> None:
     # threading's waits refuse a timeout above TIMEOUT_MAX with OverflowError, so the open fails with that.
     before = set(threading.enumerate())
     with pytest.raises(OverflowError) as caught:
-        _ = open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=threading.TIMEOUT_MAX + 1))
+        _ = open_sync_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=threading.TIMEOUT_MAX + 1))
 
     # caught keeps the traceback, and with it the pool, so a pool left open would still run its threads here.
     assert caught.value.__traceback__ is not None
     assert _threads_started_since(before) == []
 
 
-def test_an_interrupted_open_leaves_no_pool_thread_running(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_interrupted_sync_open_leaves_no_pool_thread_running(monkeypatch: pytest.MonkeyPatch) -> None:
     # The open starts the pool's threads and then waits, so an interrupt raised by the wait, as Ctrl-C would
     # raise it, finds them running. Raising it from the wait leaves the process's signal handlers and timers alone.
     def interrupted_wait(_pool: object, timeout: float = 30.0) -> None:
@@ -352,7 +369,59 @@ def test_an_interrupted_open_leaves_no_pool_thread_running(monkeypatch: pytest.M
     monkeypatch.setattr(ConnectionPool, "wait", interrupted_wait)
     before = set(threading.enumerate())
     with pytest.raises(KeyboardInterrupt) as caught:
-        _ = open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=5.0))
+        _ = open_sync_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=5.0))
 
     assert caught.value.__traceback__ is not None
     assert _threads_started_since(before) == []
+
+
+# An open of the async pool that fails or is cancelled closes the pool before the error leaves: no pool task, and so
+# no connection attempt, is left running.
+
+
+def _tasks_started_since(before: set[asyncio.Task[object]]) -> list[str]:
+    return [task.get_name() for task in asyncio.all_tasks() if task not in before and not task.done()]
+
+
+@pytest.mark.anyio
+async def test_an_open_cancelled_by_a_cancel_scope_leaves_no_pool_task_running() -> None:
+    before = asyncio.all_tasks()
+    with anyio.move_on_after(0.2) as scope:
+        _ = await open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=5.0))
+
+    assert scope.cancelled_caught is True
+    assert _tasks_started_since(before) == []
+
+
+@pytest.mark.anyio
+async def test_an_open_cancelled_by_wait_for_leaves_no_pool_task_running() -> None:
+    before = asyncio.all_tasks()
+    with pytest.raises(TimeoutError):
+        _ = await asyncio.wait_for(open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=5.0)), 0.2)
+
+    assert _tasks_started_since(before) == []
+
+
+@pytest.mark.anyio
+async def test_an_open_that_fails_with_another_error_leaves_no_pool_task_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The open starts the pool's tasks and then waits, so an error raised by the wait finds them running.
+    async def failing_wait(_pool: object, timeout: float = 30.0) -> None:
+        raise RuntimeError("the wait failed")
+
+    monkeypatch.setattr(AsyncConnectionPool, "wait", failing_wait)
+    before = asyncio.all_tasks()
+    with pytest.raises(RuntimeError, match="the wait failed"):
+        _ = await open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=5.0))
+
+    assert _tasks_started_since(before) == []
+
+
+@pytest.mark.anyio
+async def test_an_open_that_times_out_leaves_no_pool_task_running() -> None:
+    before = asyncio.all_tasks()
+    with pytest.raises(DbConnectError):
+        _ = await open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=0.2))
+
+    assert _tasks_started_since(before) == []

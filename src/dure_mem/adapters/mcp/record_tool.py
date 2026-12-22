@@ -1,18 +1,17 @@
 """The memory_record MCP tool: its arguments, its answer and the hand-off from ingest to judging."""
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Literal
 
-import anyio.to_thread
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from dure_mem.adapters.mcp.entry import DureMCPServer, tool_caller
-from dure_mem.app.ingest_service import MAX_TEXT_CHARS, TOOL, Admitted, IngestService, RecordOutcome, failure_logged
+from dure_mem.app.ingest_service import MAX_TEXT_CHARS, TOOL, Admitted, IngestService, RecordOutcome
 from dure_mem.domain.models import CallerPrincipal
 
-# Judges an admitted record's candidates and ends its judging. Runs in a worker thread, like the ingest itself.
-Judge = Callable[[CallerPrincipal, Admitted], RecordOutcome]
+# Judges an admitted record's candidates and ends its judging.
+Judge = Callable[[CallerPrincipal, Admitted], Awaitable[RecordOutcome]]
 
 _DESCRIPTION = """Record a decision, rule or fact from text you were given, in your own personal, team or org scope.
 
@@ -32,13 +31,8 @@ def add_record_tool(mcp: DureMCPServer, ingest: IngestService, judge: Judge) -> 
         external_doc_id: Annotated[str | None, Field(min_length=1, max_length=512)] = None,
     ) -> dict[str, object]:
         caller = tool_caller(ctx)
-
-        def run() -> RecordOutcome:
-            result = ingest.record(caller, text, scope_type=scope, external_doc_id=external_doc_id)
-            if isinstance(result, RecordOutcome):
-                return result
-            with failure_logged(result.record_id):
-                return judge(caller, result)
-
-        # The store and the model calls block; they run off the event loop.
-        return (await anyio.to_thread.run_sync(run)).to_json()
+        result = await ingest.record(caller, text, scope_type=scope, external_doc_id=external_doc_id)
+        if isinstance(result, RecordOutcome):
+            return result.to_json()
+        async with ingest.holding(caller, result.lease):
+            return (await judge(caller, result)).to_json()

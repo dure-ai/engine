@@ -12,7 +12,8 @@ in compose.yaml and CI). Without it the database tests are skipped, except in CI
 import fcntl
 import os
 import uuid
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
+from functools import partial
 
 import psycopg
 import pytest
@@ -20,6 +21,7 @@ from psycopg import sql
 
 from dure_mem.infra.postgres.migrate import apply_migrations
 from dure_mem.infra.postgres.uow import PgStore
+from tests.async_barrier import Barrier
 from tests.auth_world import World
 from tests.db import SQL_DIR, DbUnderTest, temporary_database, with_db
 from tests.store_db import Seeded, open_store, seed
@@ -84,11 +86,27 @@ def seeded(fresh_db: DbUnderTest) -> Seeded:
     return Seeded(db=fresh_db, revisions=seed(fresh_db.migrator_url))
 
 
+@pytest.fixture(scope="session")
+def anyio_backend() -> str:
+    """The backend for @pytest.mark.anyio tests: psycopg's async connection runs on asyncio only."""
+    return "asyncio"
+
+
 @pytest.fixture
-def store(seeded: Seeded) -> Iterator[PgStore]:
+async def store(seeded: Seeded) -> AsyncIterator[PgStore]:
     """An app-role store on the seeded database, with the short test timeouts."""
-    with open_store(seeded.db.app_url) as (pg_store, _):
+    async with open_store(seeded.db.app_url) as (pg_store, _):
         yield pg_store
+
+
+@pytest.fixture
+def barrier() -> Callable[[int], Barrier]:
+    """Barriers for async races: barrier(n) lines up n tasks so the race happens on every run, not by chance."""
+    return partial(Barrier, timeout_s=BARRIER_TIMEOUT_S)
+
+
+# Long enough for a slow machine, short enough that a race missing a party fails the test instead of hanging it.
+BARRIER_TIMEOUT_S = 10.0
 
 
 @pytest.fixture

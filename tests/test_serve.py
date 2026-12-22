@@ -1,24 +1,23 @@
 """dure-serve: it builds the app on Postgres with the settings from the environment, hands uvicorn the app object
 (so one process) on the loopback bind, and stops before serving when a setting or the database role is wrong."""
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, cast
 
 import psycopg
 import pytest
 import uvicorn
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from psycopg_pool import PoolTimeout
 
 from dure_mem.adapters import cli
 from dure_mem.adapters.mcp import server
-from dure_mem.config import MIGRATOR_URL_ENV
+from dure_mem.config import MIGRATOR_URL_ENV, PoolSettings
 from dure_mem.domain.tokens import IssuedToken
+from dure_mem.errors import DbConnectError
 from dure_mem.infra.postgres import role_check
 from tests.db import DbUnderTest
-from tests.mcp_http_client import INITIALIZE, post
+from tests.mcp_http_client import INITIALIZE, apost, serving
 
 SERVE_ENV = (
     "DURE_DB_URL",
@@ -33,18 +32,31 @@ SERVE_ENV = (
 APP_PASSWORD = "dure-app-test-password"
 
 
+async def _idle(_app: FastAPI) -> None:
+    pass
+
+
 @dataclass
 class FakeUvicorn:
-    """Stands in for uvicorn.run: records each call and, while the app is "running", sends it requests."""
+    """Stands in for uvicorn.Server: records the config of each server and, while the app is "running" on the event
+    loop dure-serve opened its pool in, sends it requests."""
 
-    exercise: Callable[[FastAPI], None] = lambda _app: None
-    calls: list[tuple[tuple[object, ...], dict[str, object]]] = field(default_factory=list)
+    exercise: Callable[[FastAPI], Awaitable[None]] = _idle
+    configs: list[uvicorn.Config] = field(default_factory=list)
 
-    def run(self, *args: object, **kwargs: object) -> None:
-        self.calls.append((args, kwargs))
-        app = args[0]
-        assert isinstance(app, FastAPI)
-        self.exercise(app)
+    def server(self, config: uvicorn.Config) -> FakeUvicorn.Server:
+        self.configs.append(config)
+        return FakeUvicorn.Server(self, config)
+
+    @dataclass
+    class Server:
+        fake: FakeUvicorn
+        config: uvicorn.Config
+
+        async def serve(self) -> None:
+            app = self.config.app
+            assert isinstance(app, FastAPI)
+            await self.fake.exercise(app)
 
 
 @pytest.fixture
@@ -57,7 +69,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
 @pytest.fixture
 def fake_uvicorn(monkeypatch: pytest.MonkeyPatch) -> FakeUvicorn:
     fake = FakeUvicorn()
-    monkeypatch.setattr(uvicorn, "run", fake.run)
+    monkeypatch.setattr(uvicorn, "Server", fake.server)
     return fake
 
 
@@ -86,28 +98,27 @@ def test_serve_runs_one_process_on_the_loopback_bind_with_the_settings(
     env.setenv("DURE_ALLOWED_HOSTS", "mem.example.com")
     statuses: dict[str, int] = {}
 
-    def exercise(app: FastAPI) -> None:
-        with TestClient(app, base_url="https://mem.example.com") as client:
-            statuses["token"] = post(client, INITIALIZE, token).status_code
-            statuses["no token"] = post(client, INITIALIZE, None).status_code
-            statuses["other host"] = post(client, INITIALIZE, token, Host="evil.example").status_code
+    async def exercise(app: FastAPI) -> None:
+        async with serving(app, "https://mem.example.com") as client:
+            statuses["token"] = (await apost(client, INITIALIZE, token)).status_code
+            statuses["no token"] = (await apost(client, INITIALIZE, None)).status_code
+            statuses["other host"] = (await apost(client, INITIALIZE, token, Host="evil.example")).status_code
 
     fake_uvicorn.exercise = exercise
     assert server.main([]) == 0
-    [(args, kwargs)] = fake_uvicorn.calls
+    [config] = fake_uvicorn.configs
     # An app object, not an import string: uvicorn starts worker processes only from an import string.
-    assert isinstance(args[0], FastAPI)
-    assert kwargs == {
-        "host": "127.0.0.1",
-        "port": 8123,
-        "access_log": False,
-        "proxy_headers": False,
-        "server_header": False,
-        "workers": 1,
-    }
+    assert isinstance(config.app, FastAPI)
+    assert (config.host, config.port, config.access_log, config.proxy_headers, config.server_header) == (
+        "127.0.0.1",
+        8123,
+        False,
+        False,
+        False,
+    )
     assert statuses == {"token": 200, "no token": 401, "other host": 421}
-    # The real uvicorn, given these arguments, plans one worker whatever WEB_CONCURRENCY says.
-    assert uvicorn.Config(args[0], **cast(dict[str, Any], kwargs)).workers == 1  # pyright: ignore[reportExplicitAny]
+    # uvicorn plans one worker whatever WEB_CONCURRENCY says.
+    assert config.workers == 1
 
 
 def test_serve_checks_the_token_against_the_database_on_each_request(
@@ -117,13 +128,13 @@ def test_serve_checks_the_token_against_the_database_on_each_request(
     env.setenv("DURE_DB_URL", fresh_db.app_url)
     statuses: list[int] = []
 
-    def exercise(app: FastAPI) -> None:
-        with TestClient(app, base_url="http://127.0.0.1:8000") as client:
-            statuses.append(post(client, INITIALIZE, token).status_code)
+    async def exercise(app: FastAPI) -> None:
+        async with serving(app) as client:
+            statuses.append((await apost(client, INITIALIZE, token)).status_code)
             env.setenv(MIGRATOR_URL_ENV, fresh_db.migrator_url)
             token_id = _token_id(fresh_db, token)
             assert cli.main(["token", "revoke", "--org", "acme", "--token-id", token_id]) == 0
-            statuses.append(post(client, INITIALIZE, token).status_code)
+            statuses.append((await apost(client, INITIALIZE, token)).status_code)
 
     fake_uvicorn.exercise = exercise
     assert server.main([]) == 0
@@ -149,7 +160,7 @@ def test_serve_stops_with_exit_2_on_a_bad_setting_and_names_it(
     env.setenv(variable, value)
     assert server.main([]) == 2
     assert variable in capsys.readouterr().err
-    assert fake_uvicorn.calls == []
+    assert fake_uvicorn.configs == []
 
 
 def test_serve_stops_with_exit_3_when_the_database_cannot_be_reached(
@@ -160,7 +171,7 @@ def test_serve_stops_with_exit_3_when_the_database_cannot_be_reached(
     err = capsys.readouterr().err
     assert "cannot connect" in err
     assert "s3cret-pw" not in err
-    assert fake_uvicorn.calls == []
+    assert fake_uvicorn.configs == []
 
 
 @pytest.mark.parametrize(
@@ -186,7 +197,7 @@ def test_serve_stops_with_exit_3_when_the_role_check_cannot_run(
     assert f"({type(failure).__name__})" in err
     assert "secret-detail" not in err
     assert APP_PASSWORD not in err
-    assert fake_uvicorn.calls == []
+    assert fake_uvicorn.configs == []
 
 
 def test_serve_stops_with_exit_2_on_a_role_that_is_not_dure_app(
@@ -195,7 +206,7 @@ def test_serve_stops_with_exit_2_on_a_role_that_is_not_dure_app(
     env.setenv("DURE_DB_URL", fresh_db.migrator_url)
     assert server.main([]) == 2
     assert "unsafe database role" in capsys.readouterr().err
-    assert fake_uvicorn.calls == []
+    assert fake_uvicorn.configs == []
 
 
 def test_serve_help_lists_each_exit_status(capsys: pytest.CaptureFixture[str]) -> None:
@@ -211,3 +222,17 @@ def test_serve_has_no_option_to_start_more_processes(capsys: pytest.CaptureFixtu
     with pytest.raises(SystemExit):
         _ = server.main(["--workers", "2"])
     assert "unrecognized arguments: --workers 2" in capsys.readouterr().err
+
+
+def test_serve_stops_with_exit_3_when_the_store_pool_cannot_open(
+    fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The sync pool and the role check pass; the store's own pool, opened on the serving loop, does not.
+    async def unreachable(url: str, settings: PoolSettings, *, open_wait_s: float | None = None) -> object:
+        raise DbConnectError("cannot connect to dure_app@db.example: no connection within 5.0 s")
+
+    env.setenv("DURE_DB_URL", fresh_db.app_url)
+    env.setattr(server, "open_pool", unreachable)
+    assert server.main([]) == 3
+    assert "cannot connect to dure_app@db.example" in capsys.readouterr().err
+    assert fake_uvicorn.configs == []

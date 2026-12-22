@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import NoReturn, TypeIs, override
 
-import anyio.to_thread
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.shared.exceptions import MCPError
@@ -182,13 +181,12 @@ class DureMCPServer(MCPServer):
             rule = ACTION_RULES.get((tool.name, action), rule)
         if not (rule.any_of & caller.scopes):
             await self._reject(caller, tool.name, "rejected_scope")
-        if rule.admin_only and caller.role != "admin":
+        if rule.admin_only and not caller.is_admin:
             await self._reject(caller, tool.name, "rejected_role")
 
     async def _reject(self, caller: CallerPrincipal, tool: str, result: EntryRejection) -> NoReturn:
         code, message = REJECTIONS[result]
-        # The audit port is sync and its writer may block, so it runs in a worker thread, off the event loop.
-        await anyio.to_thread.run_sync(self._audit.record_entry_rejection, caller, tool, result, code)
+        await self._audit.record_entry_rejection(caller, tool, result, code)
         raise DureError(code, message)
 
 

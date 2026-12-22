@@ -12,6 +12,7 @@ import sys
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 
+import anyio
 import uvicorn
 from fastapi import FastAPI, Response
 from mcp.server.transport_security import TransportSecuritySettings
@@ -23,8 +24,9 @@ from dure_mem.adapters.mcp.time_limit import RequestTimeLimitMiddleware
 from dure_mem.config import APP_URL_ENV, DbSettings, PoolSettings, ServerSettings
 from dure_mem.errors import DbConnectError, DbRoleError
 from dure_mem.infra.postgres.entry_audit import PgEntryAudit
-from dure_mem.infra.postgres.pool import Pool, open_pool
+from dure_mem.infra.postgres.pool import AsyncPool, close_pool, open_pool
 from dure_mem.infra.postgres.role_check import verify_pool_role
+from dure_mem.infra.postgres.sync_pool import SyncPool, open_sync_pool  # noqa: TID251 - sync until #122
 from dure_mem.infra.postgres.token_store import PgTokenStore
 from dure_mem.infra.postgres.uow import PgStore
 
@@ -124,28 +126,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"dure-serve: {e}", file=sys.stderr)
         return EXIT_SETUP
     try:
-        pool = open_pool(db.app.text, pool_settings)
+        sync_pool = open_sync_pool(db.app.text, pool_settings)
     except DbConnectError as e:
         print(f"dure-serve: {e}", file=sys.stderr)
         return EXIT_DB_UNAVAILABLE
     try:
         try:
-            verify_pool_role(pool, db.app.redacted())
+            verify_pool_role(sync_pool, db.app.redacted())
         except DbRoleError as e:
             print(f"dure-serve: {e}", file=sys.stderr)
             return EXIT_SETUP
         except DbConnectError as e:
             print(f"dure-serve: {e}", file=sys.stderr)
             return EXIT_DB_UNAVAILABLE
+        return anyio.run(_serve, db.app.text, sync_pool, pool_settings, settings)
+    finally:
+        sync_pool.close()
+
+
+async def _serve(url: str, sync_pool: SyncPool, pool_settings: PoolSettings, settings: ServerSettings) -> int:
+    """Open the store's pool on this event loop and serve on it until the server stops."""
+    try:
+        pool = await open_pool(url, pool_settings)
+    except DbConnectError as e:
+        print(f"dure-serve: {e}", file=sys.stderr)
+        return EXIT_DB_UNAVAILABLE
+    try:
         # One process. The LLM adapter keeps the cost budget and the per-key concurrency slots in process memory,
         # so a second worker would double the budget cap and the per-key call limit, and each process would open
-        # its own pool. uvicorn starts worker processes only from an import string, so it gets the app object, and
-        # no worker option exists. Restarts are the host's job (systemd, a container restart policy).
-        # workers=1 because, without it, uvicorn reads WEB_CONCURRENCY, which some platforms set.
+        # its own pool. Server.serve runs one process on this loop, which the pool above is bound to, and has no
+        # worker option. Restarts are the host's job (systemd, a container restart policy).
         # The proxy keeps the access log; uvicorn's would show query strings. No proxy headers are trusted:
         # identity comes from the token, and the proxy sends none.
-        uvicorn.run(
-            build_app(pool, pool_settings, settings),
+        config = uvicorn.Config(
+            build_app(pool, sync_pool, pool_settings, settings),
             host=settings.host,
             port=settings.port,
             access_log=False,
@@ -153,15 +167,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             server_header=False,
             workers=1,
         )
+        await uvicorn.Server(config).serve()
     finally:
-        pool.close()
+        await close_pool(pool)
     return 0
 
 
-def build_app(pool: Pool, pool_settings: PoolSettings, settings: ServerSettings) -> FastAPI:
-    """The app on the Postgres token store and audit log, sharing one pool."""
+def build_app(pool: AsyncPool, sync_pool: SyncPool, pool_settings: PoolSettings, settings: ServerSettings) -> FastAPI:
+    """The app on the Postgres store and audit log, on pool, and the token store, on sync_pool."""
     # The store reports each committed write to the entry, which then does not invite the caller to resend.
     store = PgStore(
         pool, transaction_timeout_s=pool_settings.transaction_timeout_s, write_committed=note_write_committed
     )
-    return create_app(TokenVerifier(PgTokenStore(pool)), DureMCPServer(PgEntryAudit(store)), settings)
+    return create_app(TokenVerifier(PgTokenStore(sync_pool)), DureMCPServer(PgEntryAudit(store)), settings)

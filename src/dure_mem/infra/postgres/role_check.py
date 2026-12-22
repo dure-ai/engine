@@ -15,7 +15,7 @@ from psycopg.rows import dict_row
 
 from dure_mem.errors import DbConnectError, DbRoleError
 from dure_mem.infra.postgres.connection_type import Connection
-from dure_mem.infra.postgres.pool import Pool
+from dure_mem.infra.postgres.sync_pool import SyncPool  # noqa: TID251 - sync until #122
 
 # The schema every checked table lives in.
 _SCHEMA = "public"
@@ -47,7 +47,7 @@ _POLICIES: Mapping[str, _TablePolicy] = MappingProxyType(
 )
 
 
-def verify_pool_role(pool: Pool, server: str) -> None:
+def verify_pool_role(pool: SyncPool, server: str) -> None:
     """verify_db_role on a connection from pool. A driver failure on the way, a pool timeout included, becomes a
     DbConnectError naming server, which the caller gives without the password, and not the driver's text, which
     can quote connection details."""

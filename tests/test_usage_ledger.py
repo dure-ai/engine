@@ -18,14 +18,14 @@ from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import StoreError, StoreUnavailableError
-from dure_mem.infra.postgres.pool import Pool
+from dure_mem.infra.postgres.sync_pool import SyncPool
 from dure_mem.infra.postgres.usage_ledger import pg_ledger_sink
 from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.transport import HttpResponse
 from dure_mem.ports.ledger import LedgerPurpose, LedgerRow
 from dure_mem.ports.llm import ExistingKnowledgeBrief, ExtractedClaimDraft
 from tests.db import DbUnderTest
-from tests.store_db import ONE_CONNECTION, TEST_SETTINGS, end_session_at_commit, open_test_pool
+from tests.store_db import ONE_CONNECTION, TEST_SETTINGS, end_session_at_commit, open_test_sync_pool
 
 HMAC = bytes.fromhex("8f3a" * 16)
 # Postgres cuts a long value short in an error's detail, so only the start of the HMAC is sure to appear there.
@@ -53,9 +53,9 @@ COLUMNS = (
 
 
 @pytest.fixture
-def pool(fresh_db: DbUnderTest) -> Iterator[Pool]:
+def pool(fresh_db: DbUnderTest) -> Iterator[SyncPool]:
     """An app-role pool: the sink writes as the runtime role, not as the table owner."""
-    app_pool = open_test_pool(fresh_db.app_url, TEST_SETTINGS)
+    app_pool = open_test_sync_pool(fresh_db.app_url, TEST_SETTINGS)
     try:
         yield app_pool
     finally:
@@ -84,7 +84,7 @@ def delete_record(db: DbUnderTest, record_id: int) -> None:
         _ = conn.execute("DELETE FROM raw_records WHERE record_id = %s", (record_id,))
 
 
-def test_a_row_is_stored_as_given(pool: Pool, fresh_db: DbUnderTest) -> None:
+def test_a_row_is_stored_as_given(pool: SyncPool, fresh_db: DbUnderTest) -> None:
     pg_ledger_sink(pool)(ROW)
 
     (row,) = stored(fresh_db)
@@ -105,7 +105,7 @@ def test_a_row_is_stored_as_given(pool: Pool, fresh_db: DbUnderTest) -> None:
     }
 
 
-def test_postgres_fills_the_call_id_and_the_time(pool: Pool, fresh_db: DbUnderTest) -> None:
+def test_postgres_fills_the_call_id_and_the_time(pool: SyncPool, fresh_db: DbUnderTest) -> None:
     pg_ledger_sink(pool)(ROW)
 
     (row,) = stored(fresh_db)
@@ -114,21 +114,21 @@ def test_postgres_fills_the_call_id_and_the_time(pool: Pool, fresh_db: DbUnderTe
 
 
 @pytest.mark.parametrize("purpose", ["extract", "judge", "embed"])
-def test_each_purpose_is_stored(pool: Pool, fresh_db: DbUnderTest, purpose: LedgerPurpose) -> None:
+def test_each_purpose_is_stored(pool: SyncPool, fresh_db: DbUnderTest, purpose: LedgerPurpose) -> None:
     pg_ledger_sink(pool)(replace(ROW, purpose=purpose))
 
     (row,) = stored(fresh_db)
     assert row["purpose"] == purpose
 
 
-def test_an_estimate_is_marked_as_one(pool: Pool, fresh_db: DbUnderTest) -> None:
+def test_an_estimate_is_marked_as_one(pool: SyncPool, fresh_db: DbUnderTest) -> None:
     pg_ledger_sink(pool)(replace(ROW, usd_is_estimate=True))
 
     (row,) = stored(fresh_db)
     assert row["usd_is_estimate"] is True
 
 
-def test_the_record_id_of_an_existing_record_is_kept(pool: Pool, fresh_db: DbUnderTest) -> None:
+def test_the_record_id_of_an_existing_record_is_kept(pool: SyncPool, fresh_db: DbUnderTest) -> None:
     record_id = raw_record(fresh_db)
 
     pg_ledger_sink(pool)(replace(ROW, record_id=record_id))
@@ -137,7 +137,7 @@ def test_the_record_id_of_an_existing_record_is_kept(pool: Pool, fresh_db: DbUnd
     assert row["record_id"] == record_id
 
 
-def test_each_call_is_its_own_row(pool: Pool, fresh_db: DbUnderTest) -> None:
+def test_each_call_is_its_own_row(pool: SyncPool, fresh_db: DbUnderTest) -> None:
     sink = pg_ledger_sink(pool)
 
     sink(ROW)
@@ -147,14 +147,14 @@ def test_each_call_is_its_own_row(pool: Pool, fresh_db: DbUnderTest) -> None:
 
 
 @pytest.mark.parametrize("usd", [math.nan, math.inf, -math.inf], ids=["nan", "inf", "-inf"])
-def test_a_cost_that_is_not_finite_is_refused_and_not_written(pool: Pool, fresh_db: DbUnderTest, usd: float) -> None:
+def test_a_cost_that_is_not_finite_is_refused_and_not_written(pool: SyncPool, fresh_db: DbUnderTest, usd: float) -> None:
     with pytest.raises(ValueError, match="estimated_usd must be finite"):
         pg_ledger_sink(pool)(replace(ROW, estimated_usd=usd))
 
     assert stored(fresh_db) == []
 
 
-def test_a_row_whose_record_is_gone_is_kept_without_it(pool: Pool, fresh_db: DbUnderTest) -> None:
+def test_a_row_whose_record_is_gone_is_kept_without_it(pool: SyncPool, fresh_db: DbUnderTest) -> None:
     """The record was deleted while the paid call ran: the cost row outlives it, as ON DELETE SET NULL means."""
     record_id = raw_record(fresh_db)
     delete_record(fresh_db, record_id)
@@ -169,7 +169,7 @@ def test_a_row_whose_record_is_gone_is_kept_without_it(pool: Pool, fresh_db: DbU
 # TEST_SETTINGS' lock_timeout is 0.2 s: the first delete commits within it (23503), the second outlasts it (55P03).
 @pytest.mark.parametrize("hold_s", [0.05, 0.5], ids=["commits_within_lock_timeout", "outlasts_lock_timeout"])
 def test_a_row_whose_record_is_being_deleted_is_kept_without_it(
-    pool: Pool, fresh_db: DbUnderTest, hold_s: float
+    pool: SyncPool, fresh_db: DbUnderTest, hold_s: float
 ) -> None:
     """The delete has not committed when the row is written; the insert waits on it, then writes the row alone."""
     record_id = raw_record(fresh_db)
@@ -190,7 +190,7 @@ def test_a_row_waits_for_a_delete_of_its_record_that_rolls_back(fresh_db: DbUnde
     record_id = raw_record(fresh_db)
     # A lock_timeout far above the sleep, so a slow machine does not end the wait before the rollback.
     patient = replace(TEST_SETTINGS, lock_timeout_s=5.0)
-    with open_test_pool(fresh_db.app_url, patient) as pool, psycopg.connect(fresh_db.migrator_url) as deleter:
+    with open_test_sync_pool(fresh_db.app_url, patient) as pool, psycopg.connect(fresh_db.migrator_url) as deleter:
         _ = deleter.execute("DELETE FROM raw_records WHERE record_id = %s", (record_id,))
         writer = threading.Thread(target=pg_ledger_sink(pool), args=(replace(ROW, record_id=record_id),))
         writer.start()
@@ -202,7 +202,7 @@ def test_a_row_waits_for_a_delete_of_its_record_that_rolls_back(fresh_db: DbUnde
     assert row["record_id"] == record_id
 
 
-def test_a_refused_row_does_not_reach_the_error_text(pool: Pool, fresh_db: DbUnderTest) -> None:
+def test_a_refused_row_does_not_reach_the_error_text(pool: SyncPool, fresh_db: DbUnderTest) -> None:
     refused = replace(ROW, input_tokens=-1)
     # The driver's own message for this insert repeats the failing row, the start of the HMAC included, so the case
     # is exercised.
@@ -218,7 +218,7 @@ def test_a_refused_row_does_not_reach_the_error_text(pool: Pool, fresh_db: DbUnd
     assert HMAC_START not in str(caught.value)
 
 
-def test_a_refused_row_keeps_the_driver_error_out_of_the_chain(pool: Pool) -> None:
+def test_a_refused_row_keeps_the_driver_error_out_of_the_chain(pool: SyncPool) -> None:
     with pytest.raises(StoreError) as caught:
         pg_ledger_sink(pool)(replace(ROW, input_tokens=-1))
 
@@ -227,7 +227,7 @@ def test_a_refused_row_keeps_the_driver_error_out_of_the_chain(pool: Pool) -> No
     assert caught.value.__context__ is None
 
 
-def test_a_connection_lost_during_the_commit_is_not_retryable(pool: Pool, fresh_db: DbUnderTest) -> None:
+def test_a_connection_lost_during_the_commit_is_not_retryable(pool: SyncPool, fresh_db: DbUnderTest) -> None:
     """The commit may have run before the loss, so the caller must not write the row again."""
     end_session_at_commit(fresh_db.migrator_url, sql.Identifier("llm_usage_ledger"))
 
@@ -239,7 +239,7 @@ def test_a_connection_lost_during_the_commit_is_not_retryable(pool: Pool, fresh_
 
 def test_no_free_connection_in_time_is_retryable(fresh_db: DbUnderTest) -> None:
     """Nothing was sent, so the caller may write the row again."""
-    one = open_test_pool(fresh_db.app_url, replace(ONE_CONNECTION, checkout_timeout_s=0.3))
+    one = open_test_sync_pool(fresh_db.app_url, replace(ONE_CONNECTION, checkout_timeout_s=0.3))
     held = one.getconn()
     try:
         with pytest.raises(StoreUnavailableError) as caught:
@@ -254,7 +254,7 @@ def test_no_free_connection_in_time_is_retryable(fresh_db: DbUnderTest) -> None:
 
 def test_a_refused_row_leaves_the_connection_ready_for_the_next_row(fresh_db: DbUnderTest) -> None:
     """With one connection, the next write certainly reuses the one the refused write rolled back."""
-    one = open_test_pool(fresh_db.app_url, ONE_CONNECTION)
+    one = open_test_sync_pool(fresh_db.app_url, ONE_CONNECTION)
     try:
         sink = pg_ledger_sink(one)
         with pytest.raises(StoreError):
@@ -269,7 +269,7 @@ def test_a_refused_row_leaves_the_connection_ready_for_the_next_row(fresh_db: Db
 
 
 def test_a_closed_pool_gives_a_store_error_that_is_not_retryable(fresh_db: DbUnderTest) -> None:
-    closed = open_test_pool(fresh_db.app_url, TEST_SETTINGS)
+    closed = open_test_sync_pool(fresh_db.app_url, TEST_SETTINGS)
     closed.close()
 
     with pytest.raises(StoreUnavailableError) as caught:
@@ -297,7 +297,7 @@ def judge_answer() -> HttpResponse:
     return HttpResponse(200, {}, json.dumps(body).encode())
 
 
-def test_a_solar_call_writes_its_row_through_the_sink(pool: Pool, fresh_db: DbUnderTest) -> None:
+def test_a_solar_call_writes_its_row_through_the_sink(pool: SyncPool, fresh_db: DbUnderTest) -> None:
     sent: list[bytes] = []
 
     def transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:

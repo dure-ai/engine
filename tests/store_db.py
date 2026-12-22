@@ -7,8 +7,8 @@ Every org reuses the same team and principal ids, so a missing org condition sho
 """
 
 import time
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Generator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 
 import psycopg
@@ -19,7 +19,8 @@ from dure_mem.config import PoolSettings
 from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.domain.tokens import Role
 from dure_mem.infra.postgres.connection_type import Connection
-from dure_mem.infra.postgres.pool import Pool, open_pool
+from dure_mem.infra.postgres.pool import AsyncPool, close_pool, open_pool
+from dure_mem.infra.postgres.sync_pool import SyncPool, open_sync_pool
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.store import WriteCommitted
 from tests.db import DbUnderTest
@@ -154,26 +155,32 @@ def add_revision(
     return _first_int(row)
 
 
-def open_test_pool(app_url: str, settings: PoolSettings) -> Pool:
+async def open_test_pool(app_url: str, settings: PoolSettings) -> AsyncPool:
     """Open the pool with settings, but wait for the first connection at least the default checkout timeout.
 
     On a busy machine connecting can take longer than the short checkout timeout a test sets for the checkouts
     it makes. Those checkouts still wait settings.checkout_timeout_s.
     """
     open_wait_s = max(settings.checkout_timeout_s, PoolSettings().checkout_timeout_s)
-    return open_pool(app_url, settings, open_wait_s=open_wait_s)
+    return await open_pool(app_url, settings, open_wait_s=open_wait_s)
 
 
-@contextmanager
-def open_store(
+def open_test_sync_pool(app_url: str, settings: PoolSettings) -> SyncPool:
+    """open_test_pool for the sync pool that the token lookup and the ledger sink use."""
+    open_wait_s = max(settings.checkout_timeout_s, PoolSettings().checkout_timeout_s)
+    return open_sync_pool(app_url, settings, open_wait_s=open_wait_s)
+
+
+@asynccontextmanager
+async def open_store(
     app_url: str, settings: PoolSettings = TEST_SETTINGS, write_committed: WriteCommitted = note_write_committed
-) -> Generator[tuple[PgStore, Pool]]:
+) -> AsyncGenerator[tuple[PgStore, AsyncPool]]:
     """An app-role store wired as the server wires it: committed writes are reported to the MCP entry."""
-    pool = open_test_pool(app_url, settings)
+    pool = await open_test_pool(app_url, settings)
     try:
         yield PgStore(pool, transaction_timeout_s=settings.transaction_timeout_s, write_committed=write_committed), pool
     finally:
-        pool.close()
+        await close_pool(pool)
 
 
 def terminate_backend(migrator_url: str, pid: int) -> None:

@@ -14,12 +14,11 @@ from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import IssuedToken
 from dure_mem.errors import StoreUnavailableError
 from dure_mem.infra.postgres.entry_audit import PgEntryAudit
-from dure_mem.infra.postgres.pool import Pool
+from dure_mem.infra.postgres.sync_pool import SyncPool
 from dure_mem.infra.postgres.token_store import PgTokenStore
-from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.tokens import TokenMatch, TokenRecord, TokenStore
 from tests.db import DbUnderTest
-from tests.store_db import open_store, terminate_backend
+from tests.store_db import TEST_SETTINGS, open_store, open_test_sync_pool, terminate_backend
 
 CREATED = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 REVOKED = datetime(2026, 12, 2, 9, 0, tzinfo=UTC)
@@ -52,14 +51,14 @@ def db(fresh_db: DbUnderTest) -> DbUnderTest:
 
 
 @pytest.fixture
-def pool_and_store(db: DbUnderTest) -> Iterator[tuple[PgStore, Pool]]:
-    with open_store(db.app_url) as opened:
-        yield opened
+def sync_pool(db: DbUnderTest) -> Iterator[SyncPool]:
+    with open_test_sync_pool(db.app_url, TEST_SETTINGS) as pool:
+        yield pool
 
 
 @pytest.fixture
-def tokens(pool_and_store: tuple[PgStore, Pool]) -> PgTokenStore:
-    return PgTokenStore(pool_and_store[1])
+def tokens(sync_pool: SyncPool) -> PgTokenStore:
+    return PgTokenStore(sync_pool)
 
 
 def find(tokens: TokenStore, plaintext: str) -> TokenMatch | None:
@@ -168,9 +167,11 @@ def test_the_token_and_its_principal_are_read_in_one_statement(
     assert "principals" in reads[0]
 
 
-def test_a_refused_call_leaves_one_committed_audit_row(db: DbUnderTest, pool_and_store: tuple[PgStore, Pool]) -> None:
+@pytest.mark.anyio
+async def test_a_refused_call_leaves_one_committed_audit_row(db: DbUnderTest) -> None:
     bob = CallerPrincipal("acme", "bob", "core", "member", "human", frozenset({"memory:read"}))
-    PgEntryAudit(pool_and_store[0]).record_entry_rejection(bob, "memory_policy", "rejected_scope", "INSUFFICIENT_SCOPE")
+    async with open_store(db.app_url) as (store, _):
+        await PgEntryAudit(store).record_entry_rejection(bob, "memory_policy", "rejected_scope", "INSUFFICIENT_SCOPE")
     rows = migrator(
         db,
         "SELECT org_id, actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code"
