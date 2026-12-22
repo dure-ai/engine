@@ -6,9 +6,10 @@ from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import LiteralString, cast
+from typing import Unpack, cast
 
 import psycopg
+from psycopg import sql
 from psycopg.pq import TransactionStatus
 from psycopg.rows import kwargs_row
 
@@ -32,7 +33,8 @@ from dure_mem.domain.tokens import (
     grant_scopes,
 )
 from dure_mem.infra.postgres.connection_type import Connection
-from dure_mem.ports.tokens import TokenRecord
+from dure_mem.infra.postgres.token_store import token_columns
+from dure_mem.ports.tokens import TokenColumns, TokenRecord, TokenState
 
 
 class NotMigrationRoleError(Exception):
@@ -57,50 +59,24 @@ class OrgBusyError(Exception):
 
 @dataclass(frozen=True)
 class TokenListing:
-    """A token as the operator commands list it: its record, and whether it is active. Active is judged by the
-    database's clock, so it is read with the row rather than computed from the record here."""
+    """A token as the operator commands list it: its record, and the database's time it was read at, by which its
+    state is judged, so the listing and the active filter use one clock."""
 
     record: TokenRecord
-    active: bool
+    read_at: datetime
 
     @classmethod
-    # One keyword per column of _TOKEN_COLUMNS: kwargs_row passes the row to it by column name.
-    def from_row(  # noqa: PLR0913
-        cls,
-        *,
-        token_id: str,
-        org_id: str,
-        principal_id: str,
-        kind: TokenKind,
-        scopes: list[str],
-        active: bool,
-        expires_at: datetime | None,
-        revoked_at: datetime | None,
-        last_used_at: datetime | None,
-        created_by: str,
-        created_at: datetime,
-    ) -> TokenListing:
-        record = TokenRecord.from_row(
-            token_id=token_id,
-            org_id=org_id,
-            principal_id=principal_id,
-            kind=kind,
-            scopes=scopes,
-            expires_at=expires_at,
-            revoked_at=revoked_at,
-            last_used_at=last_used_at,
-            created_by=created_by,
-            created_at=created_at,
-        )
-        return cls(record, active)
+    def from_row(cls, *, read_at: datetime, **columns: Unpack[TokenColumns]) -> TokenListing:
+        return cls(TokenRecord.from_row(**columns), read_at)
+
+    @property
+    def state(self) -> TokenState:
+        return self.record.state_at(self.read_at)
 
 
-# The one definition of an active token: not revoked and not expired, by the database's clock.
-_ACTIVE = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())"
-_TOKEN_COLUMNS = (
-    f"token_id, org_id, principal_id, kind, scopes, ({_ACTIVE}) AS active,"
-    " expires_at, revoked_at, last_used_at, created_by, created_at"
-)
+# An active token in SQL, for the WHERE that keeps only active tokens: the same rule as TokenRecord.state_at, by the
+# database's clock. tests/test_token_state.py checks that the two agree.
+ACTIVE = sql.SQL("revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())")
 
 
 @dataclass(frozen=True)
@@ -198,23 +174,23 @@ class _OrgTokens:
 
     def listing(self, principal_id: str | None) -> tuple[TokenListing, ...]:
         return self._select(
-            "org_id = %(org)s AND (%(principal)s::text IS NULL OR principal_id = %(principal)s)",
+            sql.SQL("org_id = %(org)s AND (%(principal)s::text IS NULL OR principal_id = %(principal)s)"),
             {"org": self.org_id, "principal": principal_id},
         )
 
     def active_over_cap(self, principal_id: str, role: Role) -> tuple[TokenRecord, ...]:
         tokens = self._select(
-            f"org_id = %(org)s AND principal_id = %(principal)s AND {_ACTIVE}",
+            sql.SQL("org_id = %(org)s AND principal_id = %(principal)s AND {active}").format(active=ACTIVE),
             {"org": self.org_id, "principal": principal_id},
         )
         return tuple(token.record for token in tokens if token.record.scopes_over_cap(role))
 
-    def _select(self, condition: LiteralString, params: Mapping[str, object]) -> tuple[TokenListing, ...]:
+    def _select(self, condition: sql.Composable, params: Mapping[str, object]) -> tuple[TokenListing, ...]:
+        query = sql.SQL(
+            "SELECT {columns}, now() AS read_at FROM api_tokens WHERE {condition} ORDER BY created_at, token_id"
+        ).format(columns=token_columns("api_tokens"), condition=condition)
         with self.conn.cursor(row_factory=kwargs_row(TokenListing.from_row)) as cur:
-            cur.execute(
-                f"SELECT {_TOKEN_COLUMNS} FROM api_tokens WHERE {condition} ORDER BY created_at, token_id", params
-            )
-            return tuple(cur.fetchall())
+            return tuple(cur.execute(query, params).fetchall())
 
 
 @dataclass(frozen=True)

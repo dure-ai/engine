@@ -1,5 +1,5 @@
 """The connection types that code taking or returning a database connection is written against: Connection for the
-sync paths (the operator commands, the startup checks, and the token lookup and ledger sink until #122),
+sync paths (the operator commands, the startup checks, and the ledger sink until #122),
 AsyncConnection for the store on the event loop."""
 
 from typing import TYPE_CHECKING

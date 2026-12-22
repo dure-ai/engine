@@ -1,4 +1,4 @@
-"""Temporary: the app role's sync connection pool, for the token lookup, the ledger sink and the startup role check,
+"""Temporary: the app role's sync connection pool, for the ledger sink and the startup role check,
 which still run sync, in worker threads or before the event loop starts. Removed by #122, which moves them onto the
 async pool in pool.py. src/ruff.toml bans this module inside the package; its users' imports carry a noqa with the
 reason. It keeps its own copy of the open block of pool.open_pool until then.

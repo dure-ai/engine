@@ -25,7 +25,7 @@ class MemoryTokenStore:
         self._tokens: dict[bytes, TokenRecord] = {}
         self._principals: dict[tuple[str, str], PrincipalRecord] = {}
 
-    def find_token(self, token_hash: bytes) -> TokenMatch | None:
+    async def find_token(self, token_hash: bytes) -> TokenMatch | None:
         token = self._tokens.get(token_hash)
         if token is None:
             return None
@@ -85,7 +85,7 @@ class World:
         self.now = NOW
         self.store = MemoryTokenStore()
         self.store.add_principal("org-1", PrincipalRecord("alice", "team-a", "reviewer"))
-        self.verifier = TokenVerifier(self.store, clock=lambda: self.now)
+        self.verifier = TokenVerifier(self.store.find_token, clock=lambda: self.now)
         self._ids = itertools.count(1)
         self._token_ids: dict[str, str] = {}  # plaintext -> token id
 

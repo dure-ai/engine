@@ -9,11 +9,11 @@ route, which the host takes over from the SDK's own app, passes the same verifie
 """
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import Literal
 
-import anyio.to_thread
 from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -22,7 +22,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import IssuedToken
 from dure_mem.errors import StoreError, store_failure_code
-from dure_mem.ports.tokens import TokenStore
+from dure_mem.ports.tokens import TokenLookup, TokenState
 
 # Reasons go to this logger only; the caller always gets the same generic 401.
 security_log = logging.getLogger("dure_mem.security")
@@ -39,27 +39,30 @@ class AuthFailure(Exception):
         self.token_id: str | None = token_id  # an id, never token text, so it is safe to log
 
 
+# The reason the caller is refused for each state but active. An expired token counts as an invalid one.
+_STATE_FAILURES: Mapping[TokenState, AuthReason] = MappingProxyType(
+    {"revoked": "TOKEN_REVOKED", "expired": "TOKEN_INVALID"}
+)
+
+
 class TokenVerifier:
-    def __init__(self, store: TokenStore, *, clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
-        self.store = store
+    def __init__(self, lookup: TokenLookup, *, clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
+        self.lookup = lookup
         self.clock = clock
 
-    def verify(self, authorization: Sequence[str]) -> CallerPrincipal:
+    async def verify(self, authorization: Sequence[str]) -> CallerPrincipal:
         """authorization: every Authorization header value on the request. Raises AuthFailure.
 
         Revocation, expiry and the principal's role are read from the store on every request. A revoked token
         fails from the next request on, and a token keeps only the scopes its principal's current role allows, so
         a demotion takes the scopes above the new role's cap from the next request on, before anyone revokes it.
         """
-        match = self.store.find_token(IssuedToken.digest_of(self._bearer_token(authorization)))
+        match = await self.lookup(IssuedToken.digest_of(self._bearer_token(authorization)))
         if match is None:
             raise AuthFailure("TOKEN_INVALID")
         row = match.token
-        if row.revoked_at is not None:
-            raise AuthFailure("TOKEN_REVOKED", row.token_id)
-        # Expiry counts as an invalid token. An expiry with no time zone cannot be compared, so it fails closed.
-        if row.expires_at is not None and (row.expires_at.tzinfo is None or row.expires_at <= self.clock()):
-            raise AuthFailure("TOKEN_INVALID", row.token_id)
+        if (reason := _STATE_FAILURES.get(row.state_at(self.clock()))) is not None:
+            raise AuthFailure(reason, row.token_id)
         principal = match.principal
         if principal is None:  # the api_tokens -> principals foreign key should make this impossible
             raise AuthFailure("TOKEN_INVALID", row.token_id)
@@ -111,9 +114,7 @@ class BearerAuthMiddleware:
         if scope["type"] == "http" and scope["path"] not in self.public_paths:
             authorization = Headers(scope=scope).getlist("authorization")
             try:
-                # Temporary: the token store is sync and may block (a database driver), so it runs in a worker thread
-                # and never stalls the event loop for other requests. Removed by #122.
-                caller = await anyio.to_thread.run_sync(self.verifier.verify, authorization)
+                caller = await self.verifier.verify(authorization)
             except AuthFailure as e:
                 await self._reject(e, scope, receive, send)
                 return

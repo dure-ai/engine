@@ -167,7 +167,7 @@ async def open_test_pool(app_url: str, settings: PoolSettings) -> AsyncPool:
 
 
 def open_test_sync_pool(app_url: str, settings: PoolSettings) -> SyncPool:
-    """open_test_pool for the sync pool that the token lookup and the ledger sink use."""
+    """open_test_pool for the sync pool that the ledger sink uses."""
     open_wait_s = max(settings.checkout_timeout_s, PoolSettings().checkout_timeout_s)
     return open_sync_pool(app_url, settings, open_wait_s=open_wait_s)
 
@@ -250,3 +250,13 @@ async def wait_for(condition: Callable[[], bool], *, within_s: float = 5.0) -> N
     with anyio.fail_after(within_s):
         while not condition():
             await anyio.sleep(0.02)
+
+
+@contextmanager
+def table_locked(db: DbUnderTest, table: str) -> Generator[Connection]:
+    """Hold an ACCESS EXCLUSIVE lock on table, as the migration role, until the block ends or the yielded
+    connection rolls back, so an app write to it waits."""
+    with psycopg.connect(db.migrator_url) as conn:
+        _ = conn.execute(sql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(sql.Identifier(table)))
+        yield conn
+        conn.rollback()

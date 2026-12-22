@@ -182,23 +182,30 @@ class SlowTokenStore:
 
     def __init__(self, inner: MemoryTokenStore) -> None:
         self.inner: MemoryTokenStore = inner
+        self.finished: bool = False
 
-    def find_token(self, token_hash: bytes) -> TokenMatch | None:
-        time.sleep(LOOKUP_S)
-        return self.inner.find_token(token_hash)
+    async def find_token(self, token_hash: bytes) -> TokenMatch | None:
+        await anyio.sleep(LOOKUP_S)
+        self.finished = True
+        return await self.inner.find_token(token_hash)
 
 
 BEARER_LIMIT_S = 0.3
-LOOKUP_S = BEARER_LIMIT_S + 0.5
+LOOKUP_S = BEARER_LIMIT_S + 2.0
 
 
-def test_the_time_limit_wraps_the_bearer_check(world: World) -> None:
-    """A slow token lookup counts against the limit. The lookup runs in a worker thread, so the 504 comes when it
-    returns; with the limit inside the bearer check the same request would be served."""
-    world.verifier.store = SlowTokenStore(world.store)
+def test_the_time_limit_cancels_a_slow_bearer_check(world: World) -> None:
+    """A slow token lookup counts against the limit, and it runs on the event loop, so the limit cancels it and the
+    504 comes at the limit, not when the lookup would have returned. With the limit inside the bearer check the
+    same request would be served."""
+    store = SlowTokenStore(world.store)
+    world.verifier.lookup = store.find_token
     settings = ServerSettings(allowed_hosts=(DEPLOYMENT,), request_time_limit_s=BEARER_LIMIT_S)
     with serve(world, settings) as client:
+        started = time.monotonic()
         assert post(client, INITIALIZE, world.issue()).status_code == 504
+        assert time.monotonic() - started < LOOKUP_S
+    assert store.finished is False
 
 
 def test_a_response_already_started_is_not_answered_twice() -> None:

@@ -92,14 +92,12 @@ REGISTRY: tuple[Entry, ...] = (
         path="infra/postgres/sync_pool.py",
         allows=frozenset({"raw_sql"}),
         reason=(
-            "Temporary: the sync pool of the app role, for the token lookup, the ledger sink and the startup role"
-            " check. Removed by #122. It sets the same server settings on each connection as the store's pool and"
+            "Temporary: the sync pool of the app role, for the ledger sink and the startup role check. Removed by #122. It sets the same server settings on each connection as the store's pool and"
             " runs no other statement. The lint rule in src/ruff.toml keeps it to these callers."
         ),
         allowed_callers=frozenset(
             {
                 "adapters/mcp/server.py",
-                "infra/postgres/token_store.py",
                 "infra/postgres/usage_ledger.py",
                 "infra/postgres/role_check.py",
             }
@@ -129,10 +127,11 @@ REGISTRY: tuple[Entry, ...] = (
         reason=(
             "Token verification, which runs before a request has a caller and so cannot be a unit of work bound"
             " to one. It reads the api_tokens row whose digest the bearer token gives and the principals row it"
-            " names, in one statement, with the app role; it writes nothing."
+            " names, in one statement, with the app role; it writes nothing. It also holds the one list of the"
+            " api_tokens columns a token is read from, which the operator listing selects too."
         ),
-        allowed_callers=frozenset({"adapters/mcp/server.py"}),
-        tests=("tests/test_pg_auth_store.py", "tests/test_serve.py"),
+        allowed_callers=frozenset({"adapters/mcp/server.py", "infra/postgres/operator_registry.py"}),
+        tests=("tests/test_pg_auth_store.py", "tests/test_serve.py", "tests/test_token_state.py"),
     ),
     Entry(
         path="infra/postgres/embedding_check.py",
