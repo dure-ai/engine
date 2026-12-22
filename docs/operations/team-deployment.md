@@ -41,10 +41,12 @@ setting at startup.
 Without `DURE_ALLOWED_HOSTS` the engine answers every request that comes through the proxy with 421: on the
 loopback address the MCP SDK accepts only loopback `Host` headers, to protect against DNS rebinding.
 
-**What the time limit stops, and what it does not.** It ends the caller's wait, not the work:
+**What the time limit stops, and what it does not.** It ends the caller's wait, and the work where it can:
 
-- A tool call answers 504 at the limit. An async tool is cancelled there. A sync tool keeps running to its end in a
-  worker thread, holding its database connection, and anything it writes still commits.
+- A tool call answers 504 at the limit, and the tool is cancelled there. A transaction it has open rolls back, and a
+  commit already under way finishes first, so what it committed stays committed. `memory_record` ends its hold on a
+  text it has stored, so the same text sent again picks it up at once. A model call already sent runs on in a worker
+  thread until the provider answers.
 - A slow token lookup cannot be interrupted, so its 504 is sent when the lookup returns. The database statement
   timeout bounds it, and the proxy's `proxy_read_timeout` is the outer bound.
 
@@ -58,6 +60,19 @@ that `DURE_DB_URL` connects as the restricted `dure_app` role. It stops before s
 
 - exit status 2 when a setting is missing or invalid, or the role is not `dure_app`;
 - exit status 3 when the database cannot be reached, or the role check cannot run.
+
+Ctrl-C (SIGINT) stops it with exit status 0, after it has closed its database connections.
+
+**Database connections.** Until #122, the engine holds two connection pools: one for the token check and the startup
+role check, and one for everything else. Each holds up to `max_size` connections (10 by default), so the engine may
+hold up to 20, and the server's `max_connections` needs room for both. After #122 there is one pool again.
+
+**A cancelled statement on the database server.** When a request is cancelled (the time limit, a client that went
+away) during a database statement, the engine closes that connection, and the server ends the statement within about
+a second through `client_connection_check_interval`, releasing its locks. A server that cannot tell that a client has
+gone, such as PostgreSQL on Windows, refuses that setting. The engine then logs one warning at startup and serves
+without it, and such a statement runs on until `lock_timeout` (5 s) or `statement_timeout` (30 s) ends it, holding
+its locks and a connection until then.
 
 It reads the bind address from no setting, so a deployment cannot open it to the network by mistake.
 
@@ -129,7 +144,7 @@ ships 1.24.0, on which `nginx -t` fails at that line. In that case install nginx
 5. Open only 443 (and 80, which the template refuses) in the host firewall. Port 8000 stays closed: it listens on
    loopback anyway.
 
-**Flood limits.** Every request to `/mcp` takes one of the engine's database connections for its token check,
+**Flood limits.** Every request to `/mcp` takes one of the token check's database connections,
 forged tokens included, and a tool call refused for its scope or role writes an audit row. A flood from one address
 could fill the pool, after which valid callers get 503 until it drains, and could fill the audit log. The template
 limits each client to 20 requests a second (bursts of 40) and 20 open connections on `/mcp`, and 2 a second on

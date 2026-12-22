@@ -13,8 +13,8 @@ import psycopg
 from psycopg import sql
 
 from dure_mem.errors import StoreError
-from dure_mem.infra.postgres.pool import Pool
 from dure_mem.infra.postgres.session import store_error
+from dure_mem.infra.postgres.sync_pool import SyncPool  # noqa: TID251 - Temporary: the sync LLM adapter calls the sink in a worker thread. Removed by #122.
 from dure_mem.ports.ledger import LedgerRow, LedgerSink
 
 _INSERT = sql.SQL(
@@ -28,7 +28,7 @@ _INSERT = sql.SQL(
 )
 
 
-def pg_ledger_sink(pool: Pool) -> LedgerSink:
+def pg_ledger_sink(pool: SyncPool) -> LedgerSink:
     """A LedgerSink that inserts each row on a connection from pool and commits it before returning.
 
     Raises ValueError, before taking a connection, for a cost that is not finite: Postgres would store NaN in the

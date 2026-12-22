@@ -1,7 +1,11 @@
 """Requests to the MCP route as a client sends them, shared by the MCP HTTP tests."""
 
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from httpx2 import Response
+from httpx2 import ASGITransport, AsyncClient, Response
 
 from dure_mem.adapters.mcp.server import MCP_PATH
 
@@ -23,3 +27,24 @@ def post(client: TestClient, body: dict[str, object], token: str | None, **extra
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
     return client.post(MCP_PATH, json=body, headers=headers)
+
+
+@asynccontextmanager
+async def serving(app: FastAPI, base_url: str | None = None) -> AsyncGenerator[AsyncClient]:
+    """A client for app in the test's own event loop, with the app's lifespan running. An app on the async store
+    needs it: the store's pool belongs to the loop it was opened in, and TestClient runs the app in another."""
+    transport = ASGITransport(app=app)
+    base = BASE_URL if base_url is None else base_url
+    async with app.router.lifespan_context(app), AsyncClient(transport=transport, base_url=base) as client:
+        yield client
+
+
+BASE_URL = "http://127.0.0.1:8000"
+
+
+async def apost(client: AsyncClient, body: dict[str, object], token: str | None, **extra: str) -> Response:
+    """post, for a client from serving."""
+    headers = dict(HEADERS, **extra)
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    return await client.post(MCP_PATH, json=body, headers=headers)

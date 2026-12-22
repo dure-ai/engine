@@ -1,9 +1,8 @@
 """Audit port for tool calls refused at the entry check (the decision_audit_log table).
 
 The database writer records the row in a short transaction of its own after the refusal, so the row stays
-even though the call itself changes nothing. Like the token store, the port is sync and may block: the entry
-check calls it in a worker thread with anyio.to_thread.run_sync, never on the event loop, so a writer must be safe
-to call from several threads at once.
+even though the call itself changes nothing. The port is async: the writer waits on the database, and the entry
+check awaits it on the event loop.
 """
 
 from typing import Literal, Protocol
@@ -19,7 +18,7 @@ ENTRY_TARGET_ID = "-"
 
 
 class AuditPort(Protocol):
-    def record_entry_rejection(
+    async def record_entry_rejection(
         self, caller: CallerPrincipal, tool: str, result: EntryRejection, error_code: ErrorCode
     ) -> None:
         """Record a call refused at the tool entry, with target ENTRY_TARGET_KIND and ENTRY_TARGET_ID."""

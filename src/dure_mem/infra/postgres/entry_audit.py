@@ -11,8 +11,8 @@ class PgEntryAudit:
     def __init__(self, store: PgStore) -> None:
         self._store: PgStore = store
 
-    def record_entry_rejection(
+    async def record_entry_rejection(
         self, caller: CallerPrincipal, tool: str, result: EntryRejection, error_code: ErrorCode
     ) -> None:
-        with self._store.write_tx(caller) as uow:
-            uow.audit.add_entry_rejection(tool, result, error_code)
+        async with self._store.write_tx(caller) as uow:
+            await uow.audit.add_entry_rejection(tool, result, error_code)

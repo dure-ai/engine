@@ -6,6 +6,7 @@ CONVENTIONS.md and ALLOWED here together.
 
 import ast
 import importlib.util
+import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -189,3 +190,36 @@ def test_allowed_imports_and_entry_points_pass(tmp_path: Path) -> None:
 )
 def test_an_import_outside_the_table_is_caught(tmp_path: Path, rel: str, text: str, expected: str) -> None:
     assert layer_violations(_plant(tmp_path, {rel: text})) == [expected]
+
+
+# The lint rule in src/ruff.toml: the sync psycopg pool blocks the event loop the store runs on.
+SYNC_POOL_IMPORTS = (
+    "from psycopg_pool import ConnectionPool\n",
+    "from dure_mem.infra.postgres.sync_pool import SyncPool\n",
+)
+
+
+def _ruff_on(path: str, source: str) -> subprocess.CompletedProcess[str]:
+    """ruff check on source as if it were the file at path, with the configuration that file gets."""
+    return subprocess.run(
+        [sys.executable, "-m", "ruff", "check", "--no-cache", "--stdin-filename", path, "-"],
+        input=source,
+        capture_output=True,
+        text=True,
+        cwd=SRC.parents[1],
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("source", SYNC_POOL_IMPORTS, ids=["psycopg-pool", "sync-pool-module"])
+def test_the_sync_pool_is_refused_in_src(source: str) -> None:
+    result = _ruff_on("src/dure_mem/app/new_service.py", source)
+
+    assert "TID251" in result.stdout
+
+
+@pytest.mark.parametrize("source", SYNC_POOL_IMPORTS, ids=["psycopg-pool", "sync-pool-module"])
+def test_the_sync_pool_is_allowed_in_tests(source: str) -> None:
+    result = _ruff_on("tests/test_new.py", source)
+
+    assert "TID251" not in result.stdout

@@ -61,7 +61,7 @@ class AuditRow:
 class MemoryAudit:
     rows: list[AuditRow] = field(default_factory=list)
 
-    def record_entry_rejection(
+    async def record_entry_rejection(
         self, caller: CallerPrincipal, tool: str, result: EntryRejection, error_code: ErrorCode
     ) -> None:
         self.rows.append(

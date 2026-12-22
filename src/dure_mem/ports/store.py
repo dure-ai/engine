@@ -1,8 +1,11 @@
 """The store port: every query on knowledge runs in a unit of work bound to an authenticated caller. The ledger sink
-and the startup model check are the exceptions, each a registered module that reads no caller's rows."""
+and the startup model check are the exceptions, each a registered module that reads no caller's rows.
 
-from collections.abc import Callable, Collection, Mapping, Sequence
-from contextlib import AbstractContextManager
+The port is async: every method that reaches the database is awaited, so a request waiting on the database does not
+hold the event loop that every other request runs on."""
+
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol
@@ -43,7 +46,7 @@ class Neighbour:
 
 
 class ReleaseReader(Protocol):
-    def current_id(self) -> int:
+    async def current_id(self) -> int:
         """The caller's org release that the request pins. Read it once at the start of a request and pass it
         to every query of that request."""
         ...
@@ -52,9 +55,9 @@ class ReleaseReader(Protocol):
 class KnowledgeReader(Protocol):
     """Reads only active revisions that are live at the given release and visible to the caller."""
 
-    def list_visible(self, release_id: int, *, limit: int) -> list[KnowledgeRevision]: ...
+    async def list_visible(self, release_id: int, *, limit: int) -> list[KnowledgeRevision]: ...
 
-    def get(self, revision_id: int, release_id: int) -> KnowledgeRevision | None:
+    async def get(self, revision_id: int, release_id: int) -> KnowledgeRevision | None:
         """None both when the revision does not exist and when the caller may not see it."""
         ...
 
@@ -88,8 +91,8 @@ class LiveRecord:
 class Lease:
     """A request's hold on a collected record. until is both when the hold runs out and the hold's identity: every
     lease is taken in its own transaction at its own now(), so a request whose lease was taken over no longer
-    matches the record and its writes change nothing. The time limit on a request does not stop its work, so this
-    is what keeps a late request from overwriting the one that took over."""
+    matches the record and its writes change nothing. A slow request can outlive its lease, so this is what keeps a
+    late request from overwriting the one that took over."""
 
     record_id: int
     until: datetime
@@ -101,46 +104,52 @@ class RecordWriter(Protocol):
     scope; renew, mark_judging_pending and mark_judged change nothing and answer None or False, as for a lease that is
     no longer held."""
 
-    def lock_content(self, scope: ScopeRef, content_hmac: bytes) -> None:
+    async def lock_content(self, scope: ScopeRef, content_hmac: bytes) -> None:
         """Take the transaction-scoped advisory lock for this text in this scope, so that two requests carrying the
         same text check for each other and store one record. A wait longer than lock_timeout raises
         LockTimeoutError."""
         ...
 
-    def is_tombstoned(self, scope: ScopeRef, content_hmac: bytes) -> bool: ...
+    async def is_tombstoned(self, scope: ScopeRef, content_hmac: bytes) -> bool: ...
 
-    def find_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
+    async def find_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
         """The oldest record of this text in this scope that is neither discarded nor tombstoned."""
         ...
 
-    def lock_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
+    async def lock_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
         """find_live, holding the record's row lock until the transaction ends, for a write transaction that decides
         on it. A request still working on the record cannot change its state between this read and the decision:
         its write waits, and then finds the lease taken over. Read-only transactions use find_live."""
         ...
 
-    def add(self, record: NewRecord) -> Lease:
+    async def add(self, record: NewRecord) -> Lease:
         """Store the metadata in raw_records and the text in record_blobs, as source_kind mcp_record and status
         collected, leased to this request."""
         ...
 
-    def take_over(self, record_id: int) -> Lease:
+    async def take_over(self, record_id: int) -> Lease:
         """Lease a collected record whose lease has expired to this request. Raises StoreError when the record is
         not collected, its lease is still held, or the caller may not see it."""
         ...
 
-    def renew(self, lease: Lease) -> Lease | None:
+    async def renew(self, lease: Lease) -> Lease | None:
         """A fresh lease on the same record, or None when the lease is no longer held: another request took the
         record over, or it is no longer collected. Taken before judging starts, so that only the holder judges."""
         ...
 
-    def mark_judging_pending(self, lease: Lease, reason: LlmFailureReason) -> bool:
+    async def mark_judging_pending(self, lease: Lease, reason: LlmFailureReason) -> bool:
         """A leased record whose LLM call failed. Every reason but invalid_response is due for a retry in a minute;
-        invalid_response gives the same answer again, so it waits for an admin. False, changing nothing, when the
-        lease is no longer held."""
+        invalid_response gives the same answer again, so it waits for an admin. False, changing nothing, when the lease
+        is no longer held."""
         ...
 
-    def mark_judged(self, lease: Lease, *, no_change_reasons: Sequence[str] = ()) -> bool:
+    async def release(self, lease: Lease) -> bool:
+        """End a leased record's lease now and leave it collected, for a request that stopped before its judging
+        ended: the next request for the same text takes the record over at once, rather than once the lease has run
+        out. False, changing nothing, when the lease is no longer held."""
+        ...
+
+    async def mark_judged(self, lease: Lease, *, no_change_reasons: Sequence[str] = ()) -> bool:
         """A leased record whose judging has ended. no_change_reasons are the gate's drop reasons of a record that
         ended with no candidate left, kept so that the same text sent again gets the same answer. False, changing
         nothing, when the lease is no longer held."""
@@ -148,7 +157,7 @@ class RecordWriter(Protocol):
 
 
 class SuppressionReader(Protocol):
-    def suppressed_quotes(self, scope: ScopeRef, quote_hmacs: Collection[bytes]) -> frozenset[bytes]:
+    async def suppressed_quotes(self, scope: ScopeRef, quote_hmacs: Collection[bytes]) -> frozenset[bytes]:
         """Those of quote_hmacs that suppressed_hmacs holds for this scope. Refuses a scope the caller may not see
         with StoreAccessError."""
         ...
@@ -165,12 +174,12 @@ class EmbedCache(Protocol):
     Both methods raise StoreAccessError, refusing the commit, when the caller may not see scope.
     """
 
-    def get(self, scope: ScopeRef, model: str, text_hmac: bytes) -> Vector | None:
+    async def get(self, scope: ScopeRef, model: str, text_hmac: bytes) -> Vector | None:
         """The vector stored for the key, or None. pgvector stores each value as a float32, so the values come back
         rounded to float32, not as the doubles given to put."""
         ...
 
-    def put(
+    async def put(
         self, scope: ScopeRef, model: str, text_hmac: bytes, emb: Vector, *, lineage: Sequence[LineageInput]
     ) -> bool:
         """Store emb unless a vector is already there for the same key, and record each lineage input either way.
@@ -183,7 +192,9 @@ class RevisionIndex(Protocol):
     """The index columns of a revision, written at confirm: its vector and model, its term counts and its length in
     terms."""
 
-    def write_at_confirm(self, revision_id: int, *, model: str, text_hmac: bytes, terms: Mapping[str, int]) -> None:
+    async def write_at_confirm(
+        self, revision_id: int, *, model: str, text_hmac: bytes, terms: Mapping[str, int]
+    ) -> None:
         """Index an active revision the caller may see, in the confirming transaction: copy the cached vector of its
         passage, under model, from embed_cache in the revision's own scope, and write terms to revision_terms. It
         makes no network call. model is the configured passage model, as for EmbedCache. Raises
@@ -195,7 +206,7 @@ class RevisionIndex(Protocol):
 class RevisionSearch(Protocol):
     """Search over the indexed revisions the caller may see."""
 
-    def nearest(self, emb: Vector, release_id: int, *, model: str, k: int) -> list[Neighbour]:
+    async def nearest(self, emb: Vector, release_id: int, *, model: str, k: int) -> list[Neighbour]:
         """The k active revisions live at release_id, visible to the caller and embedded by model, closest to emb
         by cosine distance, closest first, and by revision_id on a tie. The search is exact.
 
@@ -210,9 +221,9 @@ class UnitOfWork(Protocol):
     """One transaction for one caller. Repositories reached through it apply the caller's scope filter
     and take the request's pinned release id as a bind parameter.
 
-    When the block raises, the transaction rolls back and the original error propagates, even if the
-    rollback fails too. When a failure inside the block was caught and the block still ended normally,
-    the transaction rolls back and CommitRefusedError is raised.
+    When the block raises or is cancelled, the transaction rolls back and the original error propagates, even if the
+    rollback fails too; the connection goes back to the pool idle, or is closed. When a failure inside the block was
+    caught and the block still ended normally, the transaction rolls back and CommitRefusedError is raised.
     """
 
     @property
@@ -243,7 +254,7 @@ class UnitOfWork(Protocol):
     @property
     def revision_search(self) -> RevisionSearch: ...
 
-    def commit_release_lock(self) -> int:
+    async def commit_release_lock(self) -> int:
         """Lock the caller's org release pointer with SELECT ... FOR UPDATE until the transaction ends, and
         return the release it names, read once the lock is granted. Confirm, retract, hold and delete all take
         this lock first and use the returned release, never one read before the lock. A wait longer than
@@ -281,12 +292,20 @@ class StorePort(Protocol):
         *,
         admin_review: bool = False,
         internal_capability: InternalCapability | None = None,
-    ) -> AbstractContextManager[UnitOfWork]: ...
+    ) -> AbstractAsyncContextManager[UnitOfWork]:
+        """A write transaction for caller, entered with async with. It runs in READ COMMITTED whatever the server's
+        default, so a statement that waited for a lock (the content lock, a record's row lock, the release pointer)
+        sees what the lock's previous holder committed. It commits when the block ends and rolls back when the block
+        raises or is cancelled; a cancel that arrives during COMMIT is delivered once the outcome is known."""
+        ...
 
-    def read[T](self, caller: CallerPrincipal, block: Callable[[UnitOfWork], T], *, admin_review: bool = False) -> T:
-        """Run block in a read-only transaction and return what it returns; a write through the unit of work fails
-        with a StoreError. When the connection is lost, block runs once more on a new connection, so it must have
-        no effect outside the transaction. A second loss in a row raises a retryable ConnectionLostError. A session
-        the server ended because the block sat idle is not run again, and its ConnectionLostError is not retryable."""
+    async def read[T](
+        self, caller: CallerPrincipal, block: Callable[[UnitOfWork], Awaitable[T]], *, admin_review: bool = False
+    ) -> T:
+        """Run block in a read-only transaction, at the server's default isolation, and return what it returns; a
+        write through the unit of work fails with a StoreError. When the connection is lost, block runs once more on
+        a new connection, so it must have no effect outside the transaction. A second loss in a row raises a
+        retryable ConnectionLostError. A session the server ended because the block sat idle is not run again, and
+        its ConnectionLostError is not retryable. A cancelled block is not run again."""
         ...
 

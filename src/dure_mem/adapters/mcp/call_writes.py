@@ -14,9 +14,9 @@ from dataclasses import dataclass
 class CallWrites:
     """Whether a write transaction has committed during one tool call.
 
-    Mutable on purpose. The SDK runs a sync tool, and a tool runs the sync store, in a worker thread with a copy
-    of the context, so the store cannot set a context variable that the entry would see. It marks this record
-    instead, which the copied context still points to."""
+    Mutable on purpose. A sync tool runs in a worker thread, and a tool may start work in a task of its own; both run
+    with a copy of the context, so the store cannot set a context variable that the entry would see. It marks this
+    record instead, which a copied context still points to."""
 
     committed: bool = False
 

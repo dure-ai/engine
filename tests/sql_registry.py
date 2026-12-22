@@ -24,6 +24,7 @@ REGISTRY: tuple[Entry, ...] = (
             {
                 "infra/postgres/connection.py",
                 "infra/postgres/pool.py",
+                "infra/postgres/sync_pool.py",
                 "adapters/cli.py",
                 "adapters/mcp/server.py",
                 "infra/upstage/embedder.py",
@@ -86,6 +87,24 @@ REGISTRY: tuple[Entry, ...] = (
         ),
         allowed_callers=frozenset(),
         tests=("tests/test_usage_ledger.py",),
+    ),
+    Entry(
+        path="infra/postgres/sync_pool.py",
+        allows=frozenset({"raw_sql"}),
+        reason=(
+            "Temporary: the sync pool of the app role, for the token lookup, the ledger sink and the startup role"
+            " check. Removed by #122. It sets the same server settings on each connection as the store's pool and"
+            " runs no other statement. The lint rule in src/ruff.toml keeps it to these callers."
+        ),
+        allowed_callers=frozenset(
+            {
+                "adapters/mcp/server.py",
+                "infra/postgres/token_store.py",
+                "infra/postgres/usage_ledger.py",
+                "infra/postgres/role_check.py",
+            }
+        ),
+        tests=("tests/test_pool.py", "tests/test_pg_auth_store.py", "tests/test_usage_ledger.py"),
     ),
     Entry(
         path="infra/postgres/migrate.py",

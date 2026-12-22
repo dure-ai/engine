@@ -12,6 +12,8 @@ from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.infra.postgres.uow import PgStore
 from tests.store_db import Seeded, buckets, caller, callers
 
+pytestmark = pytest.mark.anyio
+
 # (caller, admin_review, number of buckets the oracle lets it see). The counts are stated here so that an
 # oracle that sees nothing, or everything, fails before it is compared with the store.
 CASES: list[tuple[CallerPrincipal, bool, int]] = [
@@ -21,13 +23,13 @@ CASES: list[tuple[CallerPrincipal, bool, int]] = [
 IDS = [f"{c.org_id}-{c.principal_id}-{c.role}{'-admin-review' if review else ''}" for c, review, _ in CASES]
 
 
-def test_there_are_ten_caller_cases() -> None:
+async def test_there_are_ten_caller_cases() -> None:
     assert len(CASES) == 10
 
 
-def test_a_member_sees_exactly_their_personal_their_team_and_the_org(store: PgStore) -> None:
-    with store.read_tx(caller()) as uow:
-        rows = uow.knowledge.list_visible(uow.releases.current_id(), limit=100)
+async def test_a_member_sees_exactly_their_personal_their_team_and_the_org(store: PgStore) -> None:
+    async with store.read_tx(caller()) as uow:
+        rows = await uow.knowledge.list_visible(await uow.releases.current_id(), limit=100)
 
     assert sorted(_name(row.scope) for row in rows) == [
         "acme-org/org/*",
@@ -36,7 +38,7 @@ def test_a_member_sees_exactly_their_personal_their_team_and_the_org(store: PgSt
     ]
 
 
-def test_seed_has_fourteen_buckets(seeded: Seeded) -> None:
+async def test_seed_has_fourteen_buckets(seeded: Seeded) -> None:
     with psycopg.connect(seeded.db.migrator_url) as conn:
         row = conn.execute(
             "SELECT count(DISTINCT (org_id, scope_type, owner_id)) FROM knowledge_revisions"
@@ -46,16 +48,16 @@ def test_seed_has_fourteen_buckets(seeded: Seeded) -> None:
 
 
 @pytest.mark.parametrize(("caller", "admin_review", "count"), CASES, ids=IDS)
-def test_oracle_sees_the_stated_number_of_buckets(caller: CallerPrincipal, admin_review: bool, count: int) -> None:
+async def test_oracle_sees_the_stated_number_of_buckets(caller: CallerPrincipal, admin_review: bool, count: int) -> None:
     assert len([b for b in buckets() if can_see_scope(caller, b, admin_review=admin_review)]) == count
 
 
 @pytest.mark.parametrize(("caller", "admin_review", "count"), CASES, ids=IDS)
-def test_list_visible_matches_the_oracle(
+async def test_list_visible_matches_the_oracle(
     store: PgStore, caller: CallerPrincipal, admin_review: bool, count: int
 ) -> None:
-    with store.read_tx(caller, admin_review=admin_review) as uow:
-        rows = uow.knowledge.list_visible(uow.releases.current_id(), limit=100)
+    async with store.read_tx(caller, admin_review=admin_review) as uow:
+        rows = await uow.knowledge.list_visible(await uow.releases.current_id(), limit=100)
 
     expected = {b for b in buckets() if can_see_scope(caller, b, admin_review=admin_review)}
     assert sorted(map(_name, {row.scope for row in rows} ^ expected)) == []
@@ -63,12 +65,12 @@ def test_list_visible_matches_the_oracle(
 
 
 @pytest.mark.parametrize(("caller", "admin_review", "count"), CASES, ids=IDS)
-def test_get_matches_the_oracle(
+async def test_get_matches_the_oracle(
     seeded: Seeded, store: PgStore, caller: CallerPrincipal, admin_review: bool, count: int
 ) -> None:
-    with store.read_tx(caller, admin_review=admin_review) as uow:
-        release = uow.releases.current_id()
-        found = {scope for scope, rev in seeded.revisions.items() if uow.knowledge.get(rev, release) is not None}
+    async with store.read_tx(caller, admin_review=admin_review) as uow:
+        release = await uow.releases.current_id()
+        found = {scope for scope, rev in seeded.revisions.items() if await uow.knowledge.get(rev, release) is not None}
 
     expected = {b for b in buckets() if can_see_scope(caller, b, admin_review=admin_review)}
     assert sorted(map(_name, found ^ expected)) == []

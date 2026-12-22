@@ -393,7 +393,7 @@ def test_an_mcp_app_with_middleware_of_its_own_is_refused(
 
 
 class SlowAudit(MemoryAudit):
-    """Blocks in record_entry_rejection until released, like a database write that hangs."""
+    """Waits in record_entry_rejection until released, like a database write that hangs."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -401,12 +401,15 @@ class SlowAudit(MemoryAudit):
         self.release: threading.Event = threading.Event()
 
     @override
-    def record_entry_rejection(
+    async def record_entry_rejection(
         self, caller: CallerPrincipal, tool: str, result: EntryRejection, error_code: ErrorCode
     ) -> None:
         self.entered.set()
-        _ = self.release.wait(3)
-        super().record_entry_rejection(caller, tool, result, error_code)
+        # Polled, so the wait yields to the event loop as an awaited database write does.
+        with anyio.fail_after(3):
+            while not self.release.is_set():
+                await anyio.sleep(0.01)
+        await super().record_entry_rejection(caller, tool, result, error_code)
 
 
 def test_a_slow_audit_write_does_not_hold_up_other_requests(world: World) -> None:
@@ -443,7 +446,7 @@ def test_every_entry_rejection_is_an_audit_log_result() -> None:
 
 
 class FailingAudit:
-    def record_entry_rejection(
+    async def record_entry_rejection(
         self, caller: CallerPrincipal, tool: str, result: EntryRejection, error_code: ErrorCode
     ) -> None:
         raise RuntimeError('connection to server at "db.internal" (10.0.0.7) failed')
