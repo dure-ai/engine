@@ -22,7 +22,7 @@ from dure_mem.domain.access import WRITE_SCOPE, may_write, own_scope
 from dure_mem.domain.gates import conditions_quoted, quote_span
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef, ScopeType
 from dure_mem.domain.text_norm import content_hmac, fold_whitespace, nfc, quote_norm_hmac
-from dure_mem.errors import DureError, LlmUnavailableError, StoreError
+from dure_mem.errors import DureError, LlmUnavailableError
 from dure_mem.ports.audit import AuditPort
 from dure_mem.ports.llm import Condition, ExtractedClaimDraft, LlmPort, Verdict
 from dure_mem.ports.store import Lease, LiveRecord, NewRecord, StorePort
@@ -57,6 +57,8 @@ _QUEUED_REASON: Mapping[str, QueuedReason] = {
     "llm_rate_limited": "llm_rate_limited",
     "llm_error": "llm_unavailable",
     "invalid_response": "llm_unavailable",
+    # A request cancelled after its record committed: the record waits for the retry job as after an LLM error.
+    "request_cancelled": "llm_unavailable",
 }
 
 
@@ -221,7 +223,9 @@ class Admitted:
         return self.lease.record_id
 
 
-# How long a cancelled request may take to move its record to judging_pending before the cancel goes on.
+# How long a cancelled request may spend moving its record to judging_pending before the cancel goes on. The write's
+# own commit and the return of its connection are shielded with the store's bound (session.SETTLE_S) each, so a
+# stalled database can hold the cancel for up to about PARK_S + 2 x SETTLE_S, 15 s with the defaults.
 PARK_S = 5.0
 
 
@@ -269,18 +273,20 @@ class IngestService:
             raise
 
     async def _park(self, caller: CallerPrincipal, lease: Lease) -> None:
-        async def mark() -> None:
-            async with self._store.write_tx(caller) as uow:
-                _ = await uow.records.mark_judging_pending(lease, "request_cancelled")
-
+        """Move the record to judging_pending for a cancelled request. Never raises, so the cancel stays the error
+        that leaves; when the write fails or runs out of time, the record waits out its lease instead."""
+        held = False
         with anyio.move_on_after(PARK_S, shield=True) as bound:
             try:
-                await mark()
-            except StoreError as e:
-                # The cancel stays the error that leaves; the record waits out its lease instead.
+                async with self._store.write_tx(caller) as uow:
+                    held = await uow.records.mark_judging_pending(lease, "request_cancelled")
+            except Exception as e:  # noqa: BLE001 - the cancel must leave, whatever the write raised
                 logger.error("%s could not queue cancelled record %d: %s", TOOL, lease.record_id, type(e).__name__)
+                return
         if bound.cancelled_caught:
             logger.warning("%s ran out of time queueing cancelled record %d", TOOL, lease.record_id)
+        elif not held:
+            logger.info("%s left cancelled record %d to the request that took it over", TOOL, lease.record_id)
 
     async def _claim(self, caller: CallerPrincipal, record: NewRecord) -> Lease | RecordOutcome:
         """Under the content lock: refuse a deleted text, answer for a text that a live record holds, and otherwise
@@ -307,9 +313,7 @@ class IngestService:
         and does not go on to judging."""
         record_id = lease.record_id
         try:
-            # LlmPort is sync: a named exception to "nothing waits on the event loop", run in a worker thread and left
-            # to finish there when the request is cancelled. #119 makes the port async and replaces this line.
-            drafts, unclaimed, _ = await anyio.to_thread.run_sync(partial(self._llm.extract_claims, text, previous_text=None, scope=scope, record_id=record_id), abandon_on_cancel=True)
+            drafts, unclaimed = await self._extract(text, scope, record_id)
         except LlmUnavailableError as e:
             async with self._store.write_tx(caller) as uow:
                 held = await uow.records.mark_judging_pending(lease, e.reason)
@@ -333,6 +337,19 @@ class IngestService:
         if renewed is not None:
             return Admitted(renewed, scope, text, tuple(kept), tuple(unclaimed))
         return RecordOutcome("no_change", record_id, reasons=reasons)
+
+    async def _extract(self, text: str, scope: ScopeRef, record_id: int) -> tuple[list[ExtractedClaimDraft], list[str]]:
+        """The claims the LLM finds in text, and the sentences no claim covers.
+
+        Temporary: LlmPort is sync, so the call runs in a worker thread, a named exception to "nothing waits on the
+        event loop". When the request is cancelled the thread is left to finish; it no longer holds a token of anyio's
+        thread limiter then, so such threads are bounded by the request rate, not by the limiter, until the provider
+        answers. Replaced by #119, which makes the port async."""
+        drafts, unclaimed, _ = await anyio.to_thread.run_sync(
+            partial(self._llm.extract_claims, text, previous_text=None, scope=scope, record_id=record_id),
+            abandon_on_cancel=True,
+        )
+        return drafts, unclaimed
 
     async def _target(self, caller: CallerPrincipal, scope_type: str) -> ScopeRef:
         if not _is_scope_type(scope_type):
@@ -405,7 +422,10 @@ def _answer_for(existing: LiveRecord) -> RecordOutcome:
     """The answer to a text this scope already holds: the record's own state, not a second record."""
     match existing.status:
         case "judging_pending":
-            reason = _QUEUED_REASON.get(existing.last_error_code or "", "llm_unavailable")
+            reason = _QUEUED_REASON.get(existing.last_error_code or "")
+            if reason is None:
+                logger.warning("record %d waits with an unknown code; answered as llm_unavailable", existing.record_id)
+                reason = "llm_unavailable"
             return RecordOutcome("queued_for_judging", existing.record_id, reason=reason)
         case "collected":
             # Another request holds its lease and is judging it now. Nothing has failed, so there is no reason.

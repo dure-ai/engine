@@ -3,11 +3,19 @@ into store errors.
 
 Every psycopg and psycopg_pool error raised inside the store's transactions leaves through store_error.
 
-Cancellation. The store runs on the event loop, where a cancel (the request time limit, a client that went away)
-arrives at any await, and inside a cancelled scope it arrives again at every later await. So each step that must
-finish once the transaction is over (roll back, commit, close, return the connection) runs shielded, and each
-shielded step has its own bound, SETTLE_S, so a stalled server cannot hold a cancelled request without limit.
-A connection whose rollback or commit does not finish within it is closed, and the pool drops it.
+Cancellation. The store runs on the event loop, where an anyio cancel (the request time limit, a client that went
+away) arrives at any await, and inside a cancelled scope it arrives again at every later await. So each step that
+must finish once the transaction's block is over (the rollback, the commit, the return to the pool) runs shielded with
+its own bound, SETTLE_S, so a stalled server cannot hold a cancelled request without limit. A connection whose
+rollback or commit does not finish within it is closed, and the pool drops it. After a cancel, a transaction gives its
+connection back within about 2 x SETTLE_S (the rollback, then the return).
+
+A cancel during a statement closes the connection without cancelling the statement on the server: psycopg's own
+server-side cancel is an await, and the same cancel interrupts it. The server notices the closed connection within
+client_connection_check_interval (pool.server_settings) and ends the statement, releasing its locks.
+
+These steps never raise over the error or cancel that ended the block: a failure in one is logged, and the connection
+is closed instead.
 """
 
 import logging
@@ -37,7 +45,8 @@ logger = logging.getLogger(__name__)
 
 Query = sql.SQL | sql.Composed
 
-# The bound on each shielded step after a transaction's block: rollback, commit, close and the return to the pool.
+# The bound on each shielded step: the rollback, the commit and the return to the pool. It bounds every COMMIT, not only
+# a cancelled one, so a commit that runs past it ends as a ConnectionLostError whose outcome is unknown.
 SETTLE_S = 5.0
 
 # A read transaction runs READ ONLY; a write transaction may write, and a write lost at COMMIT may have committed.
@@ -91,44 +100,68 @@ def _translated(exc: psycopg.Error, conn: AsyncConnection, mode: TxMode) -> Stor
 
 
 async def _close(conn: AsyncConnection) -> None:
-    with anyio.CancelScope(shield=True):
+    """Close conn. Closing only drops the socket and never waits on the server, so it needs no shield or bound."""
+    try:
         await conn.close()
+    except Exception as e:  # noqa: BLE001 - cleanup must not replace the error being handled
+        logger.warning("closing a connection failed (%s); the pool drops it as broken", type(e).__name__)
 
 
 async def _rollback(conn: AsyncConnection) -> None:
-    """Bring conn back to idle without replacing the error that caused the rollback: a driver error from the
-    rollback is logged, and a connection that cannot be rolled back within SETTLE_S, or is in no state to be, is
-    closed. A cancel during a statement leaves the connection closed already: psycopg ends it when it cannot
-    cancel the statement in time."""
-    match conn.info.transaction_status:
-        case _ if conn.closed:
-            return
-        case TransactionStatus.IDLE:
-            return
-        case TransactionStatus.INTRANS | TransactionStatus.INERROR:
-            pass
-        case _:  # a statement still running, or a state psycopg cannot tell
-            await _close(conn)
-            return
+    """Bring conn back to idle, or close it: one that is closed or idle is left as it is, one still running a statement
+    is closed, and one whose rollback fails or does not finish within SETTLE_S is closed. Never raises, so the error
+    that caused the rollback stays the one raised."""
+    status = conn.info.transaction_status
+    if conn.closed or status == TransactionStatus.IDLE:
+        return
+    if status not in (TransactionStatus.INTRANS, TransactionStatus.INERROR):  # a statement running, or unknown
+        await _close(conn)
+        return
     with anyio.move_on_after(SETTLE_S, shield=True) as bound:
         try:
             await conn.rollback()
-        except psycopg.Error as e:
+        except Exception as e:  # noqa: BLE001 - cleanup must not replace the error being handled
             logger.warning(
-                "rollback failed (%s, sqlstate %s); the original error is raised instead", type(e).__name__, e.sqlstate
+                "rollback failed (%s, sqlstate %s); the connection is closed and the original error is raised instead",
+                type(e).__name__,
+                getattr(e, "sqlstate", None),
             )
             await _close(conn)
+            return
     if bound.cancelled_caught:
         logger.warning("rollback did not finish within %s s; the connection is closed", SETTLE_S)
         await _close(conn)
 
 
+async def _give_back(pool: AsyncPool, conn: AsyncConnection) -> None:
+    """Return conn to pool. A return that fails or runs past SETTLE_S would leave the connection counted as checked
+    out for good, so conn is then closed and returned again: the pool drops a closed connection and opens another."""
+    if await _returned(pool, conn):
+        return
+    await _close(conn)
+    if not await _returned(pool, conn):
+        logger.error("the pool did not take back a closed connection; it may count one connection too many")
+
+
+async def _returned(pool: AsyncPool, conn: AsyncConnection) -> bool:
+    with anyio.move_on_after(SETTLE_S, shield=True) as bound:
+        try:
+            await pool.putconn(conn)
+        except Exception as e:  # noqa: BLE001 - cleanup must not replace the error being handled
+            logger.warning("returning a connection to the pool failed (%s)", type(e).__name__)
+            return False
+    if bound.cancelled_caught:
+        logger.warning("returning a connection to the pool did not finish within %s s", SETTLE_S)
+        return False
+    return True
+
+
 @asynccontextmanager
 async def pooled(pool: AsyncPool, mode: TxMode) -> AsyncGenerator[AsyncConnection]:
     """A connection from pool, for one block. A psycopg error from the checkout or from the block leaves as a
-    StoreError, with whether the connection was lost read from the connection here. However the block ends,
-    cancelled included, the connection is rolled back or closed if it is still in a transaction and goes back
-    to the pool, which keeps an idle connection and drops a closed one."""
+    StoreError, with whether the connection was lost read from the connection here. However the block ends, cancelled
+    included, the connection is rolled back, or closed, and given back to the pool, which keeps an idle connection and
+    drops a closed one. This is the one place that brings a connection back to idle."""
     try:
         conn = await pool.getconn()
     except psycopg.Error as e:
@@ -139,8 +172,7 @@ async def pooled(pool: AsyncPool, mode: TxMode) -> AsyncGenerator[AsyncConnectio
         raise _translated(e, conn, mode) from e
     finally:
         await _rollback(conn)
-        with anyio.move_on_after(SETTLE_S, shield=True):
-            await pool.putconn(conn)
+        await _give_back(pool, conn)
 
 
 async def begin(conn: AsyncConnection, mode: TxMode) -> None:
@@ -213,15 +245,15 @@ class Session:
         return conn
 
     async def commit(self) -> None:
-        """Commit and end the session. When a failure was seen, roll back instead and raise CommitRefusedError, so a
-        partial write is never committed.
+        """Commit and end the session. When a failure was seen, raise CommitRefusedError instead, so a partial write is
+        never committed; pooled rolls the connection back when the block ends.
 
-        The commit runs shielded: a cancel that arrives during COMMIT is delivered once its outcome is known, so a
-        write that committed is reported as committed. A commit that does not finish within SETTLE_S closes the
-        connection and raises a ConnectionLostError that is not retryable, since it may have committed."""
+        The commit runs shielded: an anyio cancel that arrives during COMMIT is delivered once its outcome is known, so
+        a write that committed is reported as committed. Every commit is bounded by SETTLE_S: one that does not finish
+        within it closes the connection and raises a ConnectionLostError that is not retryable, since it may have
+        committed."""
         conn = self._end()
         if self._failure is not None:
-            await _rollback(conn)
             raise CommitRefusedError(
                 "a failure inside the transaction was caught, so it was rolled back instead of committed"
             ) from self._failure
@@ -231,14 +263,15 @@ class Session:
             except psycopg.Error as e:
                 raise _translated(e, conn, self._mode) from e
         if bound.cancelled_caught:
+            logger.warning("the commit did not finish within %s s; the connection is closed, outcome unknown", SETTLE_S)
             await _close(conn)
             raise ConnectionLostError(
                 f"the commit did not finish within {SETTLE_S} s; it may have committed", retryable=False
             )
 
-    async def abort(self) -> None:
-        """Roll back and end the session; the error that caused it stays the one raised."""
-        await _rollback(self._end())
+    def abort(self) -> None:
+        """End the session without committing; pooled rolls the connection back when the block ends."""
+        _ = self._end()
 
     def _end(self) -> AsyncConnection:
         conn = self._open_conn()

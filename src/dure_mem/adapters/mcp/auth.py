@@ -111,8 +111,8 @@ class BearerAuthMiddleware:
         if scope["type"] == "http" and scope["path"] not in self.public_paths:
             authorization = Headers(scope=scope).getlist("authorization")
             try:
-                # The store port is sync and may block (a database driver), so it runs in a worker thread and
-                # never stalls the event loop for other requests.
+                # Temporary: the token store is sync and may block (a database driver), so it runs in a worker thread
+                # and never stalls the event loop for other requests. Removed by #122.
                 caller = await anyio.to_thread.run_sync(self.verifier.verify, authorization)
             except AuthFailure as e:
                 await self._reject(e, scope, receive, send)

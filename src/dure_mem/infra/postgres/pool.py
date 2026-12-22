@@ -1,6 +1,8 @@
 """The app role's connection pool for the store, on the event loop."""
 
 import math
+from collections.abc import Mapping
+from types import MappingProxyType
 
 import anyio
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
@@ -12,12 +14,19 @@ from dure_mem.infra.postgres.connection_type import AsyncConnection
 type AsyncPool = AsyncConnectionPool[AsyncConnection]
 
 
-def server_timeouts(settings: PoolSettings) -> dict[str, str]:
-    """The Postgres timeout settings each pooled connection gets, in the whole milliseconds the server takes."""
+# How often the server checks, while a statement runs, that the client is still connected. A cancel on the event loop
+# closes the connection without cancelling the statement on the server (see session.py), so this is what ends such a
+# statement and releases its transaction's locks.
+CLIENT_CHECK_S = 1.0
+
+
+def server_settings(settings: PoolSettings) -> dict[str, str]:
+    """The Postgres settings each pooled connection gets, in the whole milliseconds the server takes."""
     seconds = {
         "lock_timeout": settings.lock_timeout_s,
         "statement_timeout": settings.statement_timeout_s,
         "idle_in_transaction_session_timeout": settings.idle_in_transaction_timeout_s,
+        "client_connection_check_interval": CLIENT_CHECK_S,
     }
     return {name: f"{round(value * 1000)}ms" for name, value in seconds.items()}
 
@@ -25,13 +34,15 @@ def server_timeouts(settings: PoolSettings) -> dict[str, str]:
 # A dead network path leaves a socket read blocked, and no server timeout reaches it. Keepalives probe an idle
 # connection after 30 s, every 10 s, 3 times; tcp_user_timeout drops one whose sent data stays unacknowledged
 # for 60 s, where the platform supports it.
-TCP_KEEPALIVES: dict[str, int] = {
-    "keepalives": 1,
-    "keepalives_idle": 30,
-    "keepalives_interval": 10,
-    "keepalives_count": 3,
-    "tcp_user_timeout": 60_000,
-}
+TCP_KEEPALIVES: Mapping[str, int] = MappingProxyType(
+    {
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 3,
+        "tcp_user_timeout": 60_000,
+    }
+)
 
 
 def open_wait(settings: PoolSettings, open_wait_s: float | None) -> float:
@@ -60,7 +71,7 @@ async def open_pool(url: str, settings: PoolSettings, *, open_wait_s: float | No
     connection attempts is left running."""
     wait_s = open_wait(settings, open_wait_s)
     db_url = checked_url(url)
-    timeouts = server_timeouts(settings)
+    timeouts = server_settings(settings)
 
     async def configure(conn: AsyncConnection) -> None:
         # In autocommit, so a connection the pool opens in the background never sits idle in a transaction.
@@ -74,7 +85,7 @@ async def open_pool(url: str, settings: PoolSettings, *, open_wait_s: float | No
         min_size=settings.min_size,
         max_size=settings.max_size,
         timeout=settings.checkout_timeout_s,
-        kwargs=TCP_KEEPALIVES,
+        kwargs=dict(TCP_KEEPALIVES),
         configure=configure,
         check=AsyncConnectionPool.check_connection,
         open=False,

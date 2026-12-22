@@ -92,9 +92,9 @@ REGISTRY: tuple[Entry, ...] = (
         path="infra/postgres/sync_pool.py",
         allows=frozenset({"raw_sql"}),
         reason=(
-            "The sync pool of the app role, for the token lookup, the ledger sink and the startup role check, which"
-            " are not on the async store yet. It sets the same server timeouts on each connection as the store's"
-            " pool and runs no other statement. The lint rule in src/ruff.toml keeps it to these callers."
+            "Temporary: the sync pool of the app role, for the token lookup, the ledger sink and the startup role"
+            " check. Removed by #122. It sets the same server settings on each connection as the store's pool and"
+            " runs no other statement. The lint rule in src/ruff.toml keeps it to these callers."
         ),
         allowed_callers=frozenset(
             {

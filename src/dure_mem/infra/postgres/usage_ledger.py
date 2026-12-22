@@ -14,7 +14,7 @@ from psycopg import sql
 
 from dure_mem.errors import StoreError
 from dure_mem.infra.postgres.session import store_error
-from dure_mem.infra.postgres.sync_pool import SyncPool  # noqa: TID251 - sync until #122
+from dure_mem.infra.postgres.sync_pool import SyncPool  # noqa: TID251 - Temporary: the sync LLM adapter calls the sink in a worker thread. Removed by #122.
 from dure_mem.ports.ledger import LedgerRow, LedgerSink
 
 _INSERT = sql.SQL(

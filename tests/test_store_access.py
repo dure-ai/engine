@@ -19,9 +19,11 @@ from tests.store_db import (
     Seeded,
     add_release,
     add_revision,
+    app_backends_waiting_on_a_lock,
     caller,
     current_release,
     open_store,
+    wait_for,
     with_role,
 )
 
@@ -150,7 +152,7 @@ async def test_commit_release_lock_reads_the_pointer_after_the_lock_is_granted(s
             with anyio.fail_after(5):
                 async with anyio.create_task_group() as tasks:
                     tasks.start_soon(write)
-                    await anyio.sleep(0.3)
+                    await wait_for(lambda: app_backends_waiting_on_a_lock(seeded.db) == 1)
                     mover.commit()
 
     assert locked == [moved_to]

@@ -10,7 +10,7 @@ from psycopg.rows import dict_row
 
 from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.infra.postgres.session import store_error
-from dure_mem.infra.postgres.sync_pool import SyncPool  # noqa: TID251 - sync until #122
+from dure_mem.infra.postgres.sync_pool import SyncPool  # noqa: TID251 - Temporary: the token lookup runs in a worker thread. Removed by #122.
 from dure_mem.ports.tokens import TokenMatch, TokenRecord
 
 # One statement for both rows, so the token and its principal come from one snapshot. LEFT JOIN keeps a token

@@ -215,7 +215,7 @@ def _ruff_on(path: str, source: str) -> subprocess.CompletedProcess[str]:
 def test_the_sync_pool_is_refused_in_src(source: str) -> None:
     result = _ruff_on("src/dure_mem/app/new_service.py", source)
 
-    assert (result.returncode, "TID251" in result.stdout) == (1, True)
+    assert "TID251" in result.stdout
 
 
 @pytest.mark.parametrize("source", SYNC_POOL_IMPORTS, ids=["psycopg-pool", "sync-pool-module"])

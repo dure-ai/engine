@@ -15,7 +15,7 @@ from psycopg.rows import dict_row
 
 from dure_mem.errors import DbConnectError, DbRoleError
 from dure_mem.infra.postgres.connection_type import Connection
-from dure_mem.infra.postgres.sync_pool import SyncPool  # noqa: TID251 - sync until #122
+from dure_mem.infra.postgres.sync_pool import SyncPool  # noqa: TID251 - Temporary: the role check runs before the event loop starts. Removed by #122.
 
 # The schema every checked table lives in.
 _SCHEMA = "public"

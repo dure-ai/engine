@@ -13,6 +13,7 @@ import anyio
 import psycopg
 import pytest
 from psycopg import conninfo
+from psycopg.pq import TransactionStatus
 from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolTimeout
 
 from dure_mem.config import DbSettings, DbUrl, OperatorSettings, PoolSettings
@@ -20,7 +21,7 @@ from dure_mem.errors import DbConnectError, LockTimeoutError, StoreUnavailableEr
 from dure_mem.infra.postgres.pool import close_pool, open_pool
 from dure_mem.infra.postgres.sync_pool import open_sync_pool
 from tests.db import DbUnderTest
-from tests.store_db import Seeded, caller, open_store, open_test_pool, pointer_locked
+from tests.store_db import Seeded, caller, open_store, open_test_pool, open_test_sync_pool, pointer_locked
 
 SECRET = "s3cret-Pa55word-xyz"
 # Nothing listens on port 1, so every connection attempt is refused and the open waits until it gives up.
@@ -107,9 +108,9 @@ def test_pool_settings_accept_the_server_timeouts_at_their_limits(overrides: dic
 
 
 @pytest.mark.anyio
-async def test_every_pool_connection_has_the_server_timeouts(fresh_db: DbUnderTest) -> None:
+async def test_every_pool_connection_has_the_server_settings(fresh_db: DbUnderTest) -> None:
     pool = await open_test_pool(fresh_db.app_url, PoolSettings(min_size=2, max_size=2))
-    names = ("lock_timeout", "statement_timeout", "idle_in_transaction_session_timeout")
+    names = ("lock_timeout", "statement_timeout", "idle_in_transaction_session_timeout", "client_connection_check_interval")
     query = "SELECT array_agg(current_setting(n)) FROM unnest(%s::text[]) AS n"
     try:
         async with pool.connection() as first, pool.connection() as second:
@@ -117,7 +118,7 @@ async def test_every_pool_connection_has_the_server_timeouts(fresh_db: DbUnderTe
     finally:
         await close_pool(pool)
 
-    assert values == [(["5s", "30s", "30s"],), (["5s", "30s", "30s"],)]
+    assert values == [(["5s", "30s", "30s", "1s"],), (["5s", "30s", "30s", "1s"],)]
 
 
 @pytest.mark.anyio
@@ -425,3 +426,54 @@ async def test_an_open_that_times_out_leaves_no_pool_task_running() -> None:
         _ = await open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=0.2))
 
     assert _tasks_started_since(before) == []
+
+
+# The pool configures each new connection in the background. Run inside a transaction, that would show the connection
+# idle in a transaction, which a session that looks for the one app transaction would meet.
+
+
+def _status_at_each_set_config(statuses: list[TransactionStatus]) -> Callable[..., object]:
+    """A stand-in for a connection's execute that records the transaction status before each set_config."""
+
+    def record(conn: psycopg.Connection[object] | psycopg.AsyncConnection[object], query: object) -> None:
+        if "set_config" in str(query):
+            statuses.append(conn.info.transaction_status)
+
+    return record
+
+
+@pytest.mark.anyio
+async def test_the_async_pool_configures_a_connection_outside_a_transaction(
+    fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    statuses: list[TransactionStatus] = []
+    record = _status_at_each_set_config(statuses)
+    real_execute = psycopg.AsyncConnection.execute
+
+    async def recording(self: psycopg.AsyncConnection[object], query: object, *args: object, **kwargs: object) -> object:
+        _ = record(self, query)
+        return await real_execute(self, query, *args, **kwargs)  # pyright: ignore[reportArgumentType, reportCallIssue, reportUnknownVariableType]
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "execute", recording)
+    pool = await open_test_pool(fresh_db.app_url, PoolSettings(min_size=1, max_size=1))
+    await close_pool(pool)
+
+    assert statuses == [TransactionStatus.IDLE] * 4
+
+
+def test_the_sync_pool_configures_a_connection_outside_a_transaction(
+    fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    statuses: list[TransactionStatus] = []
+    record = _status_at_each_set_config(statuses)
+    real_execute = psycopg.Connection.execute
+
+    def recording(self: psycopg.Connection[object], query: object, *args: object, **kwargs: object) -> object:
+        _ = record(self, query)
+        return real_execute(self, query, *args, **kwargs)  # pyright: ignore[reportArgumentType, reportCallIssue, reportUnknownVariableType]
+
+    monkeypatch.setattr(psycopg.Connection, "execute", recording)
+    with open_test_sync_pool(fresh_db.app_url, PoolSettings(min_size=1, max_size=1)):
+        pass
+
+    assert statuses == [TransactionStatus.IDLE] * 4

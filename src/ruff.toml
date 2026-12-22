@@ -5,7 +5,7 @@ extend = "../pyproject.toml"
 # Repeated from the root configuration: a table here replaces the root's table rather than adding to it.
 "__future__.annotations".msg = "annotations are evaluated lazily on Python 3.14; remove the import"
 # The store runs on the event loop. A sync pool there makes every request wait for one that is waiting on the
-# database. The token lookup, the ledger sink and the startup role check still use it (#122); their imports carry a
-# noqa with the reason.
+# database. Temporary: the token lookup, the ledger sink and the startup role check use it, and their imports carry a
+# noqa with the reason. Removed by #122.
 "psycopg_pool.ConnectionPool".msg = "the sync pool blocks the event loop; use infra/postgres/pool.py"
 "dure_mem.infra.postgres.sync_pool".msg = "the sync pool blocks the event loop; use infra/postgres/pool.py"

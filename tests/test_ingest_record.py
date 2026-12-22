@@ -22,6 +22,7 @@ from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac
 from dure_mem.domain.tokens import Scope
 from dure_mem.errors import DureError, LlmFailureReason, StoreAccessError, StoreError
+from dure_mem.infra.postgres.repos import PgRecords
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.upstage.fake import FakeLlm
 from dure_mem.ports.llm import (
@@ -1095,15 +1096,16 @@ async def cancel_during_extraction(
     store: PgStore, gate: Gate, *, between: Callable[[], None] = lambda: None
 ) -> list[str]:
     """Send TEXT, cancel the request while its extraction waits at gate, and return what the request saw: "cancelled"
-    when the cancel reached it. between runs once the extraction has started, before the cancel. The gate is released
-    after the request has ended, so the extraction's worker thread can finish."""
+    when the cancel reached it while the extraction was still held at the gate, "cancelled after the extraction" when
+    it reached it only once the gate had opened. between runs once the extraction has started, before the cancel. The
+    gate is released after the request has ended, so the extraction's worker thread can finish."""
     seen: list[str] = []
 
     async def send() -> None:
         try:
             _ = await service(store, gate).record(writer(), TEXT)
         except anyio.get_cancelled_exc_class():
-            seen.append("cancelled")
+            seen.append("cancelled after the extraction" if gate.release.is_set() else "cancelled")
             raise
 
     try:
@@ -1129,7 +1131,9 @@ async def test_a_cancel_during_extraction_leaves_the_record_judging_pending(seed
 async def test_a_record_queued_by_a_cancel_is_due_for_a_retry(seeded: Seeded, store: PgStore) -> None:
     _ = await cancel_during_extraction(store, Gate(FakeLlm(claims=[claim()])))
 
-    assert rows(seeded, "SELECT next_retry_at > now() FROM raw_records") == [(True,)]
+    # Due like an LLM error: a minute from when the record was queued.
+    due = rows(seeded, "SELECT next_retry_at - now() BETWEEN interval '50 seconds' AND interval '60 seconds' FROM raw_records")
+    assert due == [(True,)]
 
 
 async def test_a_cancel_during_extraction_still_reaches_the_request(store: PgStore) -> None:
@@ -1139,15 +1143,14 @@ async def test_a_cancel_during_extraction_still_reaches_the_request(store: PgSto
 
 
 async def test_the_llm_call_is_not_waited_for_after_a_cancel(store: PgStore) -> None:
-    gate = Gate(FakeLlm(claims=[claim()]))
-    released_before_the_request_ended: list[bool] = []
+    # The gate opens only after the request has ended. A request that waited for the call would see the cancel only
+    # after the gate's own 10 s wait, and as "cancelled after the extraction".
+    started = time.monotonic()
 
-    _ = await cancel_during_extraction(
-        store, gate, between=lambda: released_before_the_request_ended.append(gate.release.is_set())
-    )
+    seen = await cancel_during_extraction(store, Gate(FakeLlm(claims=[claim()])))
 
-    # The request ended while the extraction was still held at the gate, which opens only afterwards.
-    assert released_before_the_request_ended == [False]
+    assert seen == ["cancelled"]
+    assert time.monotonic() - started < 5
 
 
 async def test_a_text_queued_by_a_cancel_is_answered_as_queued_for_judging(store: PgStore) -> None:
@@ -1193,3 +1196,39 @@ async def test_a_queueing_write_that_cannot_finish_in_time_lets_the_cancel_throu
     assert "ran out of time queueing cancelled record" in caplog.text
     with psycopg.connect(fresh_db.migrator_url) as conn:
         assert conn.execute("SELECT ingest_status FROM raw_records").fetchall() == [("collected",)]
+
+
+async def test_a_cancel_right_after_the_claim_commits_still_queues_the_record(
+    seeded: Seeded, store: PgStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The cancel lands at the first await after the claim's commit, which is inside holding.
+    real_claim = IngestService._claim  # pyright: ignore[reportPrivateUsage]
+    scopes: list[anyio.CancelScope] = []
+
+    async def claim_then_cancel(self: IngestService, caller: CallerPrincipal, record: NewRecord) -> object:
+        claimed = await real_claim(self, caller, record)
+        scopes[0].cancel()
+        return claimed
+
+    monkeypatch.setattr(IngestService, "_claim", claim_then_cancel)
+    with anyio.CancelScope() as scope:
+        scopes.append(scope)
+        _ = await service(store).record(writer(), TEXT)
+
+    assert rows(seeded, "SELECT ingest_status, last_error_code FROM raw_records") == [
+        ("judging_pending", "request_cancelled")
+    ]
+
+
+async def test_a_queueing_write_that_raises_still_lets_the_cancel_through(
+    seeded: Seeded, store: PgStore, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def broken(self: object, lease: Lease, reason: str) -> bool:
+        raise RuntimeError("the queueing write broke")
+
+    monkeypatch.setattr(PgRecords, "mark_judging_pending", broken)
+
+    seen = await cancel_during_extraction(store, Gate(FakeLlm(claims=[claim()])))
+
+    assert seen == ["cancelled"]
+    assert "could not queue cancelled record" in caplog.text

@@ -2,21 +2,34 @@
 the connection goes back to the pool clean or is dropped, a commit already under way finishes first, and no lock
 outlives the transaction."""
 
+import asyncio
 import time
-from collections.abc import Callable, Coroutine
 from dataclasses import replace
 
 import anyio
+import anyio.lowlevel
 import psycopg
 import pytest
-from psycopg import sql
+from psycopg_pool import AsyncConnectionPool
 
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import content_hmac
+from dure_mem.errors import ConnectionLostError
 from dure_mem.infra.postgres import session
+from dure_mem.infra.postgres.connection_type import AsyncConnection
+from dure_mem.infra.postgres.pool import CLIENT_CHECK_S
+from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.store import NewRecord, UnitOfWork
-from tests.db import DbUnderTest
-from tests.store_db import ONE_CONNECTION, Seeded, caller, open_store, pointer_locked
+from tests.store_db import (
+    ONE_CONNECTION,
+    Seeded,
+    app_backends_waiting_on_a_lock,
+    caller,
+    migrator_rows,
+    open_store,
+    pointer_locked,
+    wait_for,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -26,28 +39,6 @@ DIGEST = content_hmac(b"k" * 32, TEXT)
 RECORD = NewRecord(SCOPE, "bob", DIGEST, "test-key-1", TEXT, None)
 # Long enough that a test's own cancel, not lock_timeout, ends a lock wait.
 PATIENT = replace(ONE_CONNECTION, lock_timeout_s=10.0)
-
-
-def migrator_rows(db: DbUnderTest, query: sql.SQL | str, *params: object) -> list[tuple[object, ...]]:
-    with psycopg.connect(db.migrator_url, autocommit=True) as conn:
-        return conn.execute(query, params).fetchall()  # pyright: ignore[reportArgumentType]
-
-
-def app_backends(db: DbUnderTest, state: str) -> int:
-    [(count,)] = migrator_rows(
-        db,
-        "SELECT count(*) FROM pg_stat_activity WHERE usename = 'dure_app' AND datname = current_database()"
-        " AND state = %s",
-        state,
-    )
-    assert isinstance(count, int)
-    return count
-
-
-async def wait_for_app_backend(db: DbUnderTest, state: str) -> None:
-    with anyio.fail_after(5):
-        while app_backends(db, state) == 0:
-            await anyio.sleep(0.02)
 
 
 # Between statements
@@ -100,9 +91,10 @@ async def test_a_cancelled_read_is_not_run_again(seeded: Seeded) -> None:
         await anyio.sleep_forever()
         return release
 
+    # asyncio.wait_for cancels once, so a read that took the cancel for a lost connection would run block again.
     async with open_store(seeded.db.app_url) as (store, _):
-        with anyio.move_on_after(0.3):
-            _ = await store.read(caller(), block)
+        with anyio.move_on_after(3), pytest.raises(TimeoutError):
+            _ = await asyncio.wait_for(store.read(caller(), block), 0.3)
 
     assert ran == [1]
 
@@ -110,41 +102,37 @@ async def test_a_cancelled_read_is_not_run_again(seeded: Seeded) -> None:
 # During a statement
 
 
-async def _cancel_while_waiting_for_the_pointer(
-    seeded: Seeded, store_write: Callable[[], Coroutine[None, None, None]]
-) -> None:
-    """Run store_write, which waits for the release pointer's lock, and cancel it while it waits."""
-    with pointer_locked(seeded.db.migrator_url, "acme-org"):
-        async with anyio.create_task_group() as tasks:
-            tasks.start_soon(store_write)
-            await wait_for_app_backend(seeded.db, "active")
-            tasks.cancel_scope.cancel()
+async def _cancel_while_waiting_for_the_pointer(seeded: Seeded, store: PgStore) -> None:
+    """Start a write that waits for the release pointer's lock, which the caller holds, and cancel it while it waits."""
+
+    async def write() -> None:
+        async with store.write_tx(caller()) as uow:
+            _ = await uow.commit_release_lock()
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(write)
+        await wait_for(lambda: app_backends_waiting_on_a_lock(seeded.db) == 1)
+        tasks.cancel_scope.cancel()
 
 
-async def test_a_cancel_during_a_statement_leaves_no_backend_running_it(seeded: Seeded) -> None:
+async def test_a_cancel_during_a_statement_ends_it_on_the_server_while_the_lock_is_still_held(seeded: Seeded) -> None:
+    # The cancel closes the connection without cancelling the statement; the server notices within
+    # client_connection_check_interval. Without that, the statement would wait on until lock_timeout (10 s here).
     async with open_store(seeded.db.app_url, PATIENT) as (store, _):
+        with pointer_locked(seeded.db.migrator_url, "acme-org"):
+            await _cancel_while_waiting_for_the_pointer(seeded, store)
 
-        async def write() -> None:
-            async with store.write_tx(caller()) as uow:
-                _ = await uow.commit_release_lock()
-
-        await _cancel_while_waiting_for_the_pointer(seeded, write)
-
-        assert app_backends(seeded.db, "active") == 0
+            await wait_for(lambda: app_backends_waiting_on_a_lock(seeded.db) == 0, within_s=3 * CLIENT_CHECK_S)
 
 
 async def test_the_pool_serves_the_next_transaction_after_a_cancel_during_a_statement(seeded: Seeded) -> None:
     async with open_store(seeded.db.app_url, PATIENT) as (store, _):
+        with pointer_locked(seeded.db.migrator_url, "acme-org"):
+            await _cancel_while_waiting_for_the_pointer(seeded, store)
 
-        async def write() -> None:
-            async with store.write_tx(caller()) as uow:
-                _ = await uow.commit_release_lock()
-
-        await _cancel_while_waiting_for_the_pointer(seeded, write)
-
-        with anyio.fail_after(5):
-            async with store.write_tx(caller()) as uow:
-                release = await uow.commit_release_lock()
+            with anyio.fail_after(5):
+                async with store.read_tx(caller()) as uow:
+                    release = await uow.releases.current_id()
 
     assert release > 0
 
@@ -172,16 +160,35 @@ async def test_a_cancel_during_commit_waits_for_the_commit_to_finish(slow_commit
     # The limit runs out while COMMIT waits on the trigger. The commit is shielded, so it finishes, and the write is
     # reported as committed rather than left in an unknown state.
     reported: list[None] = []
+    reported_before_the_cancel: list[None] = []
     async with open_store(slow_commit.db.app_url, write_committed=lambda: reported.append(None)) as (store, _):
         started = time.monotonic()
-        with anyio.move_on_after(0.2):
+        with anyio.move_on_after(0.2) as limit:
             async with store.write_tx(caller()) as uow:
                 _ = await uow.records.add(RECORD)
+            reported_before_the_cancel.extend(reported)
+            await anyio.lowlevel.checkpoint()
         waited = time.monotonic() - started
 
     assert waited >= 0.5
     assert len(migrator_rows(slow_commit.db, "SELECT record_id FROM raw_records")) == 1
-    assert reported == [None]
+    assert reported_before_the_cancel == [None]
+    assert limit.cancelled_caught is True
+
+
+async def test_a_commit_that_runs_past_its_bound_is_lost_with_an_unknown_outcome(
+    slow_commit: Seeded, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(session, "SETTLE_S", 0.2)
+    reported: list[None] = []
+    async with open_store(slow_commit.db.app_url, write_committed=lambda: reported.append(None)) as (store, _):
+        with pytest.raises(ConnectionLostError) as caught:
+            async with store.write_tx(caller()) as uow:
+                _ = await uow.records.add(RECORD)
+
+    assert caught.value.retryable is False
+    assert reported == []
+    assert "the commit did not finish within 0.2 s" in caplog.text
 
 
 # A rollback that does not finish
@@ -210,6 +217,57 @@ async def test_a_rollback_that_does_not_finish_in_time_closes_the_connection(
 
     assert release > 0
     assert stats.get("returns_bad", 0) == 1
+    assert migrator_rows(seeded.db, "SELECT record_id FROM raw_records") == []
+
+
+# Cleanup that fails or stalls
+
+
+async def test_a_return_to_the_pool_that_runs_past_its_bound_does_not_lose_the_pools_connection(
+    seeded: Seeded, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    real_putconn = AsyncConnectionPool.putconn
+    stalled: list[None] = []
+
+    async def stall_the_first_return(pool: AsyncConnectionPool[AsyncConnection], conn: AsyncConnection) -> None:
+        if not stalled:
+            stalled.append(None)
+            await anyio.sleep_forever()
+        await real_putconn(pool, conn)
+
+    async with open_store(seeded.db.app_url, ONE_CONNECTION) as (store, _):
+        with monkeypatch.context() as patch:
+            patch.setattr(session, "SETTLE_S", 0.2)
+            patch.setattr(AsyncConnectionPool, "putconn", stall_the_first_return)
+            async with store.read_tx(caller()) as uow:
+                _ = await uow.releases.current_id()
+
+        # One connection: a return that left it counted as checked out would end this in PoolTimeout.
+        async with store.read_tx(caller()) as uow:
+            release = await uow.releases.current_id()
+
+    assert release > 0
+    assert "returning a connection to the pool did not finish within 0.2 s" in caplog.text
+
+
+async def test_a_rollback_that_raises_does_not_replace_the_error_of_the_block(
+    seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def broken_rollback(_conn: object) -> None:
+        raise RuntimeError("the rollback broke")
+
+    async with open_store(seeded.db.app_url, ONE_CONNECTION) as (store, _):
+        with monkeypatch.context() as patch:
+            patch.setattr(psycopg.AsyncConnection, "rollback", broken_rollback)
+            with pytest.raises(ValueError, match="the block failed"):
+                async with store.write_tx(caller()) as uow:
+                    _ = await uow.records.add(RECORD)
+                    raise ValueError("the block failed")
+
+        async with store.read_tx(caller()) as uow:
+            release = await uow.releases.current_id()
+
+    assert release > 0
     assert migrator_rows(seeded.db, "SELECT record_id FROM raw_records") == []
 
 

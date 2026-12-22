@@ -1,12 +1,13 @@
 """A time limit on each HTTP request, so a caller does not wait, and hold its connection and the proxy's slot,
 without bound.
 
-The limit ends the wait, not the work:
-- An MCP tool runs in the MCP session's own task group, outside the request. At the limit the caller gets 504 at
-  once. An async tool is cancelled at its next await. A sync tool keeps running in its worker thread to its end,
-  holding its database connection, and what it writes still commits.
-- The bearer check runs inside the request, in a worker thread. A slow token lookup cannot be interrupted, so its
-  504 is sent when the lookup returns. The database statement timeout bounds that.
+At the limit the caller gets 504 at once, and the work is cancelled where it can be:
+- An MCP tool runs in the MCP session's own task group, outside the request, and is cancelled at its next await. A
+  transaction it has open rolls back, and a commit already under way finishes first, so what it committed stays
+  committed. memory_record moves a record it has stored to judging_pending before the cancel goes on. A call into a
+  sync library that the tool hands to a worker thread (the LLM call, until #119) runs on in that thread.
+- The bearer check runs inside the request, in a worker thread (until #122). A slow token lookup cannot be
+  interrupted, so its 504 is sent when the lookup returns. The database statement timeout bounds that.
 
 So a 504 does not mean nothing happened. A client must not send a write again after a 504 without first reading
 whether the first one took effect.

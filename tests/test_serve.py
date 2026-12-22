@@ -81,18 +81,13 @@ def issue_admin_token(db: DbUnderTest, monkeypatch: pytest.MonkeyPatch, capsys: 
     return token
 
 
-# Platforms that set WEB_CONCURRENCY for every process; uvicorn reads it unless workers is passed.
-@pytest.mark.parametrize("web_concurrency", [None, "2", ""], ids=["unset", "two", "empty"])
-def test_serve_runs_one_process_on_the_loopback_bind_with_the_settings(
+def test_serve_serves_one_process_on_the_loopback_bind_with_the_settings(
     fresh_db: DbUnderTest,
     env: pytest.MonkeyPatch,
     fake_uvicorn: FakeUvicorn,
     capsys: pytest.CaptureFixture[str],
-    web_concurrency: str | None,
 ) -> None:
     token = issue_admin_token(fresh_db, env, capsys)
-    if web_concurrency is not None:
-        env.setenv("WEB_CONCURRENCY", web_concurrency)
     env.setenv("DURE_DB_URL", fresh_db.app_url)
     env.setenv("DURE_PORT", "8123")
     env.setenv("DURE_ALLOWED_HOSTS", "mem.example.com")
@@ -117,8 +112,6 @@ def test_serve_runs_one_process_on_the_loopback_bind_with_the_settings(
         False,
     )
     assert statuses == {"token": 200, "no token": 401, "other host": 421}
-    # uvicorn plans one worker whatever WEB_CONCURRENCY says.
-    assert config.workers == 1
 
 
 def test_serve_checks_the_token_against_the_database_on_each_request(

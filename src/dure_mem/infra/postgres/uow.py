@@ -192,7 +192,7 @@ class PgStore:
             try:
                 yield PgUnitOfWork(session, admission)
             except BaseException:
-                await session.abort()
+                session.abort()
                 raise
             await session.commit()
 
@@ -206,6 +206,7 @@ class PgStore:
                     await begin(conn, mode)
                 except ConnectionLostError as e:
                     if e.retryable and attempt < _START_ATTEMPTS:
+                        logger.warning("a transaction start lost its connection (attempt %d); retrying", attempt)
                         continue
                     raise
                 yield conn
