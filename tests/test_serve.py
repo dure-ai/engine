@@ -15,7 +15,6 @@ import psycopg
 import pytest
 import uvicorn
 from fastapi import FastAPI
-from psycopg_pool import PoolTimeout
 
 from dure_mem.adapters import cli
 from dure_mem.adapters.mcp import server
@@ -181,18 +180,11 @@ def test_serve_stops_with_exit_3_when_the_database_cannot_be_reached(
     assert fake_uvicorn.configs == []
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [psycopg.OperationalError("server closed the connection: host secret-detail"), PoolTimeout("no connection")],
-    ids=["driver", "pool-timeout"],
-)
 def test_serve_stops_with_exit_3_when_the_role_check_cannot_run(
-    fresh_db: DbUnderTest,
-    env: pytest.MonkeyPatch,
-    fake_uvicorn: FakeUvicorn,
-    capsys: pytest.CaptureFixture[str],
-    failure: psycopg.Error,
+    fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    failure = psycopg.OperationalError("server closed the connection: host secret-detail")
+
     def fail(conn: object) -> None:
         raise failure
 
@@ -234,7 +226,7 @@ def test_serve_has_no_option_to_start_more_processes(capsys: pytest.CaptureFixtu
 def test_serve_stops_with_exit_3_when_the_store_pool_cannot_open(
     fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # The sync pool and the role check pass; the store's own pool, opened on the serving loop, does not.
+    # The role check passes on its own connection; the store's pool, opened on the serving loop, does not.
     async def unreachable(url: str, settings: PoolSettings, *, open_wait_s: float | None = None) -> object:
         raise DbConnectError("cannot connect to dure_app@db.example: no connection within 5.0 s")
 

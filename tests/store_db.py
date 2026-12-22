@@ -21,7 +21,6 @@ from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.domain.tokens import Role
 from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool, open_pool
-from dure_mem.infra.postgres.sync_pool import SyncPool, open_sync_pool
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.store import WriteCommitted
 from tests.db import DbUnderTest
@@ -164,12 +163,6 @@ async def open_test_pool(app_url: str, settings: PoolSettings) -> AsyncPool:
     """
     open_wait_s = max(settings.checkout_timeout_s, PoolSettings().checkout_timeout_s)
     return await open_pool(app_url, settings, open_wait_s=open_wait_s)
-
-
-def open_test_sync_pool(app_url: str, settings: PoolSettings) -> SyncPool:
-    """open_test_pool for the sync pool that the startup role check uses."""
-    open_wait_s = max(settings.checkout_timeout_s, PoolSettings().checkout_timeout_s)
-    return open_sync_pool(app_url, settings, open_wait_s=open_wait_s)
 
 
 @asynccontextmanager

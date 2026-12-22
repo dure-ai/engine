@@ -24,7 +24,7 @@ REGISTRY: tuple[Entry, ...] = (
             {
                 "infra/postgres/connection.py",
                 "infra/postgres/pool.py",
-                "infra/postgres/sync_pool.py",
+                "infra/postgres/role_check.py",
                 "adapters/cli.py",
                 "adapters/mcp/server.py",
                 "infra/upstage/embedder.py",
@@ -50,11 +50,11 @@ REGISTRY: tuple[Entry, ...] = (
         allows=frozenset({"raw_sql"}),
         reason=(
             "Opens a direct connection for the paths that run before or outside a request: applying migrations,"
-            " the startup role check and the operator commands. It runs no query itself and keeps the"
-            " password out of errors."
+            " the startup role check and the operator commands. It keeps the password out of errors. The only"
+            " statements it runs itself set the pool's server timeouts on the role check's connection."
         ),
-        allowed_callers=frozenset({"adapters/cli.py"}),
-        tests=("tests/test_db_connect.py",),
+        allowed_callers=frozenset({"adapters/cli.py", "infra/postgres/role_check.py"}),
+        tests=("tests/test_db_connect.py", "tests/test_db_role.py"),
     ),
     Entry(
         path="infra/postgres/operator_registry.py",
@@ -87,21 +87,6 @@ REGISTRY: tuple[Entry, ...] = (
         ),
         allowed_callers=frozenset(),
         tests=("tests/test_usage_ledger.py",),
-    ),
-    Entry(
-        path="infra/postgres/sync_pool.py",
-        allows=frozenset({"raw_sql"}),
-        reason=(
-            "Temporary: the sync pool of the app role, for the startup role check. Removed by #122. It sets the same server settings on each connection as the store's pool and"
-            " runs no other statement. The lint rule in src/ruff.toml keeps it to these callers."
-        ),
-        allowed_callers=frozenset(
-            {
-                "adapters/mcp/server.py",
-                "infra/postgres/role_check.py",
-            }
-        ),
-        tests=("tests/test_pool.py", "tests/test_serve.py"),
     ),
     Entry(
         path="infra/postgres/migrate.py",

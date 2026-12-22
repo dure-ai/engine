@@ -3,7 +3,6 @@
 import asyncio
 import logging
 import math
-import threading
 import time
 import traceback
 from collections.abc import Callable
@@ -14,15 +13,14 @@ import psycopg
 import pytest
 from psycopg import conninfo
 from psycopg.pq import TransactionStatus
-from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolTimeout
+from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from dure_mem.config import DbSettings, DbUrl, OperatorSettings, PoolSettings
 from dure_mem.errors import DbConnectError, LockTimeoutError, StoreUnavailableError
 from dure_mem.infra.postgres import pool as pool_module
 from dure_mem.infra.postgres.pool import close_pool, open_pool
-from dure_mem.infra.postgres.sync_pool import open_sync_pool
 from tests.db import DbUnderTest
-from tests.store_db import Seeded, caller, open_store, open_test_pool, open_test_sync_pool, pointer_locked
+from tests.store_db import Seeded, caller, open_store, open_test_pool, pointer_locked
 
 SECRET = "s3cret-Pa55word-xyz"
 # Nothing listens on port 1, so every connection attempt is refused and the open waits until it gives up.
@@ -347,36 +345,6 @@ async def test_open_pool_refuses_an_open_wait_that_is_not_a_finite_number_above_
         _ = await open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=0.2), open_wait_s=open_wait_s)
 
 
-def _threads_started_since(before: set[threading.Thread]) -> list[str]:
-    return [thread.name for thread in threading.enumerate() if thread not in before]
-
-
-def test_a_sync_open_past_the_platform_wait_limit_leaves_no_pool_thread_running() -> None:
-    # threading's waits refuse a timeout above TIMEOUT_MAX with OverflowError, so the open fails with that.
-    before = set(threading.enumerate())
-    with pytest.raises(OverflowError) as caught:
-        _ = open_sync_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=threading.TIMEOUT_MAX + 1))
-
-    # caught keeps the traceback, and with it the pool, so a pool left open would still run its threads here.
-    assert caught.value.__traceback__ is not None
-    assert _threads_started_since(before) == []
-
-
-def test_an_interrupted_sync_open_leaves_no_pool_thread_running(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The open starts the pool's threads and then waits, so an interrupt raised by the wait, as Ctrl-C would
-    # raise it, finds them running. Raising it from the wait leaves the process's signal handlers and timers alone.
-    def interrupted_wait(_pool: object, timeout: float = 30.0) -> None:
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(ConnectionPool, "wait", interrupted_wait)
-    before = set(threading.enumerate())
-    with pytest.raises(KeyboardInterrupt) as caught:
-        _ = open_sync_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=5.0))
-
-    assert caught.value.__traceback__ is not None
-    assert _threads_started_since(before) == []
-
-
 # An open of the async pool that fails or is cancelled closes the pool before the error leaves: no pool task, and so
 # no connection attempt, is left running.
 
@@ -462,24 +430,6 @@ async def test_the_async_pool_configures_a_connection_outside_a_transaction(
     assert statuses == [TransactionStatus.IDLE] * 4
 
 
-def test_the_sync_pool_configures_a_connection_outside_a_transaction(
-    fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    statuses: list[TransactionStatus] = []
-    record = _status_at_each_set_config(statuses)
-    real_execute = psycopg.Connection.execute
-
-    def recording(self: psycopg.Connection[object], query: object, *args: object, **kwargs: object) -> object:
-        _ = record(self, query)
-        return real_execute(self, query, *args, **kwargs)  # pyright: ignore[reportArgumentType, reportCallIssue, reportUnknownVariableType]
-
-    monkeypatch.setattr(psycopg.Connection, "execute", recording)
-    with open_test_sync_pool(fresh_db.app_url, PoolSettings(min_size=1, max_size=1)):
-        pass
-
-    assert statuses == [TransactionStatus.IDLE] * 4
-
-
 # A server that cannot tell that a client has gone (the Windows build) refuses any client_connection_check_interval
 # but 0. A value outside the setting's range is refused the same way (InvalidParameterValue), so it stands in here.
 _REFUSED = "the database server refuses client_connection_check_interval"
@@ -497,21 +447,6 @@ async def test_the_async_pool_opens_without_the_client_check_when_the_server_ref
             values = [await (await conn.execute(_SETTINGS_QUERY)).fetchone() for conn in (first, second)]
     finally:
         await close_pool(pool)
-
-    assert values == [("5s", "0"), ("5s", "0")]
-    assert caplog.text.count(_REFUSED) == 1
-
-
-def test_the_sync_pool_opens_without_the_client_check_when_the_server_refuses_it(
-    fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    monkeypatch.setattr(pool_module, "CLIENT_CHECK_S", -1.0)
-    with (
-        open_test_sync_pool(fresh_db.app_url, PoolSettings(min_size=2, max_size=2)) as pool,
-        pool.connection() as first,
-        pool.connection() as second,
-    ):
-        values = [conn.execute(_SETTINGS_QUERY).fetchone() for conn in (first, second)]
 
     assert values == [("5s", "0"), ("5s", "0")]
     assert caplog.text.count(_REFUSED) == 1

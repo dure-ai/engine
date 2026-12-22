@@ -1,5 +1,7 @@
 """Migration 001, the dure_app grants and verify_db_role."""
 
+import socket
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, nullcontext
@@ -11,8 +13,10 @@ import pytest
 from psycopg import errors, sql
 from psycopg.abc import Query
 
-from dure_mem.errors import DbRoleError
+from dure_mem.config import PoolSettings
+from dure_mem.errors import DbConnectError, DbRoleError
 from dure_mem.infra.postgres import role_check
+from dure_mem.infra.postgres.connection import connect_bounded
 from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.migrate import apply_migrations
 from dure_mem.infra.postgres.role_check import verify_db_role
@@ -271,3 +275,38 @@ def test_db_role_error_keeps_its_own_copy_of_the_problems() -> None:
     problems.append("member of owner")
 
     assert err.problems == ("super",)
+
+
+# The role check's own connection: the pool's limits, so neither the connect nor a statement can hang.
+
+
+def test_the_role_check_connection_has_the_pools_server_timeouts(fresh_db: DbUnderTest) -> None:
+    settings = PoolSettings(lock_timeout_s=1.5, statement_timeout_s=7.0, idle_in_transaction_timeout_s=9.0)
+    with connect_bounded(fresh_db.app_url, settings) as conn:
+        rows = conn.execute(
+            "SELECT current_setting('lock_timeout'), current_setting('statement_timeout'),"
+            " current_setting('idle_in_transaction_session_timeout'), current_setting('client_connection_check_interval')"
+        ).fetchall()
+    assert rows == [("1500ms", "7s", "9s", "1s")]
+
+
+def test_the_role_check_passes_for_dure_app_on_its_own_connection(fresh_db: DbUnderTest) -> None:
+    role_check.check_app_role(fresh_db.app_url, PoolSettings())
+
+
+@pytest.fixture
+def silent_server() -> Iterator[int]:
+    """A port that accepts TCP connections and never answers, like a database host that hangs."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        yield listener.getsockname()[1]
+
+
+def test_a_database_that_never_answers_fails_the_role_check_within_the_connect_timeout(silent_server: int) -> None:
+    url = f"postgresql://dure_app:s3cret-pw@127.0.0.1:{silent_server}/dure"
+    started = time.monotonic()
+    with pytest.raises(DbConnectError) as caught:
+        role_check.check_app_role(url, PoolSettings(checkout_timeout_s=2.0))
+    assert time.monotonic() - started < 2.0 + 2.0
+    assert "s3cret-pw" not in str(caught.value)

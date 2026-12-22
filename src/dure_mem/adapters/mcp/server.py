@@ -26,8 +26,7 @@ from dure_mem.config import APP_URL_ENV, DbSettings, PoolSettings, ServerSetting
 from dure_mem.errors import DbConnectError, DbRoleError
 from dure_mem.infra.postgres.entry_audit import pg_entry_audit
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool, open_pool
-from dure_mem.infra.postgres.role_check import verify_pool_role
-from dure_mem.infra.postgres.sync_pool import open_sync_pool  # noqa: TID251 - Temporary: see main. Removed by #122.
+from dure_mem.infra.postgres.role_check import check_app_role
 from dure_mem.infra.postgres.token_store import pg_token_lookup
 from dure_mem.infra.postgres.uow import PgStore
 
@@ -129,30 +128,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as e:
         print(f"dure-serve: {e}", file=sys.stderr)
         return EXIT_SETUP
-    # Temporary: two pools. The startup role check runs on this sync pool, the store and the token lookup on the async
-    # pool _serve opens, so the process may hold up to twice max_size connections. Removed by #122.
+    # Before the event loop, on one connection of its own: the pool opens only for a role that passed.
     try:
-        sync_pool = open_sync_pool(db.app.text, pool_settings)
+        check_app_role(db.app.text, pool_settings)
+    except DbRoleError as e:
+        print(f"dure-serve: {e}", file=sys.stderr)
+        return EXIT_SETUP
     except DbConnectError as e:
         print(f"dure-serve: {e}", file=sys.stderr)
         return EXIT_DB_UNAVAILABLE
     try:
-        try:
-            verify_pool_role(sync_pool, db.app.redacted())
-        except DbRoleError as e:
-            print(f"dure-serve: {e}", file=sys.stderr)
-            return EXIT_SETUP
-        except DbConnectError as e:
-            print(f"dure-serve: {e}", file=sys.stderr)
-            return EXIT_DB_UNAVAILABLE
-        try:
-            return anyio.run(_serve, db.app.text, pool_settings, settings)
-        except KeyboardInterrupt:
-            # Ctrl-C. uvicorn stops gracefully and then hands the signal on, which ends the event loop's run with
-            # KeyboardInterrupt once _serve has closed the store's pool: the server stopped as asked.
-            return EXIT_STOPPED
-    finally:
-        sync_pool.close()
+        return anyio.run(_serve, db.app.text, pool_settings, settings)
+    except KeyboardInterrupt:
+        # Ctrl-C. uvicorn stops gracefully and then hands the signal on, which ends the event loop's run with
+        # KeyboardInterrupt once _serve has closed the store's pool: the server stopped as asked.
+        return EXIT_STOPPED
 
 
 async def _serve(url: str, pool_settings: PoolSettings, settings: ServerSettings) -> int:
@@ -177,7 +167,7 @@ async def _serve(url: str, pool_settings: PoolSettings, settings: ServerSettings
             proxy_headers=False,
             server_header=False,
             # Server.serve never reads workers, but without it uvicorn.Config parses WEB_CONCURRENCY, which some
-            # platforms set, with int(): an empty or non-numeric value would stop the server after its pools opened.
+            # platforms set, with int(): an empty or non-numeric value would stop the server after its pool opened.
             workers=1,
         )
         await uvicorn.Server(config).serve()

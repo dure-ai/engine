@@ -192,11 +192,8 @@ def test_an_import_outside_the_table_is_caught(tmp_path: Path, rel: str, text: s
     assert layer_violations(_plant(tmp_path, {rel: text})) == [expected]
 
 
-# The lint rule in src/ruff.toml: the sync psycopg pool blocks the event loop the store runs on.
-SYNC_POOL_IMPORTS = (
-    "from psycopg_pool import ConnectionPool\n",
-    "from dure_mem.infra.postgres.sync_pool import SyncPool\n",
-)
+# The lint rule in src/ruff.toml: the sync psycopg pool blocks the event loop everything on the pool runs on.
+SYNC_POOL_IMPORT = "from psycopg_pool import ConnectionPool\n"
 
 
 def _ruff_on(path: str, source: str) -> subprocess.CompletedProcess[str]:
@@ -211,15 +208,19 @@ def _ruff_on(path: str, source: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-@pytest.mark.parametrize("source", SYNC_POOL_IMPORTS, ids=["psycopg-pool", "sync-pool-module"])
-def test_the_sync_pool_is_refused_in_src(source: str) -> None:
-    result = _ruff_on("src/dure_mem/app/new_service.py", source)
+def test_the_sync_pool_is_refused_in_src() -> None:
+    result = _ruff_on("src/dure_mem/app/new_service.py", SYNC_POOL_IMPORT)
 
     assert "TID251" in result.stdout
 
 
-@pytest.mark.parametrize("source", SYNC_POOL_IMPORTS, ids=["psycopg-pool", "sync-pool-module"])
-def test_the_sync_pool_is_allowed_in_tests(source: str) -> None:
-    result = _ruff_on("tests/test_new.py", source)
+def test_the_sync_pool_is_allowed_in_tests() -> None:
+    result = _ruff_on("tests/test_new.py", SYNC_POOL_IMPORT)
 
     assert "TID251" not in result.stdout
+
+
+def test_no_module_in_src_is_excepted_from_the_sync_pool_rule() -> None:
+    excepted = [str(path.relative_to(SRC)) for path in SRC.rglob("*.py") if "TID251" in path.read_text(encoding="utf-8")]
+
+    assert excepted == []
