@@ -6,7 +6,7 @@ rules the operator commands apply, and other fields must be one of their Literal
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal, get_args
 
@@ -122,3 +122,26 @@ class KnowledgeRevision:
     scope: ScopeRef
     claim_text: str
     quote_text: str
+
+
+# The shortest key the engine accepts: HMAC-SHA256 gains nothing from a longer one, and a shorter one is weaker.
+MIN_HMAC_KEY_BYTES = 32
+
+
+@dataclass(frozen=True)
+class HmacKey:
+    """The key the engine hashes content and quotes with, and the id stored next to each digest so that a key can
+    be replaced while digests made under the old one are still told apart. The secret never appears in repr."""
+
+    key_id: str
+    secret: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        problems: list[str] = []
+        key_id = self.key_id
+        if not isinstance(key_id, str) or key_id.strip() == "":  # pyright: ignore[reportUnnecessaryIsInstance]
+            problems.append("key_id is blank")
+        secret = self.secret
+        if not isinstance(secret, bytes) or len(secret) < MIN_HMAC_KEY_BYTES:  # pyright: ignore[reportUnnecessaryIsInstance]
+            problems.append(f"secret must be at least {MIN_HMAC_KEY_BYTES} bytes")
+        _raise_if_any("HMAC key", problems)

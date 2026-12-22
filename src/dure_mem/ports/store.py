@@ -1,9 +1,10 @@
 """The store port: every query on knowledge runs in a unit of work bound to an authenticated caller. The ledger sink
 and the startup model check are the exceptions, each a registered module that reads no caller's rows."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal, Protocol
 
 from dure_mem.domain.models import (
@@ -12,7 +13,14 @@ from dure_mem.domain.models import (
     KnowledgeRevision,
     ScopeRef,
 )
+from dure_mem.errors import LlmFailureReason
 from dure_mem.ports.embedder import Vector
+
+# The raw_records.ingest_status values of a record that a new submission of the same text answers with, rather
+# than storing the text again. A discarded record is judged again when its text comes back, and a tombstoned one
+# refuses the text.
+LiveStatus = Literal["collected", "judging_pending", "judged"]
+
 
 # What a derived row can be made from: the input_type values of lineage_edges.
 LineageInputType = Literal["record", "claim", "change_set", "revision"]
@@ -47,6 +55,100 @@ class KnowledgeReader(Protocol):
 
     def get(self, revision_id: int, release_id: int) -> KnowledgeRevision | None:
         """None both when the revision does not exist and when the caller may not see it."""
+        ...
+
+
+@dataclass(frozen=True)
+class NewRecord:
+    """A record to store. text is the NFC form the quote offsets index; content_hmac is computed from it."""
+
+    scope: ScopeRef
+    author_principal_id: str
+    content_hmac: bytes
+    hmac_key_id: str
+    text: str
+    external_doc_id: str | None
+
+
+@dataclass(frozen=True)
+class LiveRecord:
+    """lease_expired: a collected record whose lease has run out, because its request stopped (a crash, or a database
+    error after the record committed) or is still running slowly; the next request for the same text takes it over.
+    no_change_reasons: what mark_judged stored for a record that ended with no candidate left."""
+
+    record_id: int
+    status: LiveStatus
+    last_error_code: str | None
+    lease_expired: bool
+    no_change_reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Lease:
+    """A request's hold on a collected record. until is both when the hold runs out and the hold's identity: every
+    lease is taken in its own transaction at its own now(), so a request whose lease was taken over no longer
+    matches the record and its writes change nothing. The time limit on a request does not stop its work, so this
+    is what keeps a late request from overwriting the one that took over."""
+
+    record_id: int
+    until: datetime
+
+
+class RecordWriter(Protocol):
+    """raw_records and record_blobs. A method that takes a scope refuses one the caller may not see with
+    StoreAccessError. take_over raises StoreError for a record the caller may not see; renew, mark_judging_pending and
+    mark_judged change nothing and answer None or False, as for a lease that is no longer held."""
+
+    def lock_content(self, scope: ScopeRef, content_hmac: bytes) -> None:
+        """Take the transaction-scoped advisory lock for this text in this scope, so that two requests carrying the
+        same text check for each other and store one record. A wait longer than lock_timeout raises
+        LockTimeoutError."""
+        ...
+
+    def is_tombstoned(self, scope: ScopeRef, content_hmac: bytes) -> bool: ...
+
+    def find_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
+        """The oldest record of this text in this scope that is neither discarded nor tombstoned."""
+        ...
+
+    def lock_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
+        """find_live, holding the record's row lock until the transaction ends, for a write transaction that decides
+        on it. A request still working on the record cannot change its state between this read and the decision:
+        its write waits, and then finds the lease taken over. Read-only transactions use find_live."""
+        ...
+
+    def add(self, record: NewRecord) -> Lease:
+        """Store the metadata in raw_records and the text in record_blobs, as source_kind mcp_record and status
+        collected, leased to this request."""
+        ...
+
+    def take_over(self, record_id: int) -> Lease:
+        """Lease a collected record whose lease has expired to this request. Raises StoreError when the record is
+        not collected, its lease is still held, or the caller may not see it."""
+        ...
+
+    def renew(self, lease: Lease) -> Lease | None:
+        """A fresh lease on the same record, or None when the lease is no longer held: another request took the
+        record over, or it is no longer collected. Taken before judging starts, so that only the holder judges."""
+        ...
+
+    def mark_judging_pending(self, lease: Lease, reason: LlmFailureReason) -> bool:
+        """A leased record whose LLM call failed. Every reason but invalid_response is due for a retry in a minute;
+        invalid_response gives the same answer again, so it waits for an admin. False, changing nothing, when the
+        lease is no longer held."""
+        ...
+
+    def mark_judged(self, lease: Lease, *, no_change_reasons: Sequence[str] = ()) -> bool:
+        """A leased record whose judging has ended. no_change_reasons are the gate's drop reasons of a record that
+        ended with no candidate left, kept so that the same text sent again gets the same answer. False, changing
+        nothing, when the lease is no longer held."""
+        ...
+
+
+class SuppressionReader(Protocol):
+    def suppressed_quotes(self, scope: ScopeRef, quote_hmacs: Collection[bytes]) -> frozenset[bytes]:
+        """Those of quote_hmacs that suppressed_hmacs holds for this scope. Refuses a scope the caller may not see
+        with StoreAccessError."""
         ...
 
 
@@ -119,6 +221,12 @@ class UnitOfWork(Protocol):
 
     @property
     def knowledge(self) -> KnowledgeReader: ...
+
+    @property
+    def records(self) -> RecordWriter: ...
+
+    @property
+    def suppressions(self) -> SuppressionReader: ...
 
     @property
     def embed_cache(self) -> EmbedCache: ...

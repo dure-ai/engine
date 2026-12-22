@@ -18,9 +18,11 @@ from dure_mem.infra.postgres.repos import (
     PgAuditLog,
     PgEmbedCache,
     PgKnowledge,
+    PgRecords,
     PgReleases,
     PgRevisionIndex,
     PgRevisionSearch,
+    PgSuppressions,
 )
 from dure_mem.infra.postgres.session import Session, store_error
 from dure_mem.ports.store import WriteCommitted
@@ -45,6 +47,8 @@ class PgUnitOfWork:
         self._releases: PgReleases = PgReleases(session)
         self._knowledge: PgKnowledge = PgKnowledge(session)
         self._audit: PgAuditLog = PgAuditLog(session)
+        self._records: PgRecords = PgRecords(session)
+        self._suppressions: PgSuppressions = PgSuppressions(session)
         self._embed_cache: PgEmbedCache = PgEmbedCache(session)
         self._revision_index: PgRevisionIndex = PgRevisionIndex(session)
         self._revision_search: PgRevisionSearch = PgRevisionSearch(session)
@@ -72,6 +76,14 @@ class PgUnitOfWork:
     @property
     def audit(self) -> PgAuditLog:
         return self._audit
+
+    @property
+    def records(self) -> PgRecords:
+        return self._records
+
+    @property
+    def suppressions(self) -> PgSuppressions:
+        return self._suppressions
 
     @property
     def embed_cache(self) -> PgEmbedCache:
@@ -211,7 +223,10 @@ class PgStore:
     def _connection(self, writing: bool) -> Generator[Connection]:
         """A pooled connection with its transaction started. It goes back to the pool when the block ends,
         however it ends, including while the transaction is starting."""
-        mode = "SET TRANSACTION READ WRITE" if writing else "SET TRANSACTION READ ONLY"
+        # A write runs in READ COMMITTED whatever the server's default. Under REPEATABLE READ the snapshot is taken by
+        # the first statement, before any lock wait, so a write that waited for a lock (the content lock of
+        # memory_record, the release pointer) would not see what the lock's previous holder committed.
+        mode = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE" if writing else "SET TRANSACTION READ ONLY"
         for attempt in range(1, _START_ATTEMPTS + 1):
             conn = self._checkout()
             try:

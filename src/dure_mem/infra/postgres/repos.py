@@ -1,7 +1,9 @@
 """Repositories. Every read applies the caller's scope filter and takes the request's pinned release id, both
 as bind parameters. Every write names the caller's own org and principal, taken from the session."""
 
-from collections.abc import Mapping, Sequence
+import json
+from collections.abc import Collection, Mapping, Sequence
+from datetime import datetime
 from typing import get_args
 
 from psycopg import sql
@@ -14,6 +16,7 @@ from dure_mem.errors import (
     ErrorCode,
     IndexInputMissingError,
     IndexReason,
+    LlmFailureReason,
     RevisionNotIndexableError,
     StoreAccessError,
     StoreError,
@@ -21,7 +24,7 @@ from dure_mem.errors import (
 from dure_mem.infra.postgres.session import Query, Row, Session
 from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRejection
 from dure_mem.ports.embedder import EMBEDDING_DIM, Vector
-from dure_mem.ports.store import LineageInput, LineageInputType, Neighbour
+from dure_mem.ports.store import Lease, LineageInput, LineageInputType, LiveRecord, Neighbour, NewRecord
 
 # The SQL form of domain.access.can_see_scope. It is written apart from that function on purpose:
 # tests/test_access_contract.py compares the two for every caller and scope.
@@ -372,3 +375,185 @@ class PgRevisionSearch:
                 query, {**params, "release_id": release_id, "model": model, "query": literal, "k": k}
             )
             return [Neighbour(row["revision_id"], row["distance"]) for row in rows]
+
+
+def _require_visible(session: Session, scope: ScopeRef) -> None:
+    """Refuse a scope the caller may not see. Writes are never widened by admin review."""
+    if not can_see_scope(session.caller, scope):
+        raise StoreAccessError("the scope is not one the caller may see")
+
+
+_SAME_SCOPE = sql.SQL("org_id = %(org)s AND scope_type = %(scope_type)s AND owner_id = %(owner)s")
+_SAME_CONTENT = sql.SQL("{} AND content_hmac = %(content_hmac)s").format(_SAME_SCOPE)
+
+# hashtextextended maps the key to the bigint the lock takes. Two keys that collide only wait for each other.
+_LOCK_CONTENT = sql.SQL("SELECT pg_advisory_xact_lock(hashtextextended(%(key)s, 0)) IS NULL AS locked")
+
+
+def _content_lock_key(scope: ScopeRef, content_hmac: bytes) -> str:
+    # A JSON array cannot be read two ways, whatever characters the ids hold. The first item keeps these keys apart
+    # from any other advisory lock the engine takes.
+    return json.dumps(["raw_records.content", scope.org_id, scope.scope_type, scope.owner_id, content_hmac.hex()])
+
+
+# While a request works on a collected record, next_retry_at holds the end of its lease. Nothing ends a request's
+# work when its lease runs out: the request time limit ends only the caller's wait, and a sync tool runs on to its
+# end. So a record whose lease has run out was left by a request that either stopped or is still running slowly, and
+# the next request for the same text takes it over. Every state write compares the lease, so after a takeover the
+# slow request writes nothing; the length only sets how long an abandoned record waits for that next request.
+_LEASE_END = sql.SQL("now() + interval '10 minutes'")
+
+# A failure other than invalid_response is retried by the judging retry job; the first try is due a minute later.
+_FIRST_RETRY = sql.SQL("now() + interval '1 minute'")
+
+
+def _strings(value: object) -> tuple[str, ...]:
+    """A JSON array of strings as a tuple; anything else, such as a missing key, as no strings."""
+    if not isinstance(value, list):
+        return ()
+    items: list[object] = value  # pyright: ignore[reportUnknownVariableType]
+    return tuple(item for item in items if isinstance(item, str))
+
+
+class PgRecords:
+    """raw_records and record_blobs for records sent through memory_record."""
+
+    def __init__(self, session: Session) -> None:
+        self._session: Session = session
+
+    def lock_content(self, scope: ScopeRef, content_hmac: bytes) -> None:
+        with self._session.guarded():
+            _require_visible(self._session, scope)
+            _ = self._session.fetch(_LOCK_CONTENT, {"key": _content_lock_key(scope, content_hmac)})
+
+    def is_tombstoned(self, scope: ScopeRef, content_hmac: bytes) -> bool:
+        with self._session.guarded():
+            _require_visible(self._session, scope)
+            query = sql.SQL(
+                "SELECT EXISTS (SELECT 1 FROM raw_records WHERE {} AND ingest_status = 'tombstoned') AS hit"
+            ).format(_SAME_CONTENT)
+            rows = self._session.fetch(query, {**_scope_params(scope), "content_hmac": content_hmac})
+            return bool(rows[0]["hit"])
+
+    def find_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
+        return self._live(scope, content_hmac, locking=False)
+
+    def lock_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
+        return self._live(scope, content_hmac, locking=True)
+
+    def _live(self, scope: ScopeRef, content_hmac: bytes, *, locking: bool) -> LiveRecord | None:
+        with self._session.guarded():
+            _require_visible(self._session, scope)
+            query = sql.SQL(
+                "SELECT record_id, ingest_status, last_error_code,"
+                + " (ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())) AS expired,"
+                + " provenance -> 'no_change_reasons' AS no_change_reasons"
+                + " FROM raw_records WHERE {scope}"
+                + " AND ingest_status IN ('collected', 'judging_pending', 'judged') ORDER BY record_id LIMIT 1{lock}"
+            ).format(scope=_SAME_CONTENT, lock=sql.SQL(" FOR NO KEY UPDATE" if locking else ""))
+            match self._session.fetch(query, {**_scope_params(scope), "content_hmac": content_hmac}):
+                case [row]:
+                    reasons: object = row["no_change_reasons"]
+                    return LiveRecord(
+                        row["record_id"],
+                        row["ingest_status"],
+                        row["last_error_code"],
+                        lease_expired=row["expired"],
+                        no_change_reasons=_strings(reasons),
+                    )
+                case _:
+                    return None
+
+    def add(self, record: NewRecord) -> Lease:
+        with self._session.guarded():
+            _require_visible(self._session, record.scope)
+            if record.author_principal_id != self._session.caller.principal_id:
+                raise StoreAccessError("a record's author is the caller who sends it")
+            params = {
+                **_scope_params(record.scope),
+                "author": record.author_principal_id,
+                "content_hmac": record.content_hmac,
+                "key_id": record.hmac_key_id,
+                "external_doc_id": record.external_doc_id,
+            }
+            rows = self._session.fetch(
+                sql.SQL(
+                    "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, external_doc_id,"
+                    + " author_principal_id, content_hmac, hmac_key_id, next_retry_at)"
+                    + " VALUES (%(org)s, %(scope_type)s, %(owner)s, 'mcp_record', %(external_doc_id)s,"
+                    + " %(author)s, %(content_hmac)s, %(key_id)s, {lease}) RETURNING record_id, next_retry_at"
+                ).format(lease=_LEASE_END),
+                params,
+            )
+            record_id: int = rows[0]["record_id"]
+            until: datetime = rows[0]["next_retry_at"]
+            _ = self._session.fetch(
+                sql.SQL(
+                    "INSERT INTO record_blobs (record_id, org_id, scope_type, owner_id, raw_text)"
+                    + " VALUES (%(record_id)s, %(org)s, %(scope_type)s, %(owner)s, %(text)s)"
+                ),
+                {**_scope_params(record.scope), "record_id": record_id, "text": record.text},
+            )
+            return Lease(record_id, until)
+
+    def take_over(self, record_id: int) -> Lease:
+        with self._session.guarded():
+            scope, params = _scope_filter(self._session)
+            query = sql.SQL(
+                "UPDATE raw_records SET next_retry_at = {lease} WHERE record_id = %(record_id)s AND {scope}"
+                + " AND ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())"
+                + " RETURNING next_retry_at"
+            ).format(lease=_LEASE_END, scope=scope)
+            match self._session.fetch(query, {**params, "record_id": record_id}):
+                case [row]:
+                    return Lease(record_id, row["next_retry_at"])
+                case _:
+                    raise StoreError("no collected record with an expired lease and this id is visible to the caller")
+
+    def renew(self, lease: Lease) -> Lease | None:
+        rows = self._update_leased(lease, sql.SQL("next_retry_at = {}").format(_LEASE_END), {})
+        return Lease(lease.record_id, rows[0]["next_retry_at"]) if rows else None
+
+    def mark_judging_pending(self, lease: Lease, reason: LlmFailureReason) -> bool:
+        retry_at = sql.SQL("NULL") if reason == "invalid_response" else _FIRST_RETRY
+        assignments = sql.SQL(
+            "ingest_status = 'judging_pending', last_error_code = %(reason)s, next_retry_at = {}"
+        ).format(retry_at)
+        return bool(self._update_leased(lease, assignments, {"reason": reason}))
+
+    def mark_judged(self, lease: Lease, *, no_change_reasons: Sequence[str] = ()) -> bool:
+        assignments = sql.SQL(
+            "ingest_status = 'judged', next_retry_at = NULL,"
+            + " provenance = provenance || jsonb_build_object('no_change_reasons', %(reasons)s::jsonb)"
+        )
+        return bool(self._update_leased(lease, assignments, {"reasons": json.dumps(list(no_change_reasons))}))
+
+    def _update_leased(self, lease: Lease, assignments: Query, extra: dict[str, object]) -> list[Row]:
+        """Update the record only while lease is the one it holds. An expired lease that nobody has taken over
+        still matches: its request may finish, as long as no other request has started on the record."""
+        with self._session.guarded():
+            scope, params = _scope_filter(self._session)
+            query = sql.SQL(
+                "UPDATE raw_records SET {assignments} WHERE record_id = %(record_id)s AND {scope}"
+                + " AND ingest_status = 'collected' AND next_retry_at = %(until)s RETURNING next_retry_at"
+            ).format(assignments=assignments, scope=scope)
+            return self._session.fetch(query, {**params, **extra, "record_id": lease.record_id, "until": lease.until})
+
+
+class PgSuppressions:
+    """suppressed_hmacs, read by quote."""
+
+    def __init__(self, session: Session) -> None:
+        self._session: Session = session
+
+    def suppressed_quotes(self, scope: ScopeRef, quote_hmacs: Collection[bytes]) -> frozenset[bytes]:
+        with self._session.guarded():
+            _require_visible(self._session, scope)
+            wanted = list(quote_hmacs)
+            if not wanted:
+                return frozenset()
+            query = sql.SQL(
+                "SELECT quote_norm_hmac FROM suppressed_hmacs WHERE {} AND quote_norm_hmac = ANY(%(hmacs)s)"
+            ).format(_SAME_SCOPE)
+            rows = self._session.fetch(query, {**_scope_params(scope), "hmacs": wanted})
+            return frozenset(bytes(row["quote_norm_hmac"]) for row in rows)
