@@ -1,6 +1,13 @@
 """dure-serve: it builds the app on Postgres with the settings from the environment, hands uvicorn the app object
 (so one process) on the loopback bind, and stops before serving when a setting or the database role is wrong."""
 
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
@@ -236,3 +243,46 @@ def test_serve_stops_with_exit_3_when_the_store_pool_cannot_open(
     assert server.main([]) == 3
     assert "cannot connect to dure_app@db.example" in capsys.readouterr().err
     assert fake_uvicorn.configs == []
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: int = probe.getsockname()[1]
+        return port
+
+
+def _wait_until_healthy(port: int, proc: subprocess.Popen[str]) -> None:
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        assert proc.poll() is None, proc.communicate()[1]
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1) as response:
+                if response.status == 200:
+                    return
+        except OSError:
+            time.sleep(0.1)
+    pytest.fail("dure-serve did not answer /healthz")
+
+
+def test_ctrl_c_stops_dure_serve_with_status_0_after_closing_its_pools(fresh_db: DbUnderTest) -> None:
+    port = _free_port()
+    env = {name: value for name, value in os.environ.items() if not name.startswith("DURE_")}
+    env |= {"DURE_DB_URL": fresh_db.app_url, "DURE_PORT": str(port)}
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import sys; from dure_mem.adapters.mcp.server import main; sys.exit(main())"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _wait_until_healthy(port, proc)
+        proc.send_signal(signal.SIGINT)
+        _, err = proc.communicate(timeout=20)
+    finally:
+        proc.kill()
+
+    assert proc.returncode == 0, err
+    assert "Traceback" not in err
+    assert "the store's connection pool is closed" in err
