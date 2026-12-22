@@ -3,7 +3,6 @@
 import errno
 import hmac
 import http.client
-import http.server
 import io
 import json
 import logging
@@ -29,8 +28,9 @@ from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.upstage import llm_client, pricing, transport
 from dure_mem.infra.upstage.fake import FakeLlm
-from dure_mem.infra.upstage.llm_client import ModelIdWarnings, SolarLlm
-from dure_mem.infra.upstage.pricing import PriceBand
+from dure_mem.infra.upstage.llm_client import SolarLlm
+from dure_mem.infra.upstage.model_ids import ModelIdWarnings
+from dure_mem.infra.upstage.pricing import CHAT_MAX_REPORTED_TOKENS, PriceBand
 from dure_mem.infra.upstage.slots import CallSlots
 from dure_mem.infra.upstage.transport import HttpResponse, Transport, urllib_transport
 from dure_mem.ports.ledger import LedgerRow
@@ -44,6 +44,7 @@ from dure_mem.ports.llm import (
     RationaleCode,
     Verdict,
 )
+from tests.redirect_servers import RedirectServers, serving_redirects
 from tests.untyped import JsonObject, json_list, json_object
 
 SCOPE = ScopeRef("org-1", "team", "team-a")
@@ -449,10 +450,10 @@ def test_budget_blocks_before_sending():
 
 
 def test_budget_counts_what_was_already_spent():
-    # The first call reports 10M input tokens: 10M * 0.01 / 1M = 0.1 USD. Every call's estimate is at least
-    # 1000 output tokens * 0.04 / 1M = 4e-5 USD, so a second call cannot fit in 0.10003.
-    script = Script(ok(judge(), usage={"prompt_tokens": 10_000_000, "completion_tokens": 0}), ok(judge()))
-    llm, _, _ = client(script, budget=0.10003, max_tokens=1000)
+    # The first call reports 1M input tokens: 1M * 0.01 / 1M = 0.01 USD. Every call's estimate is at least
+    # 1000 output tokens * 0.04 / 1M = 4e-5 USD, so a second call cannot fit in 0.01003.
+    script = Script(ok(judge(), usage={"prompt_tokens": 1_000_000, "completion_tokens": 0}), ok(judge()))
+    llm, _, _ = client(script, budget=0.01003, max_tokens=1000)
     llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     with pytest.raises(LlmUnavailableError) as e:
         llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
@@ -610,12 +611,15 @@ def test_http_and_network_errors_are_llm_errors(failure: HttpResponse | Exceptio
     assert e.value.reason == "llm_error"
 
 
-def test_a_non_200_body_is_logged_but_not_put_in_the_error(caplog: pytest.LogCaptureFixture):
-    llm, _, _ = client(Script(HttpResponse(401, {}, b'{"error": "invalid api key"}')))
+def test_a_non_200_body_is_neither_logged_nor_put_in_the_error(caplog: pytest.LogCaptureFixture):
+    """A 400 can quote the input, and a log line is out of reach of a targeted delete, so only the length is logged."""
+    body = b'{"error": "input rejected: private note"}'
+    llm, _, _ = client(Script(HttpResponse(400, {}, body)))
     with caplog.at_level(logging.WARNING), pytest.raises(LlmUnavailableError) as e:
         llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
-    assert "invalid api key" not in str(e.value)
-    assert any("invalid api key" in r.getMessage() for r in caplog.records)
+    assert "private note" not in str(e.value)
+    assert not any("private note" in r.getMessage() for r in caplog.records)
+    assert f"LLM HTTP 400 ({len(body)}-byte body)" in [r.getMessage() for r in caplog.records]
 
 
 @pytest.mark.parametrize(
@@ -730,6 +734,20 @@ def test_an_extract_call_is_recorded_as_extract():
     assert row.purpose == "extract"
 
 
+@pytest.mark.parametrize(
+    "details",
+    [{"cached_tokens": None}, {}, None],
+    ids=["cached-null", "cached-missing", "details-null"],
+)
+def test_a_usage_block_without_a_cached_count_is_taken_as_reported(details: object):
+    usage = {"prompt_tokens": 100, "completion_tokens": 20, "prompt_tokens_details": details}
+    llm, rows, _ = client(Script(ok(judge(), usage=usage)))
+    llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    (row,) = rows
+    assert (row.input_tokens, row.output_tokens, row.cached_tokens) == (100, 20, 0)
+    assert row.usd_is_estimate is False
+
+
 def test_missing_usage_is_estimated_and_marked():
     llm, rows, _ = client(Script(ok(judge(), usage=None)))
     llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
@@ -755,15 +773,31 @@ def test_missing_usage_counts_one_output_token_per_answer_character():
         {"prompt_tokens": -5_000_000, "completion_tokens": 200},
         {"prompt_tokens": True, "completion_tokens": 200},
         {"completion_tokens": 200},
+        {"prompt_tokens": CHAT_MAX_REPORTED_TOKENS + 1, "completion_tokens": 200},
+        {"prompt_tokens": 10**15, "completion_tokens": 200},
+        {"prompt_tokens": 10**400, "completion_tokens": 200},
+        {"prompt_tokens": 100, "completion_tokens": 2**31},
+        {"prompt_tokens": 100, "completion_tokens": 200, "prompt_tokens_details": {"cached_tokens": 10**15}},
     ],
-    ids=["not-a-dict", "not-a-number", "negative", "bool", "no-prompt-tokens"],
+    ids=[
+        "not-a-dict",
+        "not-a-number",
+        "negative",
+        "bool",
+        "no-prompt-tokens",
+        "past-the-ceiling",
+        "huge",
+        "past-float",
+        "completion-past-int4",
+        "cached-huge",
+    ],
 )
 def test_malformed_usage_is_estimated_and_marked(usage: object):
     llm, rows, _ = client(Script(ok(judge(), usage=usage)))
     llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     (row,) = rows
     assert row.usd_is_estimate is True
-    assert row.estimated_usd > 0
+    assert llm.spent_usd == row.estimated_usd > 0
 
 
 @pytest.mark.parametrize(
@@ -773,8 +807,9 @@ def test_malformed_usage_is_estimated_and_marked(usage: object):
         json.dumps({"choices": []}).encode(),
         json.dumps({"choices": [{"message": {"content": ["a"]}}]}).encode(),
         json.dumps({"choices": [{"message": {"content": 5}}]}).encode(),
+        b"[" * 200_000,
     ],
-    ids=["not-json", "no-choices", "content-list", "content-number"],
+    ids=["not-json", "no-choices", "content-list", "content-number", "too-deep"],
 )
 def test_a_malformed_200_is_an_invalid_response_and_still_recorded(body: bytes):
     llm, rows, _ = client(Script(HttpResponse(200, {}, body)))
@@ -1031,48 +1066,10 @@ def test_the_urllib_transport_closes_an_error_response(monkeypatch: pytest.Monke
 # Redirects, against local servers
 
 
-@dataclass
-class RedirectServers:
-    api_port: int
-    seen_elsewhere: list[str | None]
-
-
 @pytest.fixture(params=[301, 302, 303, 307, 308])
 def redirecting_api(request: pytest.FixtureRequest) -> Iterator[RedirectServers]:
-    code: int = request.param
-    seen: list[str | None] = []
-
-    class Elsewhere(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            seen.append(self.headers.get("Authorization"))
-            self.send_response(200)
-            self.end_headers()
-
-        do_POST = do_GET
-
-        @override
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    other = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
-
-    class Api(http.server.BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            self.send_response(code)
-            self.send_header("Location", f"http://127.0.0.1:{other.server_port}/v1/chat/completions")
-            self.end_headers()
-
-        @override
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    api = http.server.HTTPServer(("127.0.0.1", 0), Api)
-    for server in (other, api):
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield RedirectServers(api.server_port, seen)
-    for server in (other, api):
-        server.shutdown()
-        server.server_close()
+    with serving_redirects(request.param) as servers:
+        yield servers
 
 
 def test_redirect_is_not_followed_so_the_key_stays_on_base_url(redirecting_api: RedirectServers):
