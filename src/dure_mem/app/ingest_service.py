@@ -222,6 +222,20 @@ class Admitted:
         return self.lease.record_id
 
 
+@dataclass
+class LeaseHold:
+    """The leases one request may hold on its record, the newest first. A write that sets a lease (the claim, a
+    renewal) notes it inside its transaction, before the COMMIT, so a cancel that arrives during that COMMIT can
+    still end it: holding releases whichever of these the record holds, and a lease whose COMMIT did not go through
+    matches nothing, so the one held before it is released instead. Mutable on purpose: it carries what a
+    transaction set out of a block that a cancel leaves."""
+
+    leases: tuple[Lease, ...] = ()
+
+    def note(self, lease: Lease) -> None:
+        self.leases = (lease, *self.leases)
+
+
 # How long a cancelled request may spend ending its record's lease before the cancel goes on. The write's own commit
 # gets the store's bound, session.SETTLE_S, once the cancel has arrived, so a stalled database can hold the cancel for
 # up to about RELEASE_S + SETTLE_S, 10 s with the defaults, plus however long the pool's own lock is held.
@@ -256,50 +270,63 @@ class IngestService:
         """
         scope = await self._target(caller, scope_type)
         stored = _checked_text(text, external_doc_id)
-        claimed = await self._claim(
-            caller, NewRecord(scope, caller.principal_id, b"", self._key.key_id, stored, external_doc_id)
-        )
-        if isinstance(claimed, RecordOutcome):
-            return claimed
-        async with self.holding(caller, claimed):
-            return await self._extract_and_gate(caller, claimed, scope, stored)
+        new_record = NewRecord(scope, caller.principal_id, b"", self._key.key_id, stored, external_doc_id)
+        # The claim runs inside holding too: a cancel that arrives during its COMMIT still ends the lease it set.
+        async with self.holding(caller) as hold:
+            claimed = await self._claim(caller, new_record, hold)
+            if isinstance(claimed, RecordOutcome):
+                return claimed
+            return await self._extract_and_gate(caller, claimed, scope, stored, hold)
 
     @asynccontextmanager
-    async def holding(self, caller: CallerPrincipal, lease: Lease) -> AsyncGenerator[None]:
-        """The work this request does on a stored record while it holds lease: extracting and gating here, judging
-        in the tool. When the request is cancelled (the time limit, a client that went away), the record's lease ends
-        before the cancel goes on, and the record stays collected: the next request for the same text takes it over
-        at once, rather than once a lease nobody holds has run out. No LLM call is shielded; only that one write is.
-        Any other failure leaves the record collected until its lease runs out, and its id is logged."""
+    async def holding(self, caller: CallerPrincipal, lease: Lease | None = None) -> AsyncGenerator[LeaseHold]:
+        """The work this request does on a stored record while it holds a lease on it: claiming, extracting and gating
+        here, judging in the tool. The yielded LeaseHold starts with lease, and every write that sets a lease notes it
+        there. When the request is cancelled (the time limit, a client that went away), the lease the record holds
+        ends before the cancel goes on, also when the cancel arrived during the COMMIT that set it, and the record
+        stays collected: the next request for the same text takes it over at once, rather than once a lease nobody
+        holds has run out. No LLM call is shielded; only that one write is. Any other failure leaves the record
+        collected until its lease runs out, and its id is logged."""
+        hold = LeaseHold(() if lease is None else (lease,))
         try:
-            yield
+            yield hold
         except anyio.get_cancelled_exc_class():
-            await self._release(caller, lease)
+            await self._release(caller, hold.leases)
             raise
         except Exception as e:
-            # Only the class: the message, or that of an error it was raised from, can repeat the recorded text.
-            logger.error("%s failed on stored record %d: %s", TOOL, lease.record_id, type(e).__name__)
+            if hold.leases:
+                # Only the class: the message, or that of an error it was raised from, can repeat the recorded text.
+                logger.error("%s failed on stored record %d: %s", TOOL, hold.leases[0].record_id, type(e).__name__)
             raise
 
-    async def _release(self, caller: CallerPrincipal, lease: Lease) -> None:
-        """End the lease of a cancelled request's record. Never raises, so the cancel stays the error that leaves; when
-        the write fails or runs out of time, the record waits out its lease instead."""
+    async def _release(self, caller: CallerPrincipal, leases: Sequence[Lease]) -> None:
+        """End the lease a cancelled request's record holds, whichever of leases (newest first) that is: each release
+        compares the lease, so at most one matches, and one another request has taken over since matches none. Never
+        raises, so the cancel stays the error that leaves; when the write fails or runs out of time, the record waits
+        out its lease instead. With no lease, nothing was stored, or its COMMIT did not go through."""
+        if not leases:
+            return
+        record_id = leases[0].record_id
         held = False
         with anyio.move_on_after(RELEASE_S, shield=True) as bound:
             try:
                 async with self._store.write_tx(caller) as uow:
-                    held = await uow.records.release(lease)
+                    for lease in leases:
+                        held = await uow.records.release(lease)
+                        if held:
+                            break
             except Exception as e:  # noqa: BLE001 - the cancel must leave, whatever the write raised
-                logger.error("%s could not release cancelled record %d: %s", TOOL, lease.record_id, type(e).__name__)
+                logger.error("%s could not release cancelled record %d: %s", TOOL, record_id, type(e).__name__)
                 return
         if bound.cancelled_caught:
-            logger.warning("%s ran out of time releasing cancelled record %d", TOOL, lease.record_id)
+            logger.warning("%s ran out of time releasing cancelled record %d", TOOL, record_id)
         elif not held:
-            logger.info("%s left cancelled record %d to the request that took it over", TOOL, lease.record_id)
+            logger.info("%s left cancelled record %d to the request that took it over", TOOL, record_id)
 
-    async def _claim(self, caller: CallerPrincipal, record: NewRecord) -> Lease | RecordOutcome:
+    async def _claim(self, caller: CallerPrincipal, record: NewRecord, hold: LeaseHold) -> Lease | RecordOutcome:
         """Under the content lock: refuse a deleted text, answer for a text that a live record holds, and otherwise
-        lease a record to this request, a new one or one whose lease ran out."""
+        lease a record to this request, a new one or one whose lease ran out, noting the lease in hold before the
+        COMMIT."""
         record = replace(record, content_hmac=content_hmac(self._key.secret, record.text))
         async with self._store.write_tx(caller) as uow:
             await uow.records.lock_content(record.scope, record.content_hmac)
@@ -308,18 +335,18 @@ class IngestService:
                     "SUPPRESSED_CONTENT", "this text was deleted from this scope and cannot be recorded again"
                 )
             existing = await uow.records.lock_live(record.scope, record.content_hmac)
-            if existing is None:
-                return await uow.records.add(record)
-            if existing.lease_expired:
-                # The lease holder stopped or is too slow; this request carries on in its place.
-                return await uow.records.take_over(existing.record_id)
-            return _answer_for(existing)
+            if existing is not None and not existing.lease_expired:
+                return _answer_for(existing)
+            # A new record, or one whose lease holder stopped or is too slow: this request carries on in its place.
+            lease = await uow.records.add(record) if existing is None else await uow.records.take_over(existing.record_id)
+            hold.note(lease)
+            return lease
 
     async def _extract_and_gate(
-        self, caller: CallerPrincipal, lease: Lease, scope: ScopeRef, text: str
+        self, caller: CallerPrincipal, lease: Lease, scope: ScopeRef, text: str, hold: LeaseHold
     ) -> RecordOutcome | Admitted:
         """Every write here goes through lease, so a request that another took the record over from writes nothing
-        and does not go on to judging."""
+        and does not go on to judging. A renewal is noted in hold before its COMMIT."""
         record_id = lease.record_id
         try:
             drafts, unclaimed = await self._extract(text, scope, record_id)
@@ -338,6 +365,8 @@ class IngestService:
             if kept:
                 renewed = await uow.records.renew(lease)
                 held = renewed is not None
+                if renewed is not None:
+                    hold.note(renewed)
             else:
                 renewed = None
                 held = await uow.records.mark_judged(lease, no_change_reasons=reasons)

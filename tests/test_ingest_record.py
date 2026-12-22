@@ -7,7 +7,7 @@ import time
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
-from typing import override
+from typing import Literal, override
 
 import anyio
 import anyio.to_thread
@@ -16,7 +16,7 @@ import pytest
 from psycopg import sql
 
 from dure_mem.app import ingest_service
-from dure_mem.app.ingest_service import Admitted, IngestService, RecordOutcome
+from dure_mem.app.ingest_service import Admitted, IngestService, LeaseHold, RecordOutcome
 from dure_mem.config import PoolSettings
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac
@@ -1203,8 +1203,10 @@ async def test_a_cancel_right_after_the_claim_commits_still_ends_the_lease(
     real_claim = IngestService._claim  # pyright: ignore[reportPrivateUsage]
     scopes: list[anyio.CancelScope] = []
 
-    async def claim_then_cancel(self: IngestService, caller: CallerPrincipal, record: NewRecord) -> object:
-        claimed = await real_claim(self, caller, record)
+    async def claim_then_cancel(
+        self: IngestService, caller: CallerPrincipal, record: NewRecord, hold: LeaseHold
+    ) -> object:
+        claimed = await real_claim(self, caller, record, hold)
         scopes[0].cancel()
         return claimed
 
@@ -1213,6 +1215,109 @@ async def test_a_cancel_right_after_the_claim_commits_still_ends_the_lease(
         scopes.append(scope)
         _ = await service(store).record(writer(), TEXT)
 
+    assert rows(seeded, _LEASE_STATE) == [("collected", None, True)]
+
+
+# A cancel that arrives during the COMMIT of a write that sets the lease (the claim's, the renewal's): the reviewer's
+# case from #134, a deferred trigger slower than the cancel.
+
+
+def slow_commits_of(seeded: Seeded, event: Literal["INSERT", "UPDATE"], *, then_fail: bool = False) -> None:
+    """Make the COMMIT of a transaction that ran event on raw_records and set a lease take half a second, through a
+    deferred trigger that runs at COMMIT; with then_fail, the COMMIT then fails, so the transaction does not go
+    through. A write that ends a lease (next_retry_at = now()) is left alone, so the release itself is not slowed."""
+    end = "RAISE EXCEPTION 'refused at commit'" if then_fail else "RETURN NULL"
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        _ = conn.execute(
+            "CREATE FUNCTION slow_lease_commit() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS"
+            f" $$ BEGIN PERFORM pg_sleep(0.5); {end}; END $$"
+        )
+        _ = conn.execute(
+            f"CREATE CONSTRAINT TRIGGER slow_lease_commit AFTER {event} ON raw_records"
+            " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW"
+            " WHEN (NEW.next_retry_at > now() + interval '1 minute') EXECUTE FUNCTION slow_lease_commit()"
+        )
+
+
+async def cancel_during_the_commit_after(
+    store: PgStore, monkeypatch: pytest.MonkeyPatch, method: Literal["add", "renew"]
+) -> list[str]:
+    """Send TEXT and cancel the request 0.2 s after PgRecords.method returned, while the COMMIT of its transaction
+    waits on the slow trigger. Returns what the request saw."""
+    real = getattr(PgRecords, method)
+    committing = anyio.Event()
+    seen: list[str] = []
+
+    async def then_commit(self: PgRecords, argument: object) -> object:
+        result = await real(self, argument)
+        committing.set()
+        return result
+
+    monkeypatch.setattr(PgRecords, method, then_commit)
+
+    async def send() -> None:
+        try:
+            _ = await service(store).record(writer(), TEXT)
+        except anyio.get_cancelled_exc_class():
+            seen.append("cancelled")
+            raise
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(send)
+            await committing.wait()
+            await anyio.sleep(0.2)
+            tasks.cancel_scope.cancel()
+    monkeypatch.setattr(PgRecords, method, real)
+    return seen
+
+
+@pytest.mark.parametrize(("event", "method"), [("INSERT", "add"), ("UPDATE", "renew")], ids=["claim", "renew"])
+async def test_a_cancel_during_a_lease_setting_commit_that_goes_through_still_ends_the_lease(
+    seeded: Seeded, store: PgStore, monkeypatch: pytest.MonkeyPatch, event: Literal["INSERT", "UPDATE"], method: Literal["add", "renew"]
+) -> None:
+    slow_commits_of(seeded, event)
+
+    seen = await cancel_during_the_commit_after(store, monkeypatch, method)
+
+    assert seen == ["cancelled"]
+    assert rows(seeded, _LEASE_STATE) == [("collected", None, True)]
+
+
+@pytest.mark.parametrize(("event", "method"), [("INSERT", "add"), ("UPDATE", "renew")], ids=["claim", "renew"])
+async def test_a_resend_after_a_cancel_during_a_lease_setting_commit_is_admitted_and_extracts(
+    seeded: Seeded, store: PgStore, monkeypatch: pytest.MonkeyPatch, event: Literal["INSERT", "UPDATE"], method: Literal["add", "renew"]
+) -> None:
+    slow_commits_of(seeded, event)
+    _ = await cancel_during_the_commit_after(store, monkeypatch, method)
+    [(cancelled_record,)] = rows(seeded, "SELECT record_id FROM raw_records")
+    llm = FakeLlm(claims=[claim()])
+
+    again = admitted(await service(store, llm).record(writer(), TEXT))
+
+    assert (again.record_id, len(llm.calls)) == (cancelled_record, 1)
+
+
+async def test_a_cancel_during_a_claim_commit_that_fails_leaves_nothing_to_release(
+    seeded: Seeded, store: PgStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slow_commits_of(seeded, "INSERT", then_fail=True)
+
+    seen = await cancel_during_the_commit_after(store, monkeypatch, "add")
+
+    assert seen == ["cancelled"]
+    assert record_count(seeded) == 0
+
+
+async def test_a_cancel_during_a_renew_commit_that_fails_ends_the_lease_it_held_before(
+    seeded: Seeded, store: PgStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The renewal did not go through, so the record still holds the claim's lease, which this request holds too."""
+    slow_commits_of(seeded, "UPDATE", then_fail=True)
+
+    seen = await cancel_during_the_commit_after(store, monkeypatch, "renew")
+
+    assert seen == ["cancelled"]
     assert rows(seeded, _LEASE_STATE) == [("collected", None, True)]
 
 
