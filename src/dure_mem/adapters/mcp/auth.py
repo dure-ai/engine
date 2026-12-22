@@ -9,10 +9,9 @@ route, which the host takes over from the SDK's own app, passes the same verifie
 """
 
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from types import MappingProxyType
-from typing import Literal
+from typing import Literal, assert_never
 
 from starlette.datastructures import Headers
 from starlette.requests import Request
@@ -43,19 +42,15 @@ class AuthFailure(Exception):
         self.token_id: str | None = token_id  # an id, never token text, so it is safe to log
 
 
-# The reason the caller is refused for each state but active. An expired token counts as an invalid one.
-_STATE_FAILURES: Mapping[TokenState, AuthReason] = MappingProxyType(
-    {"revoked": "TOKEN_REVOKED", "expired": "TOKEN_INVALID"}
-)
-
-
 class TokenVerifier:
     def __init__(self, lookup: TokenLookup, *, clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
         self.lookup = lookup
         self.clock = clock
 
     async def verify(self, authorization: Sequence[str]) -> CallerPrincipal:
-        """authorization: every Authorization header value on the request. Raises AuthFailure.
+        """authorization: every Authorization header value on the request. Raises AuthFailure for a request the
+        token does not admit; a StoreError from the lookup, and a ValueError for a stored row that breaks the id
+        rules, pass through to the middleware.
 
         Revocation, expiry and the principal's role are read from the store on every request. A revoked token
         fails from the next request on, and a token keeps only the scopes its principal's current role allows, so
@@ -65,8 +60,7 @@ class TokenVerifier:
         if match is None:
             raise AuthFailure("TOKEN_INVALID")
         row = match.token
-        if (reason := _STATE_FAILURES.get(row.state_at(self.clock()))) is not None:
-            raise AuthFailure(reason, row.token_id)
+        self._admit(row.state_at(self.clock()), row.token_id)
         principal = match.principal
         if principal is None:  # the api_tokens -> principals foreign key should make this impossible
             raise AuthFailure("TOKEN_INVALID", row.token_id)
@@ -78,6 +72,20 @@ class TokenVerifier:
             token_kind=row.kind,
             scopes=row.scopes - row.scopes_over_cap(principal.role),
         )
+
+    @staticmethod
+    def _admit(state: TokenState, token_id: str) -> None:
+        """Refuse a token in any state but active. Every state is named, so a state added to TokenState and not
+        handled here is a type error, and at run time it is refused rather than let through."""
+        match state:
+            case "active":
+                return
+            case "revoked":
+                raise AuthFailure("TOKEN_REVOKED", token_id)
+            case "expired":  # an expired token counts as an invalid one
+                raise AuthFailure("TOKEN_INVALID", token_id)
+            case _:
+                assert_never(state)
 
     @staticmethod
     def _bearer_token(authorization: Sequence[str]) -> str:

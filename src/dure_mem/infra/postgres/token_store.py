@@ -1,5 +1,5 @@
-"""The token lookup on the app role's pool: the lookup behind every request's authentication, and the one list of the
-api_tokens columns a token is read from.
+"""The token lookup on the app role's pool: the lookup behind every request's authentication, and the api_tokens
+columns a token is read from, for every reader of the table.
 
 It runs before the request has a caller, so it cannot be a unit of work bound to one. It reads only the row whose
 digest the bearer token gives, and the principal that row names.
@@ -17,10 +17,10 @@ from dure_mem.infra.postgres.session import pooled
 from dure_mem.ports.tokens import TokenColumns, TokenLookup, TokenMatch, TokenRecord
 
 
-def token_columns(table: str) -> sql.Composed:
-    """The api_tokens columns a token is read from (TokenColumns), qualified with table, for every reader of the
-    table, so a new column is added in one place."""
-    return sql.SQL(", ").join(sql.Identifier(table, name) for name in get_type_hints(TokenColumns))
+def token_columns(qualifier: str) -> sql.Composed:
+    """The api_tokens columns a token is read from (TokenColumns), qualified with the table name or alias the query
+    gives api_tokens, for every reader of the table."""
+    return sql.SQL(", ").join(sql.Identifier(qualifier, name) for name in get_type_hints(TokenColumns))
 
 
 # One statement for both rows, so the token and its principal come from one snapshot. LEFT JOIN keeps a token
@@ -45,6 +45,6 @@ def pg_token_lookup(pool: AsyncPool) -> TokenLookup:
 
 
 def _match(*, team_id: str | None, role: Role | None, **columns: Unpack[TokenColumns]) -> TokenMatch:
-    # team_id is NULL only when the LEFT JOIN found no principal.
+    # team_id and role are NULL only when the LEFT JOIN found no principal.
     principal = None if team_id is None or role is None else PrincipalRecord(columns["principal_id"], team_id, role)
     return TokenMatch(TokenRecord.from_row(**columns), principal)

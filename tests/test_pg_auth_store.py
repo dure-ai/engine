@@ -47,14 +47,18 @@ def migrator(db: DbUnderTest, statement: LiteralString, *params: object) -> list
         return cur.fetchall() if cur.description is not None else []
 
 
-def add_token(db: DbUnderTest, token_id: str, *, revoked_at: datetime | None = None) -> str:
+def add_token(
+    db: DbUnderTest, token_id: str, *, revoked_at: datetime | None = None, org_id: str = "acme", principal_id: str = "bob"
+) -> str:
     token = IssuedToken.new()
     _ = migrator(
         db,
         "INSERT INTO api_tokens (token_id, token_hash, org_id, principal_id, kind, scopes, revoked_at, created_by,"
-        " created_at) VALUES (%s, %s, 'acme', 'bob', 'human', '{memory:read,memory:write:team}', %s, 'dure_migrator', %s)",
+        " created_at) VALUES (%s, %s, %s, %s, 'human', '{memory:read,memory:write:team}', %s, 'dure_migrator', %s)",
         token_id,
         token.digest,
+        org_id,
+        principal_id,
         revoked_at,
         CREATED,
     )
@@ -103,6 +107,32 @@ async def test_a_token_is_found_with_its_principal(db: DbUnderTest, tokens: Toke
         ),
         PrincipalRecord("bob", "core", "member"),
     )
+
+
+@pytest.mark.anyio
+async def test_each_digest_finds_only_its_own_token_among_several(db: DbUnderTest, tokens: TokenLookup) -> None:
+    """Two orgs with a principal each, one of the tokens revoked: each digest finds its own row and principal, and
+    a digest nobody was issued finds nothing."""
+    _ = migrator(db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('globex', 'carol', 'ops', 'admin')")
+    bobs = add_token(db, "tok-bob")
+    carols_revoked = add_token(db, "tok-carol", revoked_at=REVOKED, org_id="globex", principal_id="carol")
+
+    bob, carol = await find(tokens, bobs), await find(tokens, carols_revoked)
+    assert bob is not None
+    assert carol is not None
+    assert (bob.token.token_id, bob.token.org_id, bob.token.revoked_at, bob.principal) == (
+        "tok-bob",
+        "acme",
+        None,
+        PrincipalRecord("bob", "core", "member"),
+    )
+    assert (carol.token.token_id, carol.token.org_id, carol.token.revoked_at, carol.principal) == (
+        "tok-carol",
+        "globex",
+        REVOKED,
+        PrincipalRecord("carol", "ops", "admin"),
+    )
+    assert await find(tokens, "dure_never-issued") is None
 
 
 @pytest.mark.anyio

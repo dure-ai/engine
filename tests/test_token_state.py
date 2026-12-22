@@ -1,7 +1,9 @@
 """A token's state, decided on its record with one clock, the SQL form of "active" that must agree with it, and the
 one list of api_tokens columns its readers select."""
 
+from dataclasses import fields
 from datetime import UTC, datetime, timedelta
+from typing import get_type_hints
 
 import psycopg
 import pytest
@@ -9,7 +11,7 @@ from psycopg import sql
 
 from dure_mem.infra.postgres.operator_registry import ACTIVE
 from dure_mem.infra.postgres.token_store import token_columns
-from dure_mem.ports.tokens import TokenRecord, TokenState
+from dure_mem.ports.tokens import TokenColumns, TokenRecord, TokenState
 from tests.db import DbUnderTest
 
 NOW = datetime(2026, 12, 22, 9, 0, tzinfo=UTC)
@@ -100,3 +102,9 @@ def test_the_token_columns_are_the_api_tokens_columns_but_the_digest(fresh_db: D
         ' "api_tokens"."scopes", "api_tokens"."expires_at", "api_tokens"."revoked_at", "api_tokens"."last_used_at",'
         ' "api_tokens"."created_by", "api_tokens"."created_at"'
     )
+
+
+def test_a_token_record_has_a_field_for_each_column_it_is_read_from() -> None:
+    """TokenColumns is what the readers select and TokenRecord what they build: a column added to one and not the
+    other fails here, including one from_row would drop."""
+    assert list(get_type_hints(TokenColumns)) == [field.name for field in fields(TokenRecord)]

@@ -175,6 +175,23 @@ async def test_revocation_applies_from_the_next_request(world: World):
 
 
 @pytest.mark.anyio
+async def test_a_token_expires_at_the_verifiers_clock_reading_its_expiry(world: World):
+    token = world.issue(expires_at=NOW + timedelta(hours=1))
+    world.now = NOW + timedelta(hours=1) - timedelta(microseconds=1)
+    assert (await world.verifier.verify([f"Bearer {token}"])).principal_id == "alice"
+    world.now = NOW + timedelta(hours=1)
+    assert await reason_of(world, [f"Bearer {token}"]) == "TOKEN_INVALID"
+
+
+@pytest.mark.anyio
+async def test_a_token_both_revoked_and_expired_is_token_revoked(world: World):
+    token = world.issue(expires_at=NOW + timedelta(hours=1))
+    world.store.revoke(world.token_id_of(token), NOW)
+    world.now = NOW + timedelta(hours=2)
+    assert await reason_of(world, [f"Bearer {token}"]) == "TOKEN_REVOKED"
+
+
+@pytest.mark.anyio
 async def test_an_expired_token_is_token_invalid(world: World):
     token = world.issue(expires_at=NOW + timedelta(hours=1))
     world.now = NOW + timedelta(hours=1)

@@ -16,9 +16,10 @@ from dure_mem.domain.tokens import Role, Scope, ScopeError, TokenKind, parse_sco
 
 
 class TokenColumns(TypedDict):
-    """The api_tokens columns a token is read from, as the database returns them: the one list of them, which every
-    reader selects (infra/postgres/token_store.token_columns) and TokenRecord.from_row takes. It leaves out the
-    digest: the digest is the lookup key, so whoever looks a token up already has it, and a listing never needs it."""
+    """The api_tokens columns a token is read from, as the database returns them. Every reader selects these
+    (infra/postgres/token_store.token_columns) and TokenRecord.from_row takes them; TokenRecord has a field for each,
+    and tests/test_token_state.py keeps the two in step. It leaves out the digest: the digest is the lookup key, so
+    whoever looks a token up already has it, and a listing never needs it."""
 
     token_id: str
     org_id: str
@@ -53,9 +54,11 @@ class TokenRecord:
     created_at: datetime
 
     def state_at(self, now: datetime) -> TokenState:
-        """The token's state at now, by the caller's one clock. The only code that compares revoked_at or expires_at:
-        the verifier passes its clock, the operator listing the database's time read with the rows. A token expires
-        at expires_at itself, and an expiry with no time zone cannot be compared, so it counts as expired."""
+        """The token's state at now, by the caller's one clock. The only Python code that compares revoked_at or
+        expires_at: the verifier passes its clock, the operator listing the database's time read with the rows. The
+        SQL filter for active tokens (operator_registry.ACTIVE) states the same rule, and a contract test keeps the
+        two in step. A token expires at expires_at itself, and an expiry with no time zone cannot be compared, so it
+        counts as expired."""
         if self.revoked_at is not None:
             return "revoked"
         if self.expires_at is not None and (self.expires_at.tzinfo is None or self.expires_at <= now):
