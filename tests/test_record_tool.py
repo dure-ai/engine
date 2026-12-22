@@ -1,5 +1,6 @@
 """The memory_record tool over MCP Streamable HTTP: its schema, its answer and its refusals, on the database."""
 
+import logging
 from collections.abc import Iterator
 
 import psycopg
@@ -144,6 +145,29 @@ def test_an_admitted_record_is_answered_by_the_judge(client: TestClient, world: 
         "below_threshold",
         ["alice"],
     )
+
+
+def test_a_judge_that_fails_is_logged_with_the_record_id_and_not_the_text(
+    world: World, audit: MemoryAudit, pg_store: PgStore, fresh_db: DbUnderTest, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fail(_: CallerPrincipal, admitted: Admitted) -> RecordOutcome:
+        raise RuntimeError(f"cannot judge {admitted.text}")
+
+    mcp = DureMCPServer(audit)
+    add_record_tool(mcp, IngestService(pg_store, FakeLlm(claims=[CLAIM]), audit, KEY), fail)
+    with TestClient(create_app(world.verifier, mcp), base_url="http://127.0.0.1:8000") as c:
+        result = call(c, world.issue(scopes=WRITER), {"text": TEXT})
+
+    with psycopg.connect(fresh_db.migrator_url) as conn:
+        stored = conn.execute("SELECT record_id FROM raw_records").fetchall()
+    # The MCP SDK logs the traceback on its own logger; only the engine's own lines are checked here.
+    lines = [
+        (r.getMessage(), r.exc_info)
+        for r in caplog.records
+        if r.name.startswith("dure_mem") and r.levelno == logging.ERROR
+    ]
+    assert result["isError"] is True
+    assert lines == [(f"memory_record failed on stored record {stored[0][0]}: RuntimeError", None)]
 
 
 def test_a_judged_answer_has_the_ten_keys(client: TestClient, world: World) -> None:

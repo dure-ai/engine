@@ -95,8 +95,9 @@ class Lease:
 
 
 class RecordWriter(Protocol):
-    """raw_records and record_blobs. Every method refuses a scope the caller may not see with StoreAccessError, and
-    a record id the caller may not see with StoreError."""
+    """raw_records and record_blobs. A method that takes a scope refuses one the caller may not see with
+    StoreAccessError. take_over raises StoreError for a record the caller may not see; renew, mark_judging_pending and
+    mark_judged change nothing and answer None or False, as for a lease that is no longer held."""
 
     def lock_content(self, scope: ScopeRef, content_hmac: bytes) -> None:
         """Take the transaction-scoped advisory lock for this text in this scope, so that two requests carrying the

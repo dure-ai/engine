@@ -14,6 +14,11 @@ def test_queued_for_judging_may_carry_a_reason() -> None:
     assert RecordOutcome("queued_for_judging", 1, reason="llm_unavailable").reason == "llm_unavailable"
 
 
+def test_queued_for_judging_refuses_a_judging_reason() -> None:
+    with pytest.raises(ValueError, match="why judging waits"):
+        _ = RecordOutcome("queued_for_judging", 1, reason="contradict")
+
+
 @pytest.mark.parametrize("outcome", ["no_change", "dedup_attached"])
 def test_an_outcome_without_a_reason_refuses_one(outcome: str) -> None:
     with pytest.raises(ValueError, match="carries no reason"):
@@ -48,6 +53,51 @@ def test_needs_decision_needs_its_reason_among_its_reasons() -> None:
         )
 
 
+# llm_unavailable queues a record; reconfirm_superseded belongs to a proposal that a retract or a delete creates.
+@pytest.mark.parametrize("reason", ["llm_unavailable", "reconfirm_superseded"])
+def test_needs_decision_refuses_a_reason_judging_does_not_give(reason: str) -> None:
+    with pytest.raises(ValueError, match="why a person decides"):
+        _ = RecordOutcome(
+            "needs_decision",
+            1,
+            reason=reason,  # pyright: ignore[reportArgumentType]
+            reasons=(reason,),
+            change_set_id=3,
+            diff_hash="sha256:x",
+            effective_confidence=0.5,
+            candidates=(VIEW,),
+        )
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "gate_failed",
+        "core_requires_human",
+        "contradict",
+        "deleted_verdict",
+        "value_change_gate",
+        "auto_mode_off",
+        "shared_scope",
+        "below_threshold",
+        "judge_inconsistent",
+    ],
+)
+def test_needs_decision_takes_every_reason_judging_gives(reason: str) -> None:
+    result = RecordOutcome(
+        "needs_decision",
+        1,
+        reason=reason,  # pyright: ignore[reportArgumentType]
+        reasons=(reason,),
+        change_set_id=3,
+        diff_hash="sha256:x",
+        effective_confidence=0.5,
+        candidates=(VIEW,),
+    )
+
+    assert result.reason == reason
+
+
 def test_needs_decision_needs_candidates() -> None:
     with pytest.raises(ValueError, match="candidates"):
         _ = RecordOutcome(
@@ -64,6 +114,13 @@ def test_needs_decision_needs_candidates() -> None:
 def test_auto_approved_needs_its_release() -> None:
     with pytest.raises(ValueError, match="release_id"):
         _ = RecordOutcome("auto_approved", 1, effective_confidence=0.9, threshold_used=0.8)
+
+
+def test_auto_approved_carries_no_candidates() -> None:
+    with pytest.raises(ValueError, match="no candidates"):
+        _ = RecordOutcome(
+            "auto_approved", 1, release_id=5, effective_confidence=0.9, threshold_used=0.8, candidates=(VIEW,)
+        )
 
 
 def test_auto_approved_carries_no_proposal() -> None:

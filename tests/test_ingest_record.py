@@ -1,5 +1,6 @@
 """memory_record up to judging, against the database: storing a text once, refusals, the quote gate and LLM failure."""
 
+import logging
 import threading
 import time
 import unicodedata
@@ -32,6 +33,7 @@ from tests.store_db import Seeded, caller, open_store
 KEY = HmacKey("test-key-1", b"k" * 32)
 TEXT = "Deploys stop on Thursdays. Hotfixes are the exception."
 QUOTE = "Deploys stop on Thursdays."
+OTHER_TEXT = "Deploys stop on Thursdays. Rollbacks may run on any day."
 ALL_WRITES: frozenset[Scope] = frozenset(
     {"memory:read", "memory:write:personal", "memory:write:team", "memory:write:org"}
 )
@@ -159,6 +161,15 @@ def test_the_same_text_in_another_scope_is_another_record(seeded: Seeded, store:
     assert record_count(seeded) == 2
 
 
+def test_another_text_in_the_same_scope_is_another_record(store: PgStore) -> None:
+    ingest = service(store)
+    first = ingest.record(writer(), TEXT).record_id
+
+    other = admitted(ingest.record(writer(), OTHER_TEXT))
+
+    assert (other.record_id != first, other.text) == (True, OTHER_TEXT)
+
+
 def test_the_same_text_while_it_is_being_judged_is_queued_without_a_reason(store: PgStore) -> None:
     ingest = service(store)
     first = admitted(ingest.record(writer(), TEXT)).record_id  # stays collected: judging is not run here
@@ -168,26 +179,24 @@ def test_the_same_text_while_it_is_being_judged_is_queued_without_a_reason(store
     assert (again.outcome, again.record_id, again.reason) == ("queued_for_judging", first, None)
 
 
-def test_concurrent_submissions_of_one_text_store_one_record(seeded: Seeded, store: PgStore) -> None:
-    ingest = service(store)
-    start = threading.Barrier(4)
-    ids: list[int] = []
-    errors: list[BaseException] = []
+def test_a_submission_that_waited_for_another_of_the_same_text_returns_its_record(fresh_db: DbUnderTest) -> None:
+    scope = ScopeRef("acme-org", "team", "team-a")
+    digest = content_hmac(KEY.secret, TEXT)
+    second: list[int] = []
 
-    def submit() -> None:
-        try:
-            _ = start.wait()
-            ids.append(ingest.record(writer(), TEXT).record_id)
-        except BaseException as e:  # noqa: BLE001  # reported by the assertion below
-            errors.append(e)
+    with open_store(fresh_db.app_url, LONG_LOCKS) as (pg, _):
+        waiter = threading.Thread(target=lambda: second.append(service(pg).record(writer(), TEXT).record_id))
+        with pg.write_tx(writer()) as uow:
+            uow.records.lock_content(scope, digest)
+            first = uow.records.add(NewRecord(scope, "bob", digest, KEY.key_id, TEXT, None)).record_id
+            # The second submission looks for the text while the first has stored it but not committed.
+            waiter.start()
+            wait_until_blocked_or_done(fresh_db, waiter)
+        waiter.join(10)
 
-    threads = [threading.Thread(target=submit) for _ in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-
-    assert (errors, record_count(seeded), len(set(ids))) == ([], 1, 1)
+    with psycopg.connect(fresh_db.migrator_url) as conn:
+        stored = conn.execute("SELECT record_id FROM raw_records").fetchall()
+    assert (second, stored) == ([first], [(first,)])
 
 
 def test_a_discarded_text_sent_again_is_a_new_record(seeded: Seeded, store: PgStore) -> None:
@@ -230,6 +239,14 @@ def test_a_refused_deleted_text_stores_nothing(seeded: Seeded, store: PgStore) -
         _ = service(store).record(writer(), TEXT)
 
     assert rows(seeded, "SELECT count(*) FROM record_blobs") == [(0,)]
+
+
+def test_a_deleted_text_does_not_block_another_text_in_the_same_scope(seeded: Seeded, store: PgStore) -> None:
+    tombstone(seeded, ScopeRef("acme-org", "team", "team-a"), TEXT)
+
+    result = service(store).record(writer(), OTHER_TEXT)
+
+    assert isinstance(result, Admitted)
 
 
 def test_a_deleted_text_does_not_block_the_same_text_in_another_scope(seeded: Seeded, store: PgStore) -> None:
@@ -322,6 +339,14 @@ def test_a_candidate_whose_quote_is_not_in_the_text_is_dropped(store: PgStore) -
     assert (result.outcome, result.reasons) == ("no_change", ("quote_not_found",))
 
 
+def test_a_drop_reason_two_candidates_share_is_listed_once(store: PgStore) -> None:
+    llm = FakeLlm(claims=[claim(quote="Deploys stop on Fridays."), claim(quote="Deploys stop on Mondays.")])
+
+    result = outcome(service(store, llm).record(writer(), TEXT))
+
+    assert result.reasons == ("quote_not_found",)
+
+
 def test_a_record_with_every_candidate_dropped_is_judged(seeded: Seeded, store: PgStore) -> None:
     llm = FakeLlm(claims=[claim(quote="Deploys stop on Fridays.")])
 
@@ -379,6 +404,40 @@ def test_a_kept_candidate_carries_its_offsets_in_the_stored_text(store: PgStore)
 
     kept = result.candidates[0]
     assert result.text[kept.quote_start : kept.quote_end] == "Hotfixes are the exception."
+
+
+def test_a_quote_the_model_returns_decomposed_is_carried_as_the_stored_text_has_it(store: PgStore) -> None:
+    decomposed = unicodedata.normalize("NFD", "목요일")
+    llm = FakeLlm(claims=[claim(quote=decomposed)])
+
+    result = admitted(service(store, llm).record(writer(), "배포는 목요일에 멈춘다."))
+
+    kept = result.candidates[0]
+    assert (len(decomposed), kept.draft.quote_text, kept.quote_end - kept.quote_start) == (8, "목요일", 3)
+
+
+def test_a_claim_and_conditions_the_model_returns_decomposed_are_carried_in_nfc(store: PgStore) -> None:
+    def nfd(text: str) -> str:
+        return unicodedata.normalize("NFD", text)
+
+    condition = Condition(nfd("예외"), nfd("긴급 수정"), nfd("긴급 수정은 예외다."))
+    draft = ExtractedClaimDraft(nfd("목요일 배포 금지"), "배포는 목요일에 멈춘다.", (condition,))
+
+    result = admitted(
+        service(store, FakeLlm(claims=[draft])).record(writer(), "배포는 목요일에 멈춘다. 긴급 수정은 예외다.")
+    )
+
+    assert [(c.draft.claim_text, c.draft.conditions) for c in result.candidates] == [
+        ("목요일 배포 금지", (Condition("예외", "긴급 수정", "긴급 수정은 예외다."),))
+    ]
+
+
+def test_the_sentences_no_claim_covers_are_handed_over(store: PgStore) -> None:
+    llm = FakeLlm(claims=[claim()], unclaimed=["Hotfixes are the exception."])
+
+    result = admitted(service(store, llm).record(writer(), TEXT))
+
+    assert result.unclaimed_sentences == ("Hotfixes are the exception.",)
 
 
 def test_a_kept_candidate_carries_its_quote_hmac(store: PgStore) -> None:
@@ -688,6 +747,53 @@ def test_a_record_whose_lease_is_held_cannot_be_taken_over(store: PgStore) -> No
 
     with pytest.raises(StoreError), store.write_tx(writer()) as uow:
         uow.records.take_over(record_id)
+
+
+class QuotingFailure(FakeLlm):
+    """Fails the extraction with an error, not an LLM failure, whose message repeats the text."""
+
+    @override
+    def extract_claims(
+        self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
+    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
+        raise RuntimeError(f"cannot read {raw_text}")
+
+
+class LosingUpdates(FakeLlm):
+    """Takes the app role's UPDATE on raw_records away during the extraction, so the write after it fails."""
+
+    def __init__(self, seeded: Seeded) -> None:
+        super().__init__(claims=[claim()])
+        self._seeded: Seeded = seeded
+
+    @override
+    def extract_claims(
+        self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
+    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
+        with psycopg.connect(self._seeded.db.migrator_url) as conn:
+            _ = conn.execute("REVOKE UPDATE ON raw_records FROM dure_app")
+        return super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+
+
+def error_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+
+
+def test_a_failure_after_the_record_committed_is_logged_with_its_record_id(
+    seeded: Seeded, store: PgStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    with pytest.raises(StoreError):
+        _ = service(store, LosingUpdates(seeded)).record(writer(), TEXT)
+
+    [(record_id,)] = rows(seeded, "SELECT record_id FROM raw_records")
+    assert error_lines(caplog) == [f"memory_record failed on stored record {record_id}: StoreError"]
+
+
+def test_the_log_of_a_failure_does_not_repeat_the_text(store: PgStore, caplog: pytest.LogCaptureFixture) -> None:
+    with pytest.raises(RuntimeError, match=TEXT):
+        _ = service(store, QuotingFailure()).record(writer(), TEXT)
+
+    assert (len(error_lines(caplog)), TEXT in caplog.text) == (1, False)
 
 
 # The same text gets the same answer

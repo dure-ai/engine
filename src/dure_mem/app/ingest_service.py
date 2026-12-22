@@ -8,7 +8,9 @@ writes change nothing from then on. Judging the kept candidates against current 
 hands them over as an Admitted.
 """
 
-from collections.abc import Callable, Sequence
+import logging
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Literal, TypeIs, get_args
 
@@ -16,10 +18,12 @@ from dure_mem.domain.access import WRITE_SCOPE, own_scope, role_may_write
 from dure_mem.domain.gates import conditions_quoted, quote_span
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef, ScopeType
 from dure_mem.domain.text_norm import content_hmac, fold_whitespace, nfc, quote_norm_hmac
-from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError
+from dure_mem.errors import DureError, LlmUnavailableError
 from dure_mem.ports.audit import AuditPort
 from dure_mem.ports.llm import Condition, ExtractedClaimDraft, LlmPort, Verdict
 from dure_mem.ports.store import Lease, LiveRecord, NewRecord, StorePort
+
+logger = logging.getLogger(__name__)
 
 TOOL = "memory_record"
 MAX_TEXT_CHARS = 65536
@@ -27,10 +31,24 @@ MAX_TEXT_CHARS = 65536
 Outcome = Literal["auto_approved", "needs_decision", "dedup_attached", "queued_for_judging", "no_change"]
 # Why a record waits for judging. The LLM's failure reasons are folded into the three a caller can act on.
 QueuedReason = Literal["llm_unavailable", "llm_rate_limited", "budget_exceeded"]
+# Why a proposal needs a person. The store's reconfirm_superseded is not one of these: it marks a proposal that a
+# retract or a delete creates, never the answer to a recorded text.
+DecisionReason = Literal[
+    "gate_failed",
+    "core_requires_human",
+    "contradict",
+    "deleted_verdict",
+    "value_change_gate",
+    "auto_mode_off",
+    "shared_scope",
+    "below_threshold",
+    "judge_inconsistent",
+]
 # Why a candidate was dropped before judging. no_change lists these in reasons.
 DropReason = Literal["quote_not_found", "suppressed_quote"]
 
-_QUEUED_REASON: dict[LlmFailureReason, QueuedReason] = {
+# Read by a failure reason and by the code a record stores, which is plain text.
+_QUEUED_REASON: Mapping[str, QueuedReason] = {
     "budget_exceeded": "budget_exceeded",
     "llm_rate_limited": "llm_rate_limited",
     "llm_error": "llm_unavailable",
@@ -60,7 +78,7 @@ class RecordOutcome:
 
     outcome: Outcome
     record_id: int
-    reason: str | None = None
+    reason: QueuedReason | DecisionReason | None = None
     reasons: tuple[str, ...] = ()
     change_set_id: int | None = None
     release_id: int | None = None
@@ -100,6 +118,7 @@ def _confirmed_problems(o: RecordOutcome) -> list[str]:
             if (o.change_set_id, o.diff_hash, o.reason) != (None, None, None) or o.reasons
             else []
         ),
+        *(["carries no candidates"] if o.candidates else []),
     ]
 
 
@@ -111,6 +130,11 @@ def _decision_problems(o: RecordOutcome) -> list[str]:
             else []
         ),
         *(["needs a reason that reasons also lists"] if o.reason is None or o.reason not in o.reasons else []),
+        *(
+            ["needs a reason that says why a person decides"]
+            if o.reason is not None and o.reason not in get_args(DecisionReason)
+            else []
+        ),
         *(["has no release yet"] if o.release_id is not None else []),
     ]
 
@@ -129,11 +153,22 @@ def _plain_problems(o: RecordOutcome) -> list[str]:
     ]
 
 
+def _queued_problems(o: RecordOutcome) -> list[str]:
+    return [
+        *_plain_problems(o),
+        *(
+            ["needs a reason that says why judging waits, or none"]
+            if o.reason is not None and o.reason not in get_args(QueuedReason)
+            else []
+        ),
+    ]
+
+
 _OUTCOME_RULES: dict[Outcome, Callable[[RecordOutcome], list[str]]] = {
     "auto_approved": _confirmed_problems,
     "needs_decision": _decision_problems,
     "dedup_attached": _plain_problems,
-    "queued_for_judging": _plain_problems,
+    "queued_for_judging": _queued_problems,
     "no_change": _plain_problems,
 }
 
@@ -154,7 +189,8 @@ def _candidate_json(candidate: CandidateView) -> dict[str, object]:
 
 @dataclass(frozen=True)
 class GatedCandidate:
-    """A candidate whose quote is in the text and not suppressed. quote_start and quote_end index the stored text.
+    """A candidate whose quote is in the text and not suppressed. quote_start and quote_end index the stored text, and
+    draft's quote_text is what the stored text has there; its other strings are in NFC like the text.
     conditions_quoted is False when a condition's quote is not in the text: the candidate is still judged, so a
     person sees what it would change, but it fails the gate (gate_failed)."""
 
@@ -181,6 +217,18 @@ class Admitted:
         return self.lease.record_id
 
 
+@contextmanager
+def failure_logged(record_id: int) -> Generator[None]:
+    """Log the id of a stored record whose processing raises, and let the error pass. The record stays collected
+    until its lease runs out, and the traceback the server logs does not name it. Only the error's class is logged
+    here: its message, or that of an error it was raised from, can repeat the recorded text."""
+    try:
+        yield
+    except Exception as e:
+        logger.error("%s failed on stored record %d: %s", TOOL, record_id, type(e).__name__)
+        raise
+
+
 class IngestService:
     def __init__(self, store: StorePort, llm: LlmPort, audit: AuditPort, key: HmacKey) -> None:
         self._store: StorePort = store
@@ -204,7 +252,8 @@ class IngestService:
         )
         if isinstance(claimed, RecordOutcome):
             return claimed
-        return self._extract_and_gate(caller, claimed, scope, stored)
+        with failure_logged(claimed.record_id):
+            return self._extract_and_gate(caller, claimed, scope, stored)
 
     def _claim(self, caller: CallerPrincipal, record: NewRecord) -> Lease | RecordOutcome:
         """Under the content lock: refuse a deleted text, answer for a text that a live record holds, and otherwise
@@ -287,8 +336,15 @@ class IngestService:
                 dropped.append("suppressed_quote")
                 continue
             quoted = conditions_quoted(text, [c.quote_text for c in draft.conditions])
-            kept.append(GatedCandidate(draft, start, end, digest, quoted))
+            kept.append(GatedCandidate(_as_stored(draft, text[start:end]), start, end, digest, quoted))
         return kept, dropped
+
+
+def _as_stored(draft: ExtractedClaimDraft, quote: str) -> ExtractedClaimDraft:
+    """The draft with the quote the stored text has and its other strings in NFC. The model may answer in another
+    form, whose length would not match the quote's offsets."""
+    conditions = tuple(Condition(nfc(c.key), nfc(c.value), nfc(c.quote_text)) for c in draft.conditions)
+    return ExtractedClaimDraft(nfc(draft.claim_text), quote, conditions)
 
 
 def _is_scope_type(value: str) -> TypeIs[ScopeType]:
@@ -320,10 +376,7 @@ def _answer_for(existing: LiveRecord) -> RecordOutcome:
     """The answer to a text this scope already holds: the record's own state, not a second record."""
     match existing.status:
         case "judging_pending":
-            reason = next(
-                (queued for failure, queued in _QUEUED_REASON.items() if failure == existing.last_error_code),
-                "llm_unavailable",
-            )
+            reason = _QUEUED_REASON.get(existing.last_error_code or "", "llm_unavailable")
             return RecordOutcome("queued_for_judging", existing.record_id, reason=reason)
         case "collected":
             # Another request holds its lease and is judging it now. Nothing has failed, so there is no reason.
