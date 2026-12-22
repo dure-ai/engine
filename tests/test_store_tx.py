@@ -373,7 +373,7 @@ async def test_a_row_type_that_refused_a_column_refuses_the_commit(seeded: Seede
             _ = await session.rows(sql.SQL("SELECT 1 AS revision_id, 2 AS knowledge_id"), {}, _RevisionIdRow)
 
         with pytest.raises(CommitRefusedError):
-            await session.commit()
+            await session.commit(lambda: None)
 
 
 async def test_a_row_type_reads_the_columns_it_names(seeded: Seeded) -> None:

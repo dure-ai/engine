@@ -7,13 +7,11 @@ import time
 from dataclasses import replace
 
 import anyio
-import anyio.lowlevel
 import psycopg
 import pytest
 
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import content_hmac
-from dure_mem.errors import ConnectionLostError
 from dure_mem.infra.postgres import session
 from dure_mem.infra.postgres.pool import CLIENT_CHECK_S
 from dure_mem.infra.postgres.uow import PgStore
@@ -155,38 +153,57 @@ def slow_commit(seeded: Seeded) -> Seeded:
 
 
 async def test_a_cancel_during_commit_waits_for_the_commit_to_finish(slow_commit: Seeded) -> None:
-    # The limit runs out while COMMIT waits on the trigger. The commit is shielded, so it finishes, and the write is
-    # reported as committed rather than left in an unknown state.
+    # The limit runs out while COMMIT waits on the trigger. The commit goes on, so it finishes, and the write is
+    # reported as committed before the cancel goes on, rather than left in an unknown state.
     reported: list[None] = []
-    reported_before_the_cancel: list[None] = []
     async with open_store(slow_commit.db.app_url, write_committed=lambda: reported.append(None)) as (store, _):
         started = time.monotonic()
         with anyio.move_on_after(0.2) as limit:
             async with store.write_tx(caller()) as uow:
                 _ = await uow.records.add(RECORD)
-            reported_before_the_cancel.extend(reported)
-            await anyio.lowlevel.checkpoint()
         waited = time.monotonic() - started
 
     assert waited >= 0.5
     assert len(migrator_rows(slow_commit.db, "SELECT record_id FROM raw_records")) == 1
-    assert reported_before_the_cancel == [None]
+    assert reported == [None]
     assert limit.cancelled_caught is True
 
 
-async def test_a_commit_that_runs_past_its_bound_is_lost_with_an_unknown_outcome(
+async def test_a_cancelled_commit_that_runs_past_its_bound_closes_the_connection_with_an_unknown_outcome(
     slow_commit: Seeded, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    # The trigger holds COMMIT 0.5 s; the cancel comes at 0.1 s and gives it 0.2 s more.
     monkeypatch.setattr(session, "SETTLE_S", 0.2)
     reported: list[None] = []
-    async with open_store(slow_commit.db.app_url, write_committed=lambda: reported.append(None)) as (store, _):
-        with pytest.raises(ConnectionLostError) as caught:
+    async with open_store(slow_commit.db.app_url, write_committed=lambda: reported.append(None)) as (store, pool):
+        started = time.monotonic()
+        with anyio.move_on_after(0.1) as limit:
             async with store.write_tx(caller()) as uow:
                 _ = await uow.records.add(RECORD)
+        waited = time.monotonic() - started
+        stats = pool.get_stats()
 
-    assert caught.value.retryable is False
+    assert limit.cancelled_caught is True
+    assert waited < 0.5
     assert reported == []
-    assert "the commit did not finish within 0.2 s" in caplog.text
+    assert stats.get("returns_bad", 0) == 1
+    assert "the commit did not finish within 0.2 s of a cancel" in caplog.text
+
+
+async def test_a_commit_nobody_cancels_is_not_cut_short_by_the_bound(
+    slow_commit: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The bound applies only once a cancel has arrived; this COMMIT takes 0.5 s against a bound of 0.2 s.
+    monkeypatch.setattr(session, "SETTLE_S", 0.2)
+    reported: list[None] = []
+    async with (
+        open_store(slow_commit.db.app_url, write_committed=lambda: reported.append(None)) as (store, _),
+        store.write_tx(caller()) as uow,
+    ):
+        _ = await uow.records.add(RECORD)
+
+    assert reported == [None]
+    assert len(migrator_rows(slow_commit.db, "SELECT record_id FROM raw_records")) == 1
 
 
 # A rollback that does not finish

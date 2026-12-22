@@ -46,8 +46,8 @@ logger = logging.getLogger(__name__)
 
 Query = sql.SQL | sql.Composed
 
-# The bound on each shielded step that waits on the server: the rollback and the commit. It bounds every COMMIT, not
-# only a cancelled one, so a commit that runs past it ends as a ConnectionLostError whose outcome is unknown.
+# The bound on each shielded step that waits on the server: a rollback, and a COMMIT once a cancel has arrived. A COMMIT
+# nobody cancels is left to the server's statement_timeout.
 SETTLE_S = 5.0
 
 # A read transaction runs READ ONLY; a write transaction may write, and a write lost at COMMIT may have committed.
@@ -236,30 +236,65 @@ class Session:
             raise StoreError("the transaction ran past transaction_timeout; it is rolled back when its block ends")
         return conn
 
-    async def commit(self) -> None:
-        """Commit and end the session. When a failure was seen, raise CommitRefusedError instead, so a partial write is
-        never committed; pooled rolls the connection back when the block ends.
+    async def commit(self, committed: Callable[[], None]) -> None:
+        """Commit and end the session, and call committed once the COMMIT has succeeded. When a failure was seen,
+        raise CommitRefusedError instead, so a partial write is never committed; pooled rolls the connection back when
+        the block ends.
 
-        The commit runs shielded: an anyio cancel that arrives during COMMIT is delivered once its outcome is known, so
-        a write that committed is reported as committed. Every commit is bounded by SETTLE_S: one that does not finish
-        within it closes the connection and raises a ConnectionLostError that is not retryable, since it may have
-        committed."""
+        A COMMIT nobody cancels is not bounded here; the server's statement_timeout bounds it. When a cancel arrives
+        during COMMIT, the commit gets SETTLE_S more to finish, so its outcome is known: committed is still called if it
+        finishes, and the cancel then goes on. One that does not finish in that time closes the connection, is logged
+        with its outcome unknown, and the cancel goes on."""
         conn = self._end()
         if self._failure is not None:
             raise CommitRefusedError(
                 "a failure inside the transaction was caught, so it was rolled back instead of committed"
             ) from self._failure
-        with anyio.move_on_after(SETTLE_S, shield=True) as bound:
+        finished = anyio.Event()
+        failures: list[Exception] = []
+        settling = anyio.CancelScope(shield=True)
+
+        async def run_commit() -> None:
+            with settling:
+                try:
+                    await conn.commit()
+                except Exception as e:  # noqa: BLE001 - handed to the waiting task below, which raises it
+                    failures.append(e)
+            finished.set()
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(run_commit)
             try:
-                await conn.commit()
-            except psycopg.Error as e:
+                await finished.wait()
+            except anyio.get_cancelled_exc_class():
+                settling.deadline = anyio.current_time() + SETTLE_S
+                with anyio.CancelScope(shield=True):
+                    await finished.wait()
+                await self._after_a_cancel(conn, settling.cancelled_caught, failures, committed)
+                raise
+        match failures:
+            case [psycopg.Error() as e, *_]:
                 raise _translated(e, conn, self._mode) from e
-        if bound.cancelled_caught:
-            logger.warning("the commit did not finish within %s s; the connection is closed, outcome unknown", SETTLE_S)
-            await _close(conn)
-            raise ConnectionLostError(
-                f"the commit did not finish within {SETTLE_S} s; it may have committed", retryable=False
+            case [e, *_]:
+                raise e
+            case _:
+                committed()
+
+    @staticmethod
+    async def _after_a_cancel(
+        conn: AsyncConnection, overran: bool, failures: list[Exception], committed: Callable[[], None]
+    ) -> None:
+        """Settle a COMMIT that a cancel arrived during, before the cancel goes on: report it if it succeeded, log it
+        if it failed, and close the connection if it did not finish within SETTLE_S, its outcome unknown."""
+        if overran:
+            logger.warning(
+                "the commit did not finish within %s s of a cancel; the connection is closed, outcome unknown", SETTLE_S
             )
+            await _close(conn)
+        elif failures:
+            logger.warning("the commit of a cancelled transaction failed (%s)", type(failures[0]).__name__)
+        else:
+            committed()
 
     def abort(self) -> None:
         """End the session without committing; pooled rolls the connection back when the block ends."""

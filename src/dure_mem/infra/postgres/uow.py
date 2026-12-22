@@ -120,6 +120,10 @@ def _admit(
         raise StoreAccessError(str(e)) from e
 
 
+def _nothing_to_report() -> None:
+    """A read commits nothing a caller could send twice."""
+
+
 class PgStore:
     """The StorePort on a connection pool. Admission runs before a connection is taken."""
 
@@ -147,7 +151,6 @@ class PgStore:
         admission = _admit(caller, admin_review, internal_capability)
         async with self._transaction(admission, "write") as uow:
             yield uow
-        self._write_committed()
 
     @asynccontextmanager
     async def read_tx(self, caller: CallerPrincipal, *, admin_review: bool = False) -> AsyncGenerator[PgUnitOfWork]:
@@ -194,7 +197,8 @@ class PgStore:
             except BaseException:
                 session.abort()
                 raise
-            await session.commit()
+            # A write is reported as soon as its COMMIT succeeds, before a cancel that arrived meanwhile goes on.
+            await session.commit(self._write_committed if mode == "write" else _nothing_to_report)
 
     @asynccontextmanager
     async def _connection(self, mode: TxMode) -> AsyncGenerator[AsyncConnection]:
