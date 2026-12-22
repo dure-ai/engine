@@ -37,6 +37,17 @@ def conditions_quoted(text: str, condition_quotes: Iterable[str]) -> bool:
     return all(quote_span(text, quote) is not None for quote in condition_quotes)
 
 
+def same_quote(quote: str, other: str) -> bool:
+    """Whether two quotes are one quote in the form quotes are compared in (text_norm.quote_norm): NFC, with every
+    run of whitespace as one space. A blank quote is the same as nothing, not even as another blank one.
+
+    This rule alone lets a claim that a judge calls the same as a revision skip a person's review, so no answer of
+    the judge can widen it.
+    """
+    folded = fold_whitespace(quote)
+    return bool(folded) and folded == fold_whitespace(other)
+
+
 # What the value-preservation gate counts, in text that is in NFC and case-folded. Each kind is found by its
 # characters, not by its meaning, so it finds too much: the "안" of "안내" counts as a negation. That is why
 # occurrences are counted and not only noted. Were a marker only present or absent, the "안" of "안내" would hide the

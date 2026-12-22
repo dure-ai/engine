@@ -4,7 +4,7 @@ markers."""
 
 import pytest
 
-from dure_mem.domain.gates import conditions_quoted, quote_span, values_preserved
+from dure_mem.domain.gates import conditions_quoted, quote_span, same_quote, values_preserved
 
 TEXT = "회의 결과: 금요일에는 배포하지 않는다. 단, 장애 대응 핫픽스는 예외로 한다."
 
@@ -118,6 +118,50 @@ def test_the_opposite_quote_fails_as_a_quote() -> None:
 def test_one_string_in_place_of_the_quotes_is_refused(quotes: str) -> None:
     with pytest.raises(TypeError, match="not one string"):
         _ = conditions_quoted(PERMIT_TEXT, quotes)
+
+
+# The same-quote shortcut
+
+
+def test_a_quote_is_the_same_as_itself() -> None:
+    assert same_quote("금요일에는 배포하지 않는다", "금요일에는 배포하지 않는다") is True
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "  금요일에는 배포하지 않는다 ",
+        "금요일에는\n배포하지   않는다",
+        "금요일에는" + IDEOGRAPHIC_SPACE + "배포하지 않는다",
+    ],
+    ids=["at-the-ends", "line-break-and-run", "ideographic-space"],
+)
+def test_white_space_alone_does_not_make_another_quote(other: str) -> None:
+    assert same_quote("금요일에는 배포하지 않는다", other) is True
+
+
+def test_a_decomposed_quote_is_the_same_as_the_composed_one() -> None:
+    assert same_quote(FRIDAY_DECOMPOSED + " 배포 금지", FRIDAY_COMPOSED + " 배포 금지") is True
+
+
+@pytest.mark.parametrize(
+    ("quote", "other"),
+    [
+        ("Do not deploy on Friday.", "do not deploy on Friday."),
+        ("Do not deploy on Friday.", "Do not deploy on Friday"),
+        ("1~3일 뒤에 배포한다", "13일 뒤에 배포한다"),
+        ("배포 금지", "배포금지"),
+        ("5일 뒤", "５일 뒤"),
+    ],
+    ids=["case", "punctuation", "a-symbol", "a-space-against-none", "width"],
+)
+def test_any_other_difference_makes_another_quote(quote: str, other: str) -> None:
+    assert same_quote(quote, other) is False
+
+
+@pytest.mark.parametrize(("quote", "other"), [("", ""), (" ", "\n"), ("배포 금지", ""), ("", "배포 금지")])
+def test_a_blank_quote_is_the_same_as_nothing(quote: str, other: str) -> None:
+    assert same_quote(quote, other) is False
 
 
 # The value-preservation gate
