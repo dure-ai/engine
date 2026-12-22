@@ -7,7 +7,7 @@ import pytest
 
 from dure_mem.config import PoolSettings
 from dure_mem.errors import StoreUnavailableError
-from dure_mem.infra.postgres.session import finish_shielded, write_bound_s
+from dure_mem.infra.postgres.session import SETTLE_S, finish_shielded, write_bound_s
 
 pytestmark = pytest.mark.anyio
 
@@ -67,9 +67,10 @@ async def test_a_pending_cancel_wins_over_a_write_past_its_bound() -> None:
 
 
 def test_the_bound_with_the_default_settings_outlasts_every_wait_inside_it() -> None:
-    """With the defaults the checkout and the lock waits each time out at 5 s; the bound must be longer than all of
-    them together, so they end as their own retryable errors and the ledger's insert without its record can run."""
+    """With the defaults the checkout times out at 5 s and a statement, its lock waits included, at 30 s; the bound
+    must be longer than the checkout and every statement together, so each ends as its own error and a slow but
+    healthy write is kept."""
     defaults = PoolSettings()
-    assert (defaults.checkout_timeout_s, defaults.lock_timeout_s) == (5.0, 5.0)
-    assert write_bound_s(defaults, lock_waits=1) == 15.0
-    assert write_bound_s(defaults, lock_waits=2) == 20.0
+    assert (defaults.checkout_timeout_s, defaults.statement_timeout_s, SETTLE_S) == (5.0, 30.0, 5.0)
+    assert write_bound_s(defaults, statements=1) == 5.0 + 30.0 + 5.0
+    assert write_bound_s(defaults, statements=2) == 5.0 + 2 * 30.0 + 5.0

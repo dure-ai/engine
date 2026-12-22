@@ -169,14 +169,15 @@ async def pooled(pool: AsyncPool, mode: TxMode) -> AsyncGenerator[AsyncConnectio
         await _give_back(pool, conn)
 
 
-def write_bound_s(settings: PoolSettings, *, lock_waits: int) -> float:
+def write_bound_s(settings: PoolSettings, *, statements: int) -> float:
     """The bound on a whole write that must finish once its attempt has happened (the ledger row of a paid call, the
-    audit row of a refusal), on a pool with settings: its checkout, lock_waits statements that may each wait out
-    lock_timeout, and SETTLE_S of room for its COMMIT, which no lock_timeout bounds (a COMMIT nobody cancels is left
-    to statement_timeout, see Session.commit). It is larger than everything inside it, so a pool or lock timeout
-    inside the write ends as itself, retryable as anywhere else, and only a write that stalls past all of them ends
-    at the bound."""
-    return settings.checkout_timeout_s + lock_waits * settings.lock_timeout_s + SETTLE_S
+    audit row of a refusal), on a pool with settings: its checkout, the statements it may run, each allowed its whole
+    statement_timeout (which already includes the statement's lock waits), and SETTLE_S of room for its COMMIT. It is
+    larger than every wait inside it, so a pool, lock or statement timeout inside the write ends as itself, retryable
+    where it is anywhere else, and a slow but healthy write is not cut. Only a write that runs past all of them, such
+    as a COMMIT that takes longer than SETTLE_S after statements that used their whole statement_timeout, ends at the
+    bound, and its row is lost: the caller logs it."""
+    return settings.checkout_timeout_s + statements * settings.statement_timeout_s + SETTLE_S
 
 
 async def finish_shielded(write: Callable[[], Awaitable[None]], *, bound_s: float, what: str) -> None:

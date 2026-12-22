@@ -16,10 +16,10 @@ logger = logging.getLogger(__name__)
 
 def pg_entry_audit(store: PgStore, settings: PoolSettings) -> AuditPort:
     """An AuditPort that writes each row through store, shielded with a bound derived from the pool's settings
-    (session.write_bound_s, one lock wait): the refusal has happened, so a request cancelled while its row is written
+    (session.write_bound_s, one statement): the refusal has happened, so a request cancelled while its row is written
     still leaves the row. A row that cannot be written is logged with the refusal it records, and its StoreError
     leaves to the entry, which keeps the call refused."""
-    bound_s = write_bound_s(settings, lock_waits=1)
+    bound_s = write_bound_s(settings, statements=1)
 
     async def record(caller: CallerPrincipal, tool: str, refusal: EntryRefusal) -> None:
         try:

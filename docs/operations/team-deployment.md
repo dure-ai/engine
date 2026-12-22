@@ -47,8 +47,11 @@ loopback address the MCP SDK accepts only loopback `Host` headers, to protect ag
   and a commit already under way finishes, so what it committed stays committed. `memory_record` ends its hold on a
   text it has stored, so the same text sent again picks it up at once. Two rows are written even after the cancel,
   because the attempt they record has already happened: the audit row of a refused call and the ledger row of a paid
-  model call. Each write is shielded, within a limit derived from the pool's checkout and lock timeouts. A model call
-  already sent runs on in a worker thread until the provider answers.
+  model call. Each write is shielded, within a limit derived from the pool's settings: the checkout timeout, the
+  statement timeout of each statement it runs, and 5 seconds for its commit, so 40 seconds for an audit row and 70
+  seconds for a ledger row with the defaults. A slow but healthy write is kept; only one that stalls past all of
+  that is dropped, and the engine logs it. A model call already sent runs on in a worker thread until the provider
+  answers.
 - A slow token lookup is cancelled at the limit too. The 504 is sent once its database connection is rolled back,
   or closed, within 5 seconds, and given back to the pool.
 

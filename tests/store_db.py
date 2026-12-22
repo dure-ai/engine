@@ -258,6 +258,23 @@ def table_locked(db: DbUnderTest, table: str) -> Generator[Connection]:
 SHORT_BOUND_S = 0.3
 
 
-def short_write_bound(settings: PoolSettings, *, lock_waits: int) -> float:
+def short_write_bound(settings: PoolSettings, *, statements: int) -> float:
     """Stands in for session.write_bound_s where a test needs a shielded write to run out of time quickly."""
     return SHORT_BOUND_S
+
+
+def slow_inserts(db: DbUnderTest, table: str, seconds: float) -> None:
+    """Make every INSERT into table take seconds, through a BEFORE INSERT trigger: a healthy statement that is slow
+    without waiting on any lock."""
+    with psycopg.connect(db.migrator_url) as conn:
+        _ = conn.execute(
+            sql.SQL(
+                "CREATE FUNCTION slow_insert() RETURNS trigger LANGUAGE plpgsql AS"
+                " $$ BEGIN PERFORM pg_sleep({}); RETURN NEW; END $$"
+            ).format(sql.Literal(seconds))
+        )
+        _ = conn.execute(
+            sql.SQL("CREATE TRIGGER slow_insert BEFORE INSERT ON {} FOR EACH ROW EXECUTE FUNCTION slow_insert()").format(
+                sql.Identifier(table)
+            )
+        )

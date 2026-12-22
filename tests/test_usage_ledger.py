@@ -21,7 +21,7 @@ from dure_mem.config import LlmSettings, PoolSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import LockTimeoutError, StoreError, StoreUnavailableError
-from dure_mem.infra.postgres import usage_ledger
+from dure_mem.infra.postgres import session, usage_ledger
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool
 from dure_mem.infra.postgres.usage_ledger import COLUMNS, ledger_params, pg_ledger_sink
 from dure_mem.infra.upstage.llm_client import SolarLlm
@@ -36,6 +36,7 @@ from tests.store_db import (
     end_session_at_commit,
     open_test_pool,
     short_write_bound,
+    slow_inserts,
     table_locked,
     wait_for,
 )
@@ -386,6 +387,27 @@ async def test_with_equal_timeouts_no_free_connection_is_still_retryable(fresh_d
         await close_pool(pool)
 
     assert (str(caught.value), caught.value.retryable) == ("no database connection became free in time", True)
+
+
+# A statement may run until statement_timeout without waiting on any lock. With SETTLE_S cut to 0.1 s, a bound of
+# checkout + 2 x lock_timeout + SETTLE_S would be 1.0 s here; the bound covers whole statements, 6.6 s.
+SLOW_BUT_HEALTHY = PoolSettings(
+    min_size=1, max_size=1, checkout_timeout_s=0.5, lock_timeout_s=0.2, statement_timeout_s=3.0
+)
+
+
+async def test_a_slow_but_healthy_insert_within_its_statement_timeout_is_stored(
+    fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session, "SETTLE_S", 0.1)
+    slow_inserts(fresh_db, "llm_usage_ledger", 1.5)
+    pool = await open_test_pool(fresh_db.app_url, SLOW_BUT_HEALTHY)
+    try:
+        await pg_ledger_sink(pool, SLOW_BUT_HEALTHY)(ROW)
+    finally:
+        await close_pool(pool)
+
+    assert len(stored(fresh_db)) == 1
 
 
 # The shield: the call is paid, so the row is written although the request is cancelled meanwhile.

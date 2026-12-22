@@ -18,7 +18,7 @@ from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import IssuedToken
 from dure_mem.errors import LockTimeoutError, StoreUnavailableError
-from dure_mem.infra.postgres import entry_audit
+from dure_mem.infra.postgres import entry_audit, session
 from dure_mem.infra.postgres.entry_audit import pg_entry_audit
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool
 from dure_mem.infra.postgres.token_store import pg_token_lookup
@@ -32,6 +32,7 @@ from tests.store_db import (
     open_store,
     open_test_pool,
     short_write_bound,
+    slow_inserts,
     table_locked,
     terminate_backend,
     wait_for,
@@ -368,3 +369,17 @@ async def test_a_lost_audit_row_is_logged_with_the_refusal_it_records(
         "entry audit row lost: tool=memory_policy org=acme principal=bob result=rejected_scope"
         " (LockTimeoutError, sqlstate 55P03)"
     )
+
+
+@pytest.mark.anyio
+async def test_a_slow_but_healthy_audit_insert_within_its_statement_timeout_is_stored(
+    db: DbUnderTest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With SETTLE_S cut to 0.1 s, a bound of checkout + lock_timeout + SETTLE_S would be 0.8 s here; the bound covers
+    the whole statement, 3.6 s."""
+    monkeypatch.setattr(session, "SETTLE_S", 0.1)
+    slow_inserts(db, "decision_audit_log", 1.5)
+    settings = PoolSettings(min_size=1, max_size=1, checkout_timeout_s=0.5, lock_timeout_s=0.2, statement_timeout_s=3.0)
+    async with open_store(db.app_url, settings) as (store, _):
+        await pg_entry_audit(store, settings)(BOB, "memory_policy", SCOPE_REFUSAL)
+    assert audit_rows(db) == BOB_REFUSED

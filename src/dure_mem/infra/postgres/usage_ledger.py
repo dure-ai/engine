@@ -69,8 +69,9 @@ def pg_ledger_sink(pool: AsyncPool, settings: PoolSettings) -> LedgerSink:
 
     The call the row records has already been paid for, so the write runs shielded (session.finish_shielded): a
     request cancelled meanwhile still leaves the row. Its bound is derived from settings, the pool's settings, with
-    room for two lock waits (the insert and the insert again without the record), so a stalled database cannot hold
-    the request without limit, and a pool or lock timeout inside the write ends as itself.
+    room for two whole statements (the insert and the insert again without the record), so a slow but healthy insert
+    is kept, a stalled database cannot hold the request without limit, and a pool, lock or statement timeout inside
+    the write ends as itself.
 
     Raises ValueError, before taking a connection, for a cost that is not finite: Postgres would store NaN in the
     numeric column, and the CHECK that the cost is not negative passes it. A database failure leaves as a
@@ -82,7 +83,7 @@ def pg_ledger_sink(pool: AsyncPool, settings: PoolSettings) -> LedgerSink:
     lose its record_id although the record stays; its cost is kept either way.
     """
 
-    bound_s = write_bound_s(settings, lock_waits=2)
+    bound_s = write_bound_s(settings, statements=2)
 
     async def write(row: LedgerRow) -> None:
         # Checked here and not in LedgerRow: a row that refused itself would fail inside the adapter, before the
