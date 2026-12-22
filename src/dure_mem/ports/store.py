@@ -79,13 +79,15 @@ class NewRecord:
 class LiveRecord:
     """lease_expired: a collected record whose lease has run out, because its request stopped (a crash, or a database
     error after the record committed) or is still running slowly; the next request for the same text takes it over.
-    no_change_reasons: what mark_judged stored for a record that ended with no candidate left."""
+    no_change_reasons: what mark_judged stored for a record that ended with no candidate left.
+    dedup_attached: a record that mark_attached ended, every candidate of which a revision already said."""
 
     record_id: int
     status: LiveStatus
     last_error_code: str | None
     lease_expired: bool
     no_change_reasons: tuple[str, ...]
+    dedup_attached: bool
 
 
 @dataclass(frozen=True)
@@ -102,7 +104,7 @@ class Lease:
 class RecordWriter(Protocol):
     """raw_records and record_blobs, always in the caller's own scopes: admin review does not widen them. A method that
     takes a scope refuses another one with StoreAccessError. take_over raises StoreError for a record in another
-    scope; renew, mark_judging_pending and mark_judged change nothing and answer None or False, as for a lease that is
+    scope; renew and the methods that mark a record change nothing and answer None or False, as for a lease that is
     no longer held."""
 
     async def lock_content(self, scope: ScopeRef, content_hmac: bytes) -> None:
@@ -154,6 +156,12 @@ class RecordWriter(Protocol):
         """A leased record whose judging has ended. no_change_reasons are the gate's drop reasons of a record that
         ended with no candidate left, kept so that the same text sent again gets the same answer. False, changing
         nothing, when the lease is no longer held."""
+        ...
+
+    async def mark_attached(self, lease: Lease) -> bool:
+        """A leased record whose judging has ended with every candidate attached to a revision that already says
+        the same. The record is judged, and remembers how it ended so that the same text sent again gets the same
+        answer. False, changing nothing, when the lease is no longer held."""
         ...
 
 
@@ -231,6 +239,24 @@ class RevisionSearch(Protocol):
         ...
 
 
+class RevisionSources(Protocol):
+    """The source records of revisions: the records whose text says what a revision says. A delete finds the
+    revisions that rest on a record here."""
+
+    async def attach(self, lease: Lease, revision_ids: Collection[int]) -> frozenset[int]:
+        """Add the leased record to the sources of each of revision_ids that is still current (active, and closed
+        by no release) and in the record's own scope, and return the ids of those revisions; one that already named
+        the record is returned too. A revision that is not returned was replaced, held, retracted or deleted since
+        it was read, or is in another scope.
+
+        The record's row stays locked until the transaction ends, so a delete of the record waits and then finds
+        these revisions. Nothing is added, and no id is returned, when the lease is no longer held or the record is
+        not in one of the caller's own scopes. Raises StoreAccessError when the transaction does not hold the
+        dedup_attach capability.
+        """
+        ...
+
+
 class UnitOfWork(Protocol):
     """One transaction for one caller. Repositories reached through it apply the caller's scope filter
     and take the request's pinned release id as a bind parameter.
@@ -267,6 +293,9 @@ class UnitOfWork(Protocol):
 
     @property
     def revision_search(self) -> RevisionSearch: ...
+
+    @property
+    def revision_sources(self) -> RevisionSources: ...
 
     async def commit_release_lock(self) -> int:
         """Lock the caller's org release pointer with SELECT ... FOR UPDATE until the transaction ends, and

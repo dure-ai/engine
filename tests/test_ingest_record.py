@@ -810,6 +810,19 @@ async def test_the_same_text_within_the_lease_waits_for_the_first_request(store:
     assert (again.outcome, again.reason, [kind for kind, _ in llm.calls]) == ("queued_for_judging", None, [])
 
 
+async def test_the_same_text_after_it_was_attached_is_answered_as_attached(seeded: Seeded, store: PgStore) -> None:
+    llm = FakeLlm(claims=[claim()])
+    first = admitted(await service(store, llm).record(writer(), TEXT))
+    async with store.write_tx(writer()) as uow:
+        assert await uow.records.mark_attached(first.lease)
+
+    again = outcome(await service(store, llm).record(writer(), TEXT))
+
+    assert (again, record_count(seeded)) == (RecordOutcome("dedup_attached", first.record_id), 1)
+    # Answered from the stored record: the text is not extracted a second time.
+    assert [kind for kind, _ in llm.calls] == ["extract"]
+
+
 async def test_the_same_text_after_the_lease_ran_out_takes_the_record_over(seeded: Seeded, store: PgStore) -> None:
     ingest = service(store, Crashing())
     await crash_once(ingest)
@@ -1077,6 +1090,10 @@ async def finish_pending(records: RecordWriter, lease: Lease) -> bool:
     return await records.mark_judging_pending(lease, "llm_error")
 
 
+async def finish_attached(records: RecordWriter, lease: Lease) -> bool:
+    return await records.mark_attached(lease)
+
+
 async def finish_renew(records: RecordWriter, lease: Lease) -> bool:
     return await records.renew(lease) is not None
 
@@ -1106,7 +1123,7 @@ async def wait_until_blocked_or_done(db: DbUnderTest, done: Callable[[], bool]) 
     raise AssertionError("the holder's write neither ended nor waited")
 
 
-@pytest.mark.parametrize("finish", [finish_judged, finish_pending, finish_renew])
+@pytest.mark.parametrize("finish", [finish_judged, finish_pending, finish_attached, finish_renew])
 async def test_a_holder_that_writes_while_another_request_decides_does_not_break_the_takeover(
     fresh_db: DbUnderTest, finish: Callable[[RecordWriter, Lease], Awaitable[bool]]
 ) -> None:

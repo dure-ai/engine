@@ -476,4 +476,6 @@ def _answer_for(existing: LiveRecord) -> RecordOutcome:
             # Another request holds its lease and is judging it now. Nothing has failed, so there is no reason.
             return RecordOutcome("queued_for_judging", existing.record_id)
         case "judged":
+            if existing.dedup_attached:
+                return RecordOutcome("dedup_attached", existing.record_id)
             return RecordOutcome("no_change", existing.record_id, reasons=existing.no_change_reasons)
