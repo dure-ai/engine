@@ -18,6 +18,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from dure_mem.adapters.mcp.http_answers import unavailable
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import IssuedToken
 from dure_mem.errors import StoreError, store_failure_error
@@ -29,11 +30,6 @@ security_log = logging.getLogger("dure_mem.security")
 AuthReason = Literal["TOKEN_MISSING", "TOKEN_INVALID", "TOKEN_REVOKED"]
 
 MAX_TOKEN_LENGTH = 512  # far above an issued token; stops hashing arbitrarily large header values
-
-# Seconds a client is asked to wait before sending a request again after a 503: a pool or lock wait that ran out
-# clears in about that time once the burst behind it has passed.
-RETRY_AFTER_S = 1
-
 
 class AuthFailure(Exception):
     def __init__(self, reason: AuthReason, token_id: str | None = None) -> None:
@@ -141,7 +137,7 @@ class BearerAuthMiddleware:
 
     @classmethod
     async def _store_failed(cls, error: StoreError, scope: Scope, receive: Receive, send: Send) -> None:
-        """The token store failed, so the request is refused: a 503 the client may retry after RETRY_AFTER_S when
+        """The token store failed, so the request is refused: a 503 the client may retry after Retry-After when
         store_failure_error says the same request may be sent again, as under a flood of requests (a busy server, not
         a bug, so one warning line rather than a traceback), and a 500 otherwise. The path is decoded client input,
         so %r keeps a newline in it from forging a log line."""
@@ -149,10 +145,7 @@ class BearerAuthMiddleware:
             await cls._failed(error, scope, receive, send)
             return
         security_log.warning("auth check unavailable: %s sqlstate=%s path=%r", error, error.sqlstate, scope["path"])
-        response = JSONResponse(
-            {"error": "unavailable"}, status_code=503, headers={"Retry-After": str(RETRY_AFTER_S)}
-        )
-        await response(scope, receive, send)
+        await unavailable()(scope, receive, send)
 
     @staticmethod
     async def _failed(error: Exception, scope: Scope, receive: Receive, send: Send) -> None:

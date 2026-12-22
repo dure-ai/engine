@@ -32,27 +32,21 @@ OVERRUN_S = TIME_LIMIT_S + 0.5
 def boundary_mcp(finished: set[str] | None = None) -> DureMCPServer:
     """finished: the names of the overrunning tools that ran to their end."""
     done = set[str]() if finished is None else finished
-    tools = ("whoami", "echo", "slow", "sync_overrun", "async_overrun")
+    tools = ("whoami", "echo", "slow", "async_overrun")
     mcp = DureMCPServer(MemoryAudit(), {**TOOL_RULES, **dict.fromkeys(tools, READ)})
 
     @mcp.tool()
-    def whoami(ctx: Context) -> dict[str, str]:
+    async def whoami(ctx: Context) -> dict[str, str]:
         return {"principal": tool_caller(ctx).principal_id}
 
     @mcp.tool()
-    def echo(text: str, ctx: Context) -> dict[str, int]:
+    async def echo(text: str, ctx: Context) -> dict[str, int]:
         return {"length": len(text)}
 
     @mcp.tool()
     async def slow(ctx: Context) -> dict[str, str]:
         await anyio.sleep(SLOW_TOOL_S)
         return {"done": "yes"}
-
-    @mcp.tool()
-    def sync_overrun(ctx: Context) -> dict[str, str]:
-        time.sleep(OVERRUN_S)
-        done.add("sync_overrun")
-        return {}
 
     @mcp.tool()
     async def async_overrun(ctx: Context) -> dict[str, str]:
@@ -165,12 +159,6 @@ def call_overrunning(world: World, tool: str) -> tuple[int, set[str]]:
         status = post(c, rpc("tools/call", {"name": tool, "arguments": {}}, 3), world.issue()).status_code
         time.sleep(OVERRUN_S + 0.5)
     return status, finished
-
-
-def test_a_sync_tool_keeps_running_after_the_504_and_its_effect_happens(world: World) -> None:
-    """The limit ends the wait, not the work: a sync tool runs in a worker thread of the MCP session, outside the
-    request's cancel scope, so a write it makes can still commit after the caller got 504."""
-    assert call_overrunning(world, "sync_overrun") == (504, {"sync_overrun"})
 
 
 def test_an_async_tool_is_cancelled_at_the_limit(world: World) -> None:

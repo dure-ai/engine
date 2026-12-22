@@ -2,7 +2,9 @@
 that wires it to Postgres and runs it.
 
 The bearer middleware wraps the whole host, so the MCP route and REST routes pass the same token verifier.
-Only /healthz is public. The time limit wraps the bearer check too, so a slow token lookup counts against it.
+Only /healthz is public. The time limit wraps the bearer check too, so a slow token lookup counts against it, and the
+request cap wraps both, so a request over it costs no token lookup and starts no time limit.
+Every route and tool is async: on the event loop a sync one would be handed to a worker thread.
 The MCP route checks its own Host and Origin headers and body size, from the same settings.
 """
 
@@ -21,6 +23,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from dure_mem.adapters.mcp.auth import BearerAuthMiddleware, TokenVerifier
 from dure_mem.adapters.mcp.call_writes import note_write_committed
 from dure_mem.adapters.mcp.entry import DureMCPServer
+from dure_mem.adapters.mcp.request_cap import RequestCapMiddleware
 from dure_mem.adapters.mcp.time_limit import RequestTimeLimitMiddleware
 from dure_mem.config import APP_URL_ENV, DbSettings, PoolSettings, ServerSettings
 from dure_mem.errors import DbConnectError, DbRoleError
@@ -58,7 +61,7 @@ def create_app(verifier: TokenVerifier, mcp: DureMCPServer, settings: ServerSett
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
     @app.get("/healthz")
-    def healthz() -> dict[str, str]:
+    async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
     # Take the MCP route itself rather than mounting the MCP app: a root mount would shadow REST routes added
@@ -70,12 +73,14 @@ def create_app(verifier: TokenVerifier, mcp: DureMCPServer, settings: ServerSett
     # transport defines for that; a client that got a stream instead would hold it open until the time limit cut
     # it, and open it again. This route comes before the MCP route, so it answers GET first.
     @app.get(MCP_PATH, include_in_schema=False)
-    def no_event_stream() -> Response:
+    async def no_event_stream() -> Response:
         return Response(status_code=405, headers={"Allow": "POST"})
 
     app.router.routes.extend(mcp_app.routes)
     app.add_middleware(BearerAuthMiddleware, verifier=verifier, public_paths=PUBLIC_PATHS)
-    app.add_middleware(RequestTimeLimitMiddleware, limit_s=settings.request_time_limit_s)  # added last: outermost
+    app.add_middleware(RequestTimeLimitMiddleware, limit_s=settings.request_time_limit_s)
+    # Added last: outermost.
+    app.add_middleware(RequestCapMiddleware, limit=settings.max_concurrent_requests, public_paths=PUBLIC_PATHS)
     return app
 
 
@@ -108,7 +113,8 @@ _DESCRIPTION = f"""Serve the engine over MCP Streamable HTTP, in one process, on
 
 environment:
   {APP_URL_ENV}  the dure_app role's connection string (required)
-  DURE_PORT, DURE_ALLOWED_HOSTS, DURE_ALLOWED_ORIGINS, DURE_MAX_REQUEST_BODY_BYTES, DURE_REQUEST_TIME_LIMIT_S
+  DURE_PORT, DURE_ALLOWED_HOSTS, DURE_ALLOWED_ORIGINS, DURE_MAX_REQUEST_BODY_BYTES, DURE_REQUEST_TIME_LIMIT_S,
+  DURE_MAX_CONCURRENT_REQUESTS
     see docs/operations/team-deployment.md
 
 exit status:

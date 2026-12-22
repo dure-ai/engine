@@ -14,6 +14,7 @@ from typing import TypeIs, override
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.shared._callable_inspection import is_async_callable
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
     CallToolResult,
@@ -113,10 +114,14 @@ class DureMCPServer(MCPServer):
         structured_output: bool | None = None,
     ) -> None:
         """The @tool() decorator registers through here, so a tool without an entry rule fails at registration
-        and can never be called."""
+        and can never be called. So does a tool that is not async: the SDK would run it in a worker thread, and on
+        the event loop every wait is awaited instead. The check is the SDK's own, so it agrees with how the SDK
+        decides to await a tool."""
         tool_name = name or fn.__name__
         if tool_name not in self._rules:
             raise RuntimeError(f"tool {tool_name} has no entry rule")
+        if not is_async_callable(fn):
+            raise RuntimeError(f"tool {tool_name} is not async; the SDK would run it in a worker thread")
         super().add_tool(
             fn,
             name=tool_name,

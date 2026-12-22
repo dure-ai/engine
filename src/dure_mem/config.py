@@ -214,6 +214,7 @@ ALLOWED_HOSTS_ENV = "DURE_ALLOWED_HOSTS"
 ALLOWED_ORIGINS_ENV = "DURE_ALLOWED_ORIGINS"
 MAX_REQUEST_BODY_ENV = "DURE_MAX_REQUEST_BODY_BYTES"
 REQUEST_TIME_LIMIT_ENV = "DURE_REQUEST_TIME_LIMIT_S"
+MAX_CONCURRENT_REQUESTS_ENV = "DURE_MAX_CONCURRENT_REQUESTS"
 
 # A model call with less time than this left before its request's time limit is not sent: it would most likely be cut
 # off once sent, and be charged its whole reservation for no answer. A chat answer takes seconds; an embedding
@@ -275,7 +276,8 @@ class ServerSettings:
 
     max_request_body_bytes bounds the body of an MCP request (413 above it). request_time_limit_s bounds how long
     a caller waits for a response to start (504 after it); it does not stop every kind of work the request started,
-    see adapters/mcp/time_limit.py.
+    see adapters/mcp/time_limit.py. max_concurrent_requests bounds the requests in flight at once (503 above it, see
+    adapters/mcp/request_cap.py); the default is above the burst of 80 requests a team server is sized for.
     """
 
     host: str = "127.0.0.1"
@@ -284,6 +286,7 @@ class ServerSettings:
     allowed_origins: tuple[str, ...] = ()
     max_request_body_bytes: int = 4 * 1024 * 1024  # the MCP SDK's own default
     request_time_limit_s: float = 120.0
+    max_concurrent_requests: int = 128
 
     def __post_init__(self) -> None:
         if not self.host.strip():
@@ -313,6 +316,8 @@ class ServerSettings:
             problems.append(f"{MAX_REQUEST_BODY_ENV} must be at least 1, got {self.max_request_body_bytes}")
         if not (math.isfinite(self.request_time_limit_s) and self.request_time_limit_s > 0):
             problems.append(f"{REQUEST_TIME_LIMIT_ENV} must be a finite number above 0, got {self.request_time_limit_s!r}")
+        if self.max_concurrent_requests < 1:
+            problems.append(f"{MAX_CONCURRENT_REQUESTS_ENV} must be at least 1, got {self.max_concurrent_requests}")
         if problems:
             raise ValueError("invalid server settings: " + "; ".join(problems))
 
@@ -337,6 +342,7 @@ class ServerSettings:
             allowed_origins=_env_list(ALLOWED_ORIGINS_ENV),
             max_request_body_bytes=_env_number(MAX_REQUEST_BODY_ENV, int, defaults.max_request_body_bytes),
             request_time_limit_s=_env_number(REQUEST_TIME_LIMIT_ENV, float, defaults.request_time_limit_s),
+            max_concurrent_requests=_env_number(MAX_CONCURRENT_REQUESTS_ENV, int, defaults.max_concurrent_requests),
         )
 
 

@@ -33,6 +33,7 @@ The engine reads these from the environment. An empty variable counts as unset.
 | `DURE_ALLOWED_ORIGINS` | unset | `https://mem.example.com`. Only `https://` origins are accepted. Unlike the host, an origin **keeps a port other than 443** (`https://mem.example.com:8443`), because a browser sends it that way. A request with another `Origin` header gets 403; a request without one, as MCP clients outside a browser send it, is not checked for it. Needs `DURE_ALLOWED_HOSTS`. Left unset while `DURE_ALLOWED_HOSTS` is set, no origin is allowed: any request that carries an `Origin` header gets 403. |
 | `DURE_MAX_REQUEST_BODY_BYTES` | `4194304` (4 MiB) | Keep `client_max_body_size` in the proxy the same. Above it: 413. |
 | `DURE_REQUEST_TIME_LIMIT_S` | `120` | Keep `proxy_read_timeout` in the proxy above it. After it: 504 `{"error": "timeout"}`. Keep it well above 5: a model call is not started with less than 5 seconds (chat) or 2 seconds (embedding) left before the limit, and `dure-serve` logs a warning at startup for a limit of 5 or less, which would refuse every chat call. |
+| `DURE_MAX_CONCURRENT_REQUESTS` | `128` | The requests the engine serves at once. Above it a request is answered 503 `{"error": "unavailable"}` with `Retry-After: 1` at once, before its token is checked. Keep it above the team's busiest burst (the default is sized for about 10 people with 2 agents each, bursting to 80 requests). `/healthz` is never counted or refused. |
 
 Neither `DURE_ALLOWED_HOSTS` nor `DURE_ALLOWED_ORIGINS` takes `:*`. The MCP SDK matches an entry ending in `:*`
 only when the header carries a port, so it would refuse the usual portless request; `dure-serve` refuses such a
@@ -168,9 +169,17 @@ limits each client to 20 requests a second (bursts of 40) and 20 open connection
 usually holds a whole /64. A small team's agents stay well below these. Clients behind one NAT address share the
 limits, so raise them if the whole team comes through one address.
 
+**Concurrent requests.** Every request runs on one event loop, so nothing but `DURE_MAX_CONCURRENT_REQUESTS` limits
+how many are admitted: a request waiting for a database connection or for a model call's slot holds its place, its
+body and its task while it waits. A request over the cap is refused before its token check, so it costs no database
+work, and it does not wait for a place: the client sends it again after `Retry-After`. The cap does not tell a search
+from a model call, so while it has room a search runs at once, and when it is full a search is refused like any
+request. The cap protects the engine, not each client's share of it: the proxy's per-client limits above still keep
+one client from taking every place.
+
 **MCP protocol versions.** The engine serves the protocol versions reached through the `initialize` handshake,
 up to 2025-11-25. Protocol 2026-07-28 is not served yet: the MCP SDK sends it down a second request path, which
-needs headers the template does not forward and where the time limit does not end the wait for a sync tool. The
+needs headers the template does not forward. The
 template answers 400 to a request whose `Mcp-Protocol-Version` is any other value. The engine answers `GET /mcp`
 with 405: it is stateless and opens no event stream, and clients treat 405 as "no stream" rather than reopening it.
 

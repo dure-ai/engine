@@ -79,41 +79,41 @@ def build_mcp(audit: AuditPort) -> DureMCPServer:
     mcp = DureMCPServer(audit, rules)
 
     @mcp.tool()
-    def whoami(ctx: Context) -> dict[str, str]:
+    async def whoami(ctx: Context) -> dict[str, str]:
         caller = tool_caller(ctx)
         return {"principal": caller.principal_id, "team": caller.team_id, "role": caller.role}
 
     @mcp.tool()
-    def echo_count(count: int, ctx: Context) -> dict[str, int]:
+    async def echo_count(count: int, ctx: Context) -> dict[str, int]:
         return {"count": count}
 
     @mcp.tool()
-    def stale(ctx: Context) -> dict[str, str]:
+    async def stale(ctx: Context) -> dict[str, str]:
         raise DureError("STALE_CHANGE_SET", "the proposal changed", new_change_set_id=42)
 
     @mcp.tool()
-    def crash(ctx: Context) -> dict[str, str]:
+    async def crash(ctx: Context) -> dict[str, str]:
         _ = Strict.model_validate({"n": "not a number"})  # a bug in our code, not the caller's input
         return {}
 
     @mcp.tool()
-    def expected_failure(ctx: Context) -> dict[str, str]:
+    async def expected_failure(ctx: Context) -> dict[str, str]:
         raise ToolError("the tool chose to fail")
 
     @mcp.tool()
-    def protocol_error(ctx: Context) -> dict[str, str]:
+    async def protocol_error(ctx: Context) -> dict[str, str]:
         raise MCPError(-32042, "the tool raised a protocol error")
 
     @mcp.tool()
-    def memory_policy(ctx: Context) -> dict[str, str]:
+    async def memory_policy(ctx: Context) -> dict[str, str]:
         return {"policy": "ok"}
 
     @mcp.tool()
-    def memory_delete(action: str, ctx: Context) -> dict[str, str]:
+    async def memory_delete(action: str, ctx: Context) -> dict[str, str]:
         return {"ran": action}
 
     @mcp.tool()
-    def memory_decide(ctx: Context) -> dict[str, str]:
+    async def memory_decide(ctx: Context) -> dict[str, str]:
         return {"decided": "yes"}
 
     return mcp
@@ -280,7 +280,7 @@ def test_a_store_failure_in_a_tool_gets_a_retryable_code_only_when_it_may_be_sen
     mcp = build_mcp(audit)
 
     @mcp.tool()
-    def store_failure(kind: str, ctx: Context) -> dict[str, str]:
+    async def store_failure(kind: str, ctx: Context) -> dict[str, str]:
         raise STORE_FAILURES[kind]
 
     with TestClient(create_app(world.verifier, mcp), base_url="http://127.0.0.1:8000") as client:
@@ -554,8 +554,21 @@ def test_a_tool_without_an_entry_rule_cannot_be_registered(audit: MemoryAudit) -
     with pytest.raises(RuntimeError, match="no entry rule"):
 
         @mcp.tool()
-        def unruled() -> dict[str, str]:
+        async def unruled() -> dict[str, str]:
             return {}
+
+
+def test_a_sync_tool_cannot_be_registered(audit: MemoryAudit) -> None:
+    """The SDK would run a sync tool in a worker thread; on the event loop every tool awaits instead."""
+    mcp = DureMCPServer(audit, {**TOOL_RULES, "blocking": READ})
+    with pytest.raises(RuntimeError, match="blocking is not async"):
+
+        @mcp.tool()
+        def blocking() -> dict[str, str]:
+            return {}
+
+    assert [t.name for t in anyio.run(mcp.list_tools)] == []
+
 
 
 # Whether a caller may send the same call again, per code, written here on its own.
