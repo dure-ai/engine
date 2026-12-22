@@ -341,6 +341,17 @@ def test_org_seed_matches_only_the_same_principals(current: set[tuple[str, str, 
         ("dave", "core\u3164", "member", "prints as nothing"),
         ("\u0301ada", "core", "member", "combining mark"),
         ("dave", "\u0903core", "member", "combining mark"),
+        ("Dave", "core", "member", "lowercase"),
+        ("dave", "Core", "member", "lowercase"),
+        ("\uff44ave", "core", "member", "NFKC"),
+        ("dave", "\ufb01n", "member", "NFKC"),
+        ("dave\u00b2", "core", "member", "NFKC"),
+        ("\uffa1", "core", "member", "NFKC"),
+        ("\u3131\uff41", "core", "member", "NFKC"),
+        ("\uff41\u3131", "core", "member", "NFKC"),
+        ("\u1100", "core", "member", "conjoining Hangul jamo"),
+        ("dave", "\u1100\ud300", "member", "conjoining Hangul jamo"),
+        ("dave", "core\ud7b0", "member", "conjoining Hangul jamo"),
         ("dave", "core", "superadmin", "role"),
     ],
     ids=[
@@ -348,7 +359,10 @@ def test_org_seed_matches_only_the_same_principals(current: set[tuple[str, str, 
         "id-wildcard", "id-seed", "id-engine", "id-seed-capitalised", "id-engine-upper", "team-wildcard",
         "id-colon", "team-colon", "id-decomposed", "team-decomposed-hangul", "id-angstrom-sign",
         "id-hangul-filler", "id-after-hangul-filler", "id-after-variation-selector", "id-braille-blank",
-        "id-null-notehead", "team-after-hangul-filler", "id-leading-mark", "team-leading-spacing-mark", "role",
+        "id-null-notehead", "team-after-hangul-filler", "id-leading-mark", "team-leading-spacing-mark",
+        "id-capitalised", "team-capitalised", "id-fullwidth", "team-ligature", "id-superscript",
+        "id-halfwidth-jamo", "id-compatibility-jamo-then-fullwidth", "id-fullwidth-then-compatibility-jamo",
+        "id-lone-conjoining-jamo", "team-conjoining-jamo", "team-old-hangul-jamo", "role",
     ],
 )
 def test_principal_record_refuses_unusable_values(principal_id: str, team_id: str, role: str, problem: str) -> None:
@@ -374,12 +388,19 @@ def test_principal_record_refuses_a_character_that_prints_as_nothing(code_point:
         _ = PrincipalRecord(f"ada{chr(code_point)}", "core", "member")
 
 
-# x with an acute accent has no single code point, so the mark stays in NFC. The compatibility jamo is NFC too:
-# only the compatibility forms (NFKC, NFKD) replace it.
+# x with an acute accent has no single code point, so the mark stays in NFC. NFKC would replace the compatibility
+# jamo, alone or next to another, with conjoining jamo, but the rule keeps them: they are what a keyboard types.
+# Lowercase leaves scripts without letter case alone, and ß is lowercase.
 @pytest.mark.parametrize(
     "name",
-    ["caf\u00e9", "\ub450\ub808", "x\u0301", "\u3131\ud300"],
-    ids=["latin", "hangul", "mark-without-a-composed-form", "compatibility-jamo"],
+    [
+        "caf\u00e9", "\ub450\ub808", "x\u0301", "\u3131\ud300", "\u3131", "\u3131\u314f", "dev\ud300",
+        "stra\u00dfe", "\u0430da",
+    ],
+    ids=[
+        "latin", "hangul", "mark-without-a-composed-form", "compatibility-jamo", "lone-compatibility-jamo",
+        "compatibility-jamo-pair", "latin-and-hangul", "sharp-s", "cyrillic-look-alike",
+    ],
 )
 def test_principal_record_allows_nfc_text_outside_ascii(name: str) -> None:
     principal = PrincipalRecord(name, name, "member")
@@ -667,8 +688,11 @@ NAMING_COMMANDS = {
 @pytest.mark.parametrize("command", list(NAMING_COMMANDS))
 @pytest.mark.parametrize(
     "principal_id",
-    ["engine", "Seed", "a:b", "cafe\u0301", "ada\u3164", "\u0301ada"],
-    ids=["reserved", "reserved-capitalised", "colon", "decomposed", "prints-as-nothing", "leading-mark"],
+    ["engine", "Seed", "a:b", "cafe\u0301", "ada\u3164", "\u0301ada", "Ada", "\uff41da", "\u1100"],
+    ids=[
+        "reserved", "reserved-capitalised", "colon", "decomposed", "prints-as-nothing", "leading-mark",
+        "capitalised", "fullwidth", "conjoining-jamo",
+    ],
 )
 def test_commands_that_name_a_principal_reach_a_stored_id_the_rules_now_refuse(
     db: DbUnderTest, capsys: pytest.CaptureFixture[str], principal_id: str, command: str
@@ -860,7 +884,7 @@ def _caller_in(org_id: str) -> CallerPrincipal:
     return CallerPrincipal(org_id, "ada", "core", "admin", "human", frozenset({"memory:read"}))
 
 
-@pytest.mark.parametrize("org_id", ["acme:eu", "*", "ACME"], ids=["separator", "star", "upper-case"])
+@pytest.mark.parametrize("org_id", ["acme:eu", "*", "\ub450\ub808"], ids=["separator", "star", "hangul"])
 def test_an_org_the_operator_seeds_is_usable_by_its_callers(
     db: DbUnderTest, capsys: pytest.CaptureFixture[str], org_id: str
 ) -> None:
@@ -885,8 +909,14 @@ def test_an_org_the_operator_seeds_is_usable_by_its_callers(
         ("cafe\u0301", "org id must be in Unicode normalization form NFC, got 'cafe\\u0301'"),
         ("\u3164", "org id must not contain a character that prints as nothing, got '\\u3164'"),
         ("\u0301acme", "org id must not start with a combining mark, got '\\u0301acme'"),
+        ("ACME", "org id must be lowercase, got 'ACME'"),
+        ("\uff41cme", "org id must be in Unicode normalization form NFKC, got '\\uff41cme'"),
+        ("\u1100", "org id must not contain a conjoining Hangul jamo, got '\\u1100'"),
     ],
-    ids=["blank", "padded", "unprintable", "decomposed", "prints-as-nothing", "leading-mark"],
+    ids=[
+        "blank", "padded", "unprintable", "decomposed", "prints-as-nothing", "leading-mark", "upper-case",
+        "fullwidth", "conjoining-jamo",
+    ],
 )
 def test_the_operator_and_its_callers_refuse_an_org_id_with_one_message(
     db: DbUnderTest, capsys: pytest.CaptureFixture[str], org_id: str, problem: str
@@ -974,6 +1004,11 @@ UNUSABLE_ARGUMENTS = {
     "add-principal-leading-mark": _add(principal="\u0301ada"),
     "add-team-hangul-filler": _add(team="core\u3164"),
     "add-org-hangul-filler": _add(org="acme\u3164"),
+    "add-principal-capitalised": _add(principal="Bob"),
+    "add-team-capitalised": _add(team="Core"),
+    "add-org-upper": _add(org="ACME"),
+    "add-principal-fullwidth": _add(principal="\uff42ob"),
+    "add-team-conjoining-jamo": _add(team="\u1100"),
     "add-role": _add(role="owner"),
     "set-role-role": ("principal", "set-role", "--org", "acme", "--principal", "bob", "--role", "owner"),
     "list-principal-tab": ("token", "list", "--org", "acme", "--principal", "bob\tx"),
@@ -993,6 +1028,9 @@ UNUSABLE_ARGUMENTS = {
     "seed-admin-hangul-filler": _seed(admin="ada\u3164"),
     "seed-team-leading-mark": _seed(team="\u0301core"),
     "seed-member-variation-selector": _seed("ada", "core", "bob\ufe0f:core:member"),
+    "seed-admin-capitalised": _seed(admin="Ada"),
+    "seed-team-fullwidth": _seed(team="\uff43ore"),
+    "seed-member-team-capitalised": _seed("ada", "core", "bob:Core:member"),
 }
 
 
