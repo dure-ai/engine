@@ -10,13 +10,11 @@ import anyio
 import anyio.lowlevel
 import psycopg
 import pytest
-from psycopg_pool import AsyncConnectionPool
 
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import content_hmac
 from dure_mem.errors import ConnectionLostError
 from dure_mem.infra.postgres import session
-from dure_mem.infra.postgres.connection_type import AsyncConnection
 from dure_mem.infra.postgres.pool import CLIENT_CHECK_S
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.store import NewRecord, UnitOfWork
@@ -223,31 +221,33 @@ async def test_a_rollback_that_does_not_finish_in_time_closes_the_connection(
 # Cleanup that fails or stalls
 
 
-async def test_a_return_to_the_pool_that_runs_past_its_bound_does_not_lose_the_pools_connection(
-    seeded: Seeded, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+async def test_a_cancelled_return_that_waits_for_the_pools_lock_keeps_the_pools_connection(
+    seeded: Seeded, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real_putconn = AsyncConnectionPool.putconn
-    stalled: list[None] = []
+    # Once the connection is idle, the real putconn waits only for the pool's own lock. Hold that lock past SETTLE_S
+    # while a cancelled transaction gives its connection back: a bounded return cut short there would lose the slot.
+    monkeypatch.setattr(session, "SETTLE_S", 0.2)
+    async with open_store(seeded.db.app_url, ONE_CONNECTION) as (store, pool):
+        lock_held = anyio.Event()
 
-    async def stall_the_first_return(pool: AsyncConnectionPool[AsyncConnection], conn: AsyncConnection) -> None:
-        if not stalled:
-            stalled.append(None)
-            await anyio.sleep_forever()
-        await real_putconn(pool, conn)
+        async def hold_the_pools_lock() -> None:
+            async with pool._lock:  # pyright: ignore[reportPrivateUsage]
+                lock_held.set()
+                await anyio.sleep(0.6)
 
-    async with open_store(seeded.db.app_url, ONE_CONNECTION) as (store, _):
-        with monkeypatch.context() as patch:
-            patch.setattr(session, "SETTLE_S", 0.2)
-            patch.setattr(AsyncConnectionPool, "putconn", stall_the_first_return)
-            async with store.read_tx(caller()) as uow:
-                _ = await uow.releases.current_id()
+        async with anyio.create_task_group() as tasks:
+            with anyio.move_on_after(0.3):
+                async with store.read_tx(caller()) as uow:
+                    _ = await uow.releases.current_id()
+                    tasks.start_soon(hold_the_pools_lock)
+                    await lock_held.wait()
+                    await anyio.sleep_forever()
 
         # One connection: a return that left it counted as checked out would end this in PoolTimeout.
         async with store.read_tx(caller()) as uow:
             release = await uow.releases.current_id()
 
     assert release > 0
-    assert "returning a connection to the pool did not finish within 0.2 s" in caplog.text
 
 
 async def test_a_rollback_that_raises_does_not_replace_the_error_of_the_block(

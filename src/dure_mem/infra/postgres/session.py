@@ -5,10 +5,11 @@ Every psycopg and psycopg_pool error raised inside the store's transactions leav
 
 Cancellation. The store runs on the event loop, where an anyio cancel (the request time limit, a client that went
 away) arrives at any await, and inside a cancelled scope it arrives again at every later await. So each step that
-must finish once the transaction's block is over (the rollback, the commit, the return to the pool) runs shielded with
-its own bound, SETTLE_S, so a stalled server cannot hold a cancelled request without limit. A connection whose
-rollback or commit does not finish within it is closed, and the pool drops it. After a cancel, a transaction gives its
-connection back within about 2 x SETTLE_S (the rollback, then the return).
+must finish once the transaction's block is over runs shielded. The rollback and the commit wait on the server, so each
+has its own bound, SETTLE_S, and a stalled server cannot hold a cancelled request without limit; a connection whose
+rollback or commit does not finish within it is closed, and the pool drops it. The return to the pool does no network
+I/O and is shielded without a bound. So after a cancel, a transaction gives its connection back within about SETTLE_S
+(the rollback or the commit), plus however long the pool's own lock is held.
 
 A cancel during a statement closes the connection without cancelling the statement on the server: psycopg's own
 server-side cancel is an await, and the same cancel interrupts it. The server notices the closed connection within
@@ -45,8 +46,8 @@ logger = logging.getLogger(__name__)
 
 Query = sql.SQL | sql.Composed
 
-# The bound on each shielded step: the rollback, the commit and the return to the pool. It bounds every COMMIT, not only
-# a cancelled one, so a commit that runs past it ends as a ConnectionLostError whose outcome is unknown.
+# The bound on each shielded step that waits on the server: the rollback and the commit. It bounds every COMMIT, not
+# only a cancelled one, so a commit that runs past it ends as a ConnectionLostError whose outcome is unknown.
 SETTLE_S = 5.0
 
 # A read transaction runs READ ONLY; a write transaction may write, and a write lost at COMMIT may have committed.
@@ -134,26 +135,17 @@ async def _rollback(conn: AsyncConnection) -> None:
 
 
 async def _give_back(pool: AsyncPool, conn: AsyncConnection) -> None:
-    """Return conn to pool. A return that fails or runs past SETTLE_S would leave the connection counted as checked
-    out for good, so conn is then closed and returned again: the pool drops a closed connection and opens another."""
-    if await _returned(pool, conn):
-        return
-    await _close(conn)
-    if not await _returned(pool, conn):
-        logger.error("the pool did not take back a closed connection; it may count one connection too many")
-
-
-async def _returned(pool: AsyncPool, conn: AsyncConnection) -> bool:
-    with anyio.move_on_after(SETTLE_S, shield=True) as bound:
+    """Return conn to pool, shielded and without a bound. Once _rollback has left conn idle or closed, and as the pool
+    has no reset callback, putconn does no network I/O: it waits only for the pool's own lock. A bound would gain
+    nothing there, and cutting putconn short after it has started would lose the connection's place in the pool for
+    good. A failure is logged and never replaces the error being handled."""
+    with anyio.CancelScope(shield=True):
         try:
             await pool.putconn(conn)
         except Exception as e:  # noqa: BLE001 - cleanup must not replace the error being handled
-            logger.warning("returning a connection to the pool failed (%s)", type(e).__name__)
-            return False
-    if bound.cancelled_caught:
-        logger.warning("returning a connection to the pool did not finish within %s s", SETTLE_S)
-        return False
-    return True
+            logger.error(
+                "returning a connection to the pool failed (%s); it may stay counted as in use", type(e).__name__
+            )
 
 
 @asynccontextmanager

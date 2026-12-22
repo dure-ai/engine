@@ -224,8 +224,8 @@ class Admitted:
 
 
 # How long a cancelled request may spend moving its record to judging_pending before the cancel goes on. The write's
-# own commit and the return of its connection are shielded with the store's bound (session.SETTLE_S) each, so a
-# stalled database can hold the cancel for up to about PARK_S + 2 x SETTLE_S, 15 s with the defaults.
+# own commit (or rollback) is shielded with the store's bound, session.SETTLE_S, so a stalled database can hold the
+# cancel for up to about PARK_S + SETTLE_S, 10 s with the defaults, plus however long the pool's own lock is held.
 PARK_S = 5.0
 
 

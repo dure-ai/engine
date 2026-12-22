@@ -26,7 +26,7 @@ from dure_mem.errors import DbConnectError, DbRoleError
 from dure_mem.infra.postgres.entry_audit import PgEntryAudit
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool, open_pool
 from dure_mem.infra.postgres.role_check import verify_pool_role
-from dure_mem.infra.postgres.sync_pool import SyncPool, open_sync_pool  # noqa: TID251 - Temporary: see _serve. Removed by #122.
+from dure_mem.infra.postgres.sync_pool import SyncPool, open_sync_pool  # noqa: TID251 - Temporary: see main. Removed by #122.
 from dure_mem.infra.postgres.token_store import PgTokenStore
 from dure_mem.infra.postgres.uow import PgStore
 
@@ -156,9 +156,8 @@ async def _serve(url: str, sync_pool: SyncPool, pool_settings: PoolSettings, set
     try:
         # One process. The LLM adapter keeps the cost budget and the per-key concurrency slots in process memory,
         # so a second worker would double the budget cap and the per-key call limit, and each process would open
-        # its own pool. Server.serve runs this one process on this loop, which the pool above is bound to; it starts
-        # no workers, so WEB_CONCURRENCY, which some platforms set, changes nothing. Restarts are the host's job
-        # (systemd, a container restart policy).
+        # its own pool. Server.serve runs this one process on this loop, which the pool above is bound to, and starts
+        # no workers. Restarts are the host's job (systemd, a container restart policy).
         # The proxy keeps the access log; uvicorn's would show query strings. No proxy headers are trusted:
         # identity comes from the token, and the proxy sends none.
         config = uvicorn.Config(
@@ -168,6 +167,9 @@ async def _serve(url: str, sync_pool: SyncPool, pool_settings: PoolSettings, set
             access_log=False,
             proxy_headers=False,
             server_header=False,
+            # Server.serve never reads workers, but without it uvicorn.Config parses WEB_CONCURRENCY, which some
+            # platforms set, with int(): an empty or non-numeric value would stop the server after its pools opened.
+            workers=1,
         )
         await uvicorn.Server(config).serve()
     finally:
