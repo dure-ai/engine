@@ -276,7 +276,7 @@ class FailingStore:
     "failure",
     [
         StoreUnavailableError("no database connection became free in time", retryable=True),
-        LockTimeoutError("a lock wait passed lock_timeout; the transaction cannot commit"),
+        LockTimeoutError("a lock wait passed lock_timeout; the transaction cannot commit", sqlstate="55P03"),
     ],
     ids=["pool-timeout", "lock-timeout"],
 )
@@ -287,9 +287,10 @@ def test_a_store_failure_the_client_may_retry_is_a_503_and_one_warning_without_a
     world.verifier.lookup = FailingStore(failure).find_token
     response = TestClient(app_with_whoami(world)).get("/whoami", headers={"Authorization": "Bearer dure_x"})
     assert (response.status_code, response.json()) == (503, {"error": "unavailable"})
+    assert response.headers["retry-after"] == "1"
     [record] = caplog.records
     assert (record.levelno, record.exc_info) == (logging.WARNING, None)
-    assert record.getMessage() == f"auth check unavailable: {failure} path='/whoami'"
+    assert record.getMessage() == f"auth check unavailable: {failure} sqlstate={failure.sqlstate} path='/whoami'"
 
 
 @pytest.mark.parametrize(

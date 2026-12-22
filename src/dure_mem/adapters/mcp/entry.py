@@ -30,7 +30,7 @@ from dure_mem.adapters.mcp.auth import caller_of
 from dure_mem.adapters.mcp.call_writes import CallWrites, tool_call
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import Scope
-from dure_mem.errors import STORE_FAILURE_MESSAGES, DureError, StoreError, store_failure_code
+from dure_mem.errors import DureError, StoreError, store_failure_error
 from dure_mem.ports.audit import ROLE_REFUSAL, SCOPE_REFUSAL, AuditPort, EntryRefusal
 
 logger = logging.getLogger(__name__)
@@ -78,6 +78,7 @@ TOOL_RULES: Mapping[str, EntryRule] = MappingProxyType(
 # Rows that depend on the action argument. Only an exact match selects one; any other value, a missing action
 # or one of another type gets the tool's own row, which is the stricter one.
 ACTION_RULES: Mapping[tuple[str, str], EntryRule] = MappingProxyType({("memory_delete", "request_delete"): WRITE})
+
 
 def _is_http_request(value: object) -> TypeIs[Request]:
     # isinstance alone narrows to Request[Unknown]: the SDK types the request as Any, and Request is generic.
@@ -163,8 +164,16 @@ class DureMCPServer(MCPServer):
             raise
         except MCPError:
             raise
+        except StoreError as e:
+            # The entry check refused the call and could not write its audit row. The call stays refused; the caller
+            # gets the same answer as for that failure anywhere else in a tool, so it may send a call again only when
+            # the store failure says so.
+            error = _retryable_store_failure(name, e)
+            if error is None:
+                raise UnexpectedToolError(f"Error executing tool {name}") from e
+            return _error_result(error)
         except Exception as e:
-            # Raised by the entry check itself (audit store down, no caller): keep its text on the server.
+            # Raised by the entry check itself (no caller, a bug): keep its text on the server.
             raise UnexpectedToolError(f"Error executing tool {name}") from e
 
     async def _check_entry(self, tool: Tool, arguments: Mapping[str, object], context: Context | None) -> None:
@@ -201,14 +210,18 @@ def _retryable_store_failure(tool: str, failure: StoreError) -> DureError | None
     """The retryable envelope error for a store failure, logged, or None when it is a server error. A tool whose
     failure needs another code, such as DELETE_FAILED for a lock timeout while deleting, raises that DureError
     itself."""
-    code = store_failure_code(failure)
-    if code is None:
+    error = store_failure_error(failure)
+    if error is None:
         return None
     # The SDK logs only the failures it raises; this one reaches the caller as an envelope instead.
     logger.warning(
-        "tool %s failed with %s (sqlstate %s); the caller gets %s", tool, type(failure).__name__, failure.sqlstate, code
+        "tool %s failed with %s (sqlstate %s); the caller gets %s",
+        tool,
+        type(failure).__name__,
+        failure.sqlstate,
+        error.error_code,
     )
-    return DureError(code, STORE_FAILURE_MESSAGES[code])
+    return error
 
 
 def _error_result(error: DureError) -> CallToolResult:

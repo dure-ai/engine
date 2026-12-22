@@ -2,12 +2,13 @@
 
 The errors fall into four families, each answered in one place:
 
-- Startup refusals (DbConnectError, DbRoleError, EmbeddingModelError) stop dure-serve or a dure command with an exit
-  status; no request ever sees them.
+- Startup refusals (DbConnectError, DbRoleError) stop dure-serve or a dure command with an exit status; no request
+  ever sees them. EmbeddingModelError is the refusal of a startup check too (verify_embedding_model); the command
+  that runs that check decides its exit status.
 - The pipeline signal (LlmUnavailableError) is not an error to the caller: the pipeline moves the record to
   judging_pending, and memory_record answers queued_for_judging.
 - Store failures (StoreError and its subclasses) leave the store as they are. At each request boundary
-  store_failure_code decides whether the caller may send the same request again; any other store failure is a
+  store_failure_error decides whether the caller may send the same request again; any other store failure is a
   server error there.
 - The caller contract (ErrorCode, RETRYABLE, DureError) is what a tool call fails with; the MCP entry turns a
   DureError into the tool error envelope.
@@ -74,7 +75,7 @@ class LlmUnavailableError(Exception):
         self.reason: LlmFailureReason = reason
 
 
-# ---- Store failures: retryable or a server error, decided by store_failure_code at each request boundary.
+# ---- Store failures: retryable or a server error, decided by store_failure_error at each request boundary.
 
 
 class StoreError(Exception):
@@ -159,30 +160,6 @@ class CommitRefusedError(StoreError):
     rolled back instead of committing a partial write; the first caught failure is the cause."""
 
 
-def store_failure_code(failure: StoreError) -> ErrorCode | None:
-    """The code for a store failure the caller may send again unchanged, or None when it is a server error.
-
-    The one rule for every request boundary (the tool entry, the bearer check), so they cannot answer the same
-    failure differently. A connection lost in a write is not retryable: whether the write committed is unknown, and
-    no code says so."""
-    match failure:
-        case StoreUnavailableError(retryable=True):
-            return "STORE_UNAVAILABLE"
-        case LockTimeoutError():
-            return "LOCK_TIMEOUT"
-        case _:
-            return None
-
-
-# What the caller, and the log line, are told for each code store_failure_code returns.
-STORE_FAILURE_MESSAGES: Mapping[ErrorCode, str] = MappingProxyType(
-    {
-        "STORE_UNAVAILABLE": "the database is unavailable; the same call may be sent again",
-        "LOCK_TIMEOUT": "a lock wait timed out; the same call may be sent again",
-    }
-)
-
-
 # ---- The caller contract: the tool error envelope.
 
 # The codes a tool call can fail with. app/ services decide several of them (a stale change set, a
@@ -258,3 +235,21 @@ class DureError(Exception):
                 "field": self.field,
             },
         }
+
+
+# ---- From a store failure to what the caller is told.
+
+
+def store_failure_error(failure: StoreError) -> DureError | None:
+    """The error a caller gets for a store failure it may send again unchanged, or None when it is a server error.
+
+    The one rule for every request boundary (the tool entry and its audit row, the bearer check), so they cannot
+    answer the same failure differently. A connection lost in a write is not retryable: whether the write committed
+    is unknown, and no code says so."""
+    match failure:
+        case StoreUnavailableError(retryable=True):
+            return DureError("STORE_UNAVAILABLE", "the database is unavailable; the same call may be sent again")
+        case LockTimeoutError():
+            return DureError("LOCK_TIMEOUT", "a lock wait timed out; the same call may be sent again")
+        case _:
+            return None

@@ -1,17 +1,22 @@
-"""store_failure_code: the one rule for which store failures a caller may send again, at every request boundary."""
+"""store_failure_error: the one rule for which store failures a caller may send again, at every request boundary."""
 
 import pytest
 
 from dure_mem.errors import (
     CommitRefusedError,
     ConnectionLostError,
-    ErrorCode,
+    DureError,
     LockTimeoutError,
     StoreAccessError,
     StoreError,
     StoreUnavailableError,
-    store_failure_code,
+    store_failure_error,
 )
+
+SEND_AGAIN = {
+    "STORE_UNAVAILABLE": "the database is unavailable; the same call may be sent again",
+    "LOCK_TIMEOUT": "a lock wait timed out; the same call may be sent again",
+}
 
 
 @pytest.mark.parametrize(
@@ -37,7 +42,12 @@ from dure_mem.errors import (
         "commit-refused",
     ],
 )
-def test_only_a_failure_the_same_request_may_be_sent_again_after_gets_a_code(
-    failure: StoreError, code: ErrorCode | None
+def test_only_a_failure_the_same_request_may_be_sent_again_after_gets_an_error(
+    failure: StoreError, code: str | None
 ) -> None:
-    assert store_failure_code(failure) == code
+    error = store_failure_error(failure)
+    if code is None:
+        assert error is None
+    else:
+        assert isinstance(error, DureError)
+        assert (error.error_code, error.message, error.envelope()["retryable"]) == (code, SEND_AGAIN[code], True)

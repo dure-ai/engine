@@ -515,6 +515,33 @@ def test_a_failing_audit_store_keeps_its_text_on_the_server(world: World) -> Non
     assert json_object(json_list(result["content"])[0])["text"] == "Error executing tool memory_policy"
 
 
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        (StoreUnavailableError("no database connection became free in time", retryable=True), "STORE_UNAVAILABLE"),
+        (LockTimeoutError("a lock wait passed lock_timeout; the transaction cannot commit"), "LOCK_TIMEOUT"),
+        (StoreUnavailableError("the ledger row did not finish within 20.0 s", retryable=False), None),
+    ],
+    ids=["pool-timeout", "lock-timeout", "not-retryable"],
+)
+def test_a_refused_call_whose_audit_row_fails_gets_the_store_failure_answer(
+    world: World, failure: StoreError, code: str | None
+) -> None:
+    """The same answer a tool's own store failure gets: retryable only when the failure says so. The tool never
+    runs either way."""
+
+    async def failing(caller: CallerPrincipal, tool: str, refusal: EntryRefusal) -> None:
+        raise failure
+
+    with TestClient(create_app(world.verifier, build_mcp(failing)), base_url="http://127.0.0.1:8000") as c:
+        result = call(c, world.issue(scopes=frozenset({"memory:read"})), "memory_policy", {})
+    assert result["isError"] is True
+    if code is None:
+        assert json_object(json_list(result["content"])[0])["text"] == "Error executing tool memory_policy"
+    else:
+        assert (envelope(result)["error_code"], envelope(result)["retryable"]) == (code, True)
+
+
 def test_a_known_tool_called_without_a_request_context_does_not_run(audit: MemoryAudit) -> None:
     mcp = build_mcp(audit)
     with pytest.raises(UnexpectedToolError):
