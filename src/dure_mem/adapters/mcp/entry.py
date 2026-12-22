@@ -6,6 +6,7 @@ inside each tool, not here.
 """
 
 import json
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -27,10 +28,13 @@ from pydantic import ValidationError
 from starlette.requests import Request
 
 from dure_mem.adapters.mcp.auth import caller_of
+from dure_mem.adapters.mcp.call_writes import CallWrites, tool_call
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import Scope
-from dure_mem.errors import DureError, ErrorCode
+from dure_mem.errors import DureError, ErrorCode, LockTimeoutError, StoreError, StoreUnavailableError
 from dure_mem.ports.audit import AuditPort, EntryRejection
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -131,17 +135,27 @@ class DureMCPServer(MCPServer):
         tool = next((t for t in await self.list_tools() if t.name == name), None)
         if tool is None:
             return await super().call_tool(name, arguments, context)  # unknown tool: the SDK's own error
+        with tool_call() as writes:
+            return await self._call_checked(tool, arguments, context, writes)
+
+    async def _call_checked(
+        self, tool: Tool, arguments: dict[str, object], context: Context | None, writes: CallWrites
+    ) -> CallToolResult | InputRequiredResult:
+        """Run the entry checks and then the tool, and turn what they raise into what the caller is told."""
+        name = tool.name
         try:
             await self._check_entry(tool, arguments, context)
             return await super().call_tool(name, arguments, context)
         except DureError as e:
             return _error_result(e)
         except UnexpectedToolError as e:
-            # The tool crashed. A DureError it raised on purpose still gets the envelope; anything else stays a
-            # server error, logged by the SDK, and the caller sees only that the tool failed.
-            if isinstance(e.__cause__, DureError):
-                return _error_result(e.__cause__)
-            raise
+            # The tool crashed. A DureError it raised on purpose, or a store failure the caller may retry, gets the
+            # envelope; anything else stays a server error, logged by the SDK, and the caller sees only that the
+            # tool failed.
+            error = _tool_error(name, e.__cause__, writes)
+            if error is None:
+                raise
+            return _error_result(error)
         except ToolError as e:
             # Only the SDK's own argument validation is the caller's fault.
             if isinstance(e.__cause__, ValidationError):
@@ -176,6 +190,41 @@ class DureMCPServer(MCPServer):
         # The audit port is sync and its writer may block, so it runs in a worker thread, off the event loop.
         await anyio.to_thread.run_sync(self._audit.record_entry_rejection, caller, tool, result, code)
         raise DureError(code, message)
+
+
+def _tool_error(tool: str, failure: BaseException | None, writes: CallWrites) -> DureError | None:
+    """The envelope error for what a tool raised, or None when the caller is only told that the tool failed.
+
+    A DureError the tool raised on purpose keeps its code, whatever the call wrote. A store failure gets a retryable
+    code only when no write committed earlier in the call: sending the call again would apply that write twice."""
+    if isinstance(failure, DureError):
+        return failure
+    if writes.committed or not isinstance(failure, StoreError):
+        return None
+    return _retryable_store_failure(tool, failure)
+
+
+def _retryable_store_failure(tool: str, failure: StoreError) -> DureError | None:
+    """The retryable envelope error for a store failure, logged, or None when the failure is not retryable. After a
+    write lost its connection, whether it committed is unknown and no error code says so, so it stays a server
+    error. A tool whose failure needs another code, such as DELETE_FAILED for a lock timeout while deleting, raises
+    that DureError itself."""
+    match failure:
+        case StoreUnavailableError(retryable=True):
+            error = DureError("STORE_UNAVAILABLE", "the database is unavailable; the same call may be sent again")
+        case LockTimeoutError():
+            error = DureError("LOCK_TIMEOUT", "a lock wait timed out; the same call may be sent again")
+        case _:
+            return None
+    # The SDK logs only the failures it raises; this one reaches the caller as an envelope instead.
+    logger.warning(
+        "tool %s failed with %s (sqlstate %s); the caller gets %s",
+        tool,
+        type(failure).__name__,
+        failure.sqlstate,
+        error.error_code,
+    )
+    return error
 
 
 def _error_result(error: DureError) -> CallToolResult:

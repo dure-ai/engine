@@ -79,6 +79,13 @@ class StoreUnavailableError(StoreError):
         self.retryable: bool = retryable
 
 
+class ConnectionLostError(StoreUnavailableError):
+    """The connection was lost: the server ended the session or went away. Told apart from a pool that has no free
+    connection, because only a lost read is run again; waiting for the pool again would only double the wait.
+    retryable is False in a write transaction, and when the server ended the session because its block sat idle in
+    the transaction: running that block again would stall the same way."""
+
+
 class LockTimeoutError(StoreError):
     """A row or advisory lock wait passed lock_timeout. The transaction cannot commit and is rolled back when
     its block ends, so running the request again is safe, in a write transaction too."""
@@ -147,13 +154,21 @@ ErrorCode = Literal[
     "DELETE_RESIDUAL_FOUND",
     "DELETE_FAILED",
     "LOCK_TIMEOUT",
+    "STORE_UNAVAILABLE",
 ]
 
 # A caller may try again for these. STALE_CHANGE_SET is retried against details.new_change_set_id, which makes it
 # a different call; for the others the same call may be sent again. Every other code needs the caller to change
 # the call.
 RETRYABLE: frozenset[ErrorCode] = frozenset(
-    {"STALE_CHANGE_SET", "RATE_LIMIT_EXCEEDED", "DELETE_RESIDUAL_FOUND", "DELETE_FAILED", "LOCK_TIMEOUT"}
+    {
+        "STALE_CHANGE_SET",
+        "RATE_LIMIT_EXCEEDED",
+        "DELETE_RESIDUAL_FOUND",
+        "DELETE_FAILED",
+        "LOCK_TIMEOUT",
+        "STORE_UNAVAILABLE",
+    }
 )
 
 

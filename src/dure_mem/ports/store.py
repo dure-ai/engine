@@ -1,7 +1,7 @@
 """The store port: every query on knowledge runs in a unit of work bound to an authenticated caller. The ledger sink
 and the startup model check are the exceptions, each a registered module that reads no caller's rows."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Literal, Protocol
@@ -143,6 +143,11 @@ class UnitOfWork(Protocol):
         ...
 
 
+# Told that a write transaction has committed. The MCP entry passes one in, so that it does not invite a caller to
+# send a call again after the call has written: the write would be applied twice.
+type WriteCommitted = Callable[[], None]
+
+
 class StorePort(Protocol):
     """Opens units of work. Each one holds a database connection only while its block runs; the unit of
     work cannot be used after the block ends.
@@ -150,8 +155,16 @@ class StorePort(Protocol):
     Both methods raise StoreAccessError before touching the database when caller is not a
     CallerPrincipal, when admin_review is not a bool or is asked for by a caller whose role is not admin, or
     (write_tx) when internal_capability names another org. Every database failure leaves as a StoreError.
-    A connection lost inside the block of write_tx raises a StoreUnavailableError that is not retryable;
-    inside read_tx, or before the block starts, one that is.
+    A connection lost before the block starts raises a retryable ConnectionLostError, since nothing has run. One
+    lost inside the block of write_tx, or at its commit, raises one that is not retryable, and the block is never
+    run again. A session the server ends because its block sat idle in the transaction is not retryable either,
+    in a read too. Reads go through read, the one place that runs a read again.
+
+    The store calls its WriteCommitted once a write_tx has committed. Only writes made through write_tx count: a
+    ledger row written on its own connection does not. A call whose read is lost after a paid model call is still
+    told it may be sent again; when the client resends the whole tool call, that call makes the model call again
+    and gets its own ledger row. The store's own second run of a read repeats no model call, and no row is written
+    twice.
     """
 
     def write_tx(
@@ -162,6 +175,10 @@ class StorePort(Protocol):
         internal_capability: InternalCapability | None = None,
     ) -> AbstractContextManager[UnitOfWork]: ...
 
-    def read_tx(self, caller: CallerPrincipal, *, admin_review: bool = False) -> AbstractContextManager[UnitOfWork]:
-        """A read-only transaction: a write through the unit of work fails with a StoreError."""
+    def read[T](self, caller: CallerPrincipal, block: Callable[[UnitOfWork], T], *, admin_review: bool = False) -> T:
+        """Run block in a read-only transaction and return what it returns; a write through the unit of work fails
+        with a StoreError. When the connection is lost, block runs once more on a new connection, so it must have
+        no effect outside the transaction. A second loss in a row raises a retryable ConnectionLostError. A session
+        the server ended because the block sat idle is not run again, and its ConnectionLostError is not retryable."""
         ...
+

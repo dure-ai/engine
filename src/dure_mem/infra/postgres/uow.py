@@ -1,5 +1,6 @@
 """The Postgres store: admission, one pooled connection per transaction, and its repositories."""
 
+import logging
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -9,9 +10,10 @@ import psycopg
 from psycopg import sql
 
 from dure_mem.domain.models import CallerPrincipal, InternalCapability
-from dure_mem.errors import StoreAccessError
+from dure_mem.errors import StoreAccessError, StoreError
 from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.pool import Pool
+from dure_mem.infra.postgres.read_retry import runs_again
 from dure_mem.infra.postgres.repos import (
     PgAuditLog,
     PgEmbedCache,
@@ -21,6 +23,9 @@ from dure_mem.infra.postgres.repos import (
     PgRevisionSearch,
 )
 from dure_mem.infra.postgres.session import Session, store_error
+from dure_mem.ports.store import WriteCommitted
+
+logger = logging.getLogger(__name__)
 
 # The settings a repository may change for one transaction. The caller's org, team and principal reach SQL
 # as bind parameters; set_local takes only these names, and its callers must not pass identity as a value.
@@ -121,10 +126,16 @@ class PgStore:
     """The StorePort on a connection pool. Admission runs before a connection is taken."""
 
     def __init__(
-        self, pool: Pool, *, transaction_timeout_s: float, clock: Callable[[], float] = time.monotonic
+        self,
+        pool: Pool,
+        *,
+        transaction_timeout_s: float,
+        write_committed: WriteCommitted,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._pool: Pool = pool
         self._transaction_timeout_s: float = transaction_timeout_s
+        self._write_committed: WriteCommitted = write_committed
         self._clock: Callable[[], float] = clock
 
     @contextmanager
@@ -138,12 +149,38 @@ class PgStore:
         _admit(caller, admin_review, internal_capability)
         with self._transaction(caller, admin_review, writing=True, internal_capability=internal_capability) as uow:
             yield uow
+        self._write_committed()
 
     @contextmanager
     def read_tx(self, caller: CallerPrincipal, *, admin_review: bool = False) -> Generator[PgUnitOfWork]:
+        """One read-only transaction, run once. A connection lost inside it raises a ConnectionLostError, retryable
+        unless the server ended the session for sitting idle in the transaction; read is the one that runs the block
+        again."""
         _admit(caller, admin_review, None)
         with self._transaction(caller, admin_review, writing=False) as uow:
             yield uow
+
+    def read[T](self, caller: CallerPrincipal, block: Callable[[PgUnitOfWork], T], *, admin_review: bool = False) -> T:
+        """Run block in a read-only transaction and return what it returns. When the connection is lost, block runs
+        again on a new connection as read_retry.runs_again allows; the last failure is raised.
+
+        A loss while the transaction starts counts too, although _connection has already tried the start twice:
+        read then checks out at most four connections, each wait bounded by the pool's checkout timeout. With the
+        pool's check at checkout, a start loss needs a connection to die between the check and the first
+        statement, so telling it apart in the rule would buy little.
+
+        Each run gets its own transaction deadline, so a read waits at most about 2 x transaction_timeout_s +
+        4 x checkout_timeout_s, plus statement_timeout_s for a statement that started just before a deadline."""
+        runs = 1
+        while True:
+            try:
+                with self.read_tx(caller, admin_review=admin_review) as uow:
+                    return block(uow)
+            except StoreError as e:
+                if not runs_again(e, runs):
+                    raise
+                logger.warning("a read lost its connection (run %d); running it again on a new connection", runs)
+                runs += 1
 
     @contextmanager
     def _transaction(
