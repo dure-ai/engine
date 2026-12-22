@@ -1,13 +1,36 @@
-"""The store port: every query runs in a unit of work bound to an authenticated caller."""
+"""The store port: every query on knowledge runs in a unit of work bound to an authenticated caller. The ledger sink
+and the startup model check are the exceptions, each a registered module that reads no caller's rows."""
 
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
-from typing import Protocol
+from dataclasses import dataclass
+from typing import Literal, Protocol
 
 from dure_mem.domain.models import (
     CallerPrincipal,
     InternalCapability,
     KnowledgeRevision,
+    ScopeRef,
 )
+from dure_mem.ports.embedder import Vector
+
+# What a derived row can be made from: the input_type values of lineage_edges.
+LineageInputType = Literal["record", "claim", "change_set", "revision"]
+
+
+@dataclass(frozen=True)
+class LineageInput:
+    """One row an artifact was derived from, for lineage_edges. Deletion follows these edges to find what to
+    remove with the row."""
+
+    input_type: LineageInputType
+    input_id: str
+
+
+@dataclass(frozen=True)
+class Neighbour:
+    revision_id: int
+    cosine_distance: float  # 0 for the same direction, up to 2 for the opposite one
 
 
 class ReleaseReader(Protocol):
@@ -24,6 +47,58 @@ class KnowledgeReader(Protocol):
 
     def get(self, revision_id: int, release_id: int) -> KnowledgeRevision | None:
         """None both when the revision does not exist and when the caller may not see it."""
+        ...
+
+
+class EmbedCache(Protocol):
+    """Passage vectors found by the HMAC of the passage text, so the cache never holds the text. A row belongs to one
+    scope and one model: the same text in another scope, or under another model, is another row.
+
+    model is always the configured passage model (config.EMBED_PASSAGE_MODEL), not the model id a call answered with
+    (EmbedCallMeta.model): search and the startup check filter on the configured one, so a vector cached under
+    another id would never be found.
+
+    Both methods raise StoreAccessError, refusing the commit, when the caller may not see scope.
+    """
+
+    def get(self, scope: ScopeRef, model: str, text_hmac: bytes) -> Vector | None:
+        """The vector stored for the key, or None. pgvector stores each value as a float32, so the values come back
+        rounded to float32, not as the doubles given to put."""
+        ...
+
+    def put(
+        self, scope: ScopeRef, model: str, text_hmac: bytes, emb: Vector, *, lineage: Sequence[LineageInput]
+    ) -> bool:
+        """Store emb unless a vector is already there for the same key, and record each lineage input either way.
+        Returns whether emb was stored. lineage must name at least one input, so deletion can find every cache row.
+        Raises ValueError for a vector the store cannot compare (domain.vectors.vector_problem)."""
+        ...
+
+
+class RevisionIndex(Protocol):
+    """The index columns of a revision, written at confirm: its vector and model, its term counts and its length in
+    terms."""
+
+    def write_at_confirm(self, revision_id: int, *, model: str, text_hmac: bytes, terms: Mapping[str, int]) -> None:
+        """Index an active revision the caller may see, in the confirming transaction: copy the cached vector of its
+        passage, under model, from embed_cache in the revision's own scope, and write terms to revision_terms. It
+        makes no network call. model is the configured passage model, as for EmbedCache. Raises
+        IndexInputMissingError when the cache has no such vector, and RevisionNotIndexableError, whose reason says
+        which, when the revision is missing or hidden, not active, or already indexed."""
+        ...
+
+
+class RevisionSearch(Protocol):
+    """Search over the indexed revisions the caller may see."""
+
+    def nearest(self, emb: Vector, release_id: int, *, model: str, k: int) -> list[Neighbour]:
+        """The k active revisions live at release_id, visible to the caller and embedded by model, closest to emb
+        by cosine distance, closest first, and by revision_id on a tie. The search is exact.
+
+        Raises ValueError for a query vector the store cannot compare, a zero vector included: its distance to
+        anything is undefined. The embedder never answers one (it fails the call instead), so a zero query here is
+        a bug in the caller, not a query that should score 0.
+        """
         ...
 
 
@@ -44,6 +119,15 @@ class UnitOfWork(Protocol):
 
     @property
     def knowledge(self) -> KnowledgeReader: ...
+
+    @property
+    def embed_cache(self) -> EmbedCache: ...
+
+    @property
+    def revision_index(self) -> RevisionIndex: ...
+
+    @property
+    def revision_search(self) -> RevisionSearch: ...
 
     @property
     def admin_review(self) -> bool:
