@@ -101,11 +101,11 @@ class Session:
         if self._failure is None:
             self._failure = failure
 
-    def rows[R](self, query: Query, params: Mapping[str, object], row: type[R]) -> list[R]:
-        """Run one statement and return its rows as row values, built by column name: a column that row does not
+    def rows[R](self, query: Query, params: Mapping[str, object], row_type: type[R]) -> list[R]:
+        """Run one statement and return its rows as row_type values, built by column name: a column row_type does not
         take fails here, guarded like a repository call. No statement starts after the deadline, so a block of short
         statements cannot hold its locks without limit."""
-        with self.guarded(), self._statement().cursor(row_factory=class_row(row)) as cur:
+        with self.guarded(), self._statement().cursor(row_factory=class_row(row_type)) as cur:
             _ = cur.execute(query, params)
             return cur.fetchall()
 

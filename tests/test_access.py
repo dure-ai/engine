@@ -112,7 +112,7 @@ def test_admission_refuses_a_capability_that_is_not_one(capability: object) -> N
         untyped_admission(_caller("member"), internal_capability=capability)
 
 
-def test_admission_reports_every_problem_at_once() -> None:
+def test_admission_reports_type_problems_together() -> None:
     with pytest.raises(ValueError) as refused:
         untyped_admission(_caller("member"), admin_review=1, internal_capability="auto_confirm")
 
@@ -122,7 +122,7 @@ def test_admission_reports_every_problem_at_once() -> None:
     )
 
 
-def test_admission_reports_review_and_capability_problems_together() -> None:
+def test_admission_reports_rule_problems_together() -> None:
     capability = InternalCapability("auto_confirm", "o2", "test")
 
     with pytest.raises(ValueError) as refused:
@@ -151,13 +151,13 @@ def test_admission_without_review_sees_only_the_callers_scopes() -> None:
     assert Admission(_caller("admin")).sees(ScopeRef("o1", "personal", "p2")) is False
 
 
-def test_admission_as_caller_is_never_widened_by_review() -> None:
+def test_admission_without_review_is_never_widened_by_review() -> None:
     admission = Admission(_caller("admin"), admin_review=True)
 
-    assert admission.sees_as_caller(ScopeRef("o1", "personal", "p2")) is False
+    assert admission.sees_without_review(ScopeRef("o1", "personal", "p2")) is False
 
 
-def test_admission_as_caller_sees_the_callers_own_scope() -> None:
+def test_admission_without_review_sees_the_callers_own_scope() -> None:
     admission = Admission(_caller("admin"), admin_review=True)
 
-    assert admission.sees_as_caller(ScopeRef("o1", "personal", "p1")) is True
+    assert admission.sees_without_review(ScopeRef("o1", "personal", "p1")) is True

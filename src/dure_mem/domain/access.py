@@ -79,9 +79,9 @@ class Admission:
         """Whether rows in scope are visible in this transaction; admin review widens it to the caller's whole org."""
         return can_see_scope(self.caller, scope, admin_review=self.admin_review)
 
-    def sees_as_caller(self, scope: ScopeRef) -> bool:
-        """Whether scope is one of the caller's own scopes. Admin review never widens it: writes, and the reads a
-        write decides on, stay in the caller's scopes."""
+    def sees_without_review(self, scope: ScopeRef) -> bool:
+        """Whether scope is one of the caller's own scopes, as sees answers without admin review. The store uses it
+        for what review must not open: the records a request stores and the suppressions it checks them against."""
         return can_see_scope(self.caller, scope)
 
 

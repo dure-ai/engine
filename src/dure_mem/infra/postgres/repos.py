@@ -3,7 +3,11 @@ as bind parameters. Every write names the caller's own org and principal, taken 
 
 Each query reads its rows into a row type by column name, so a column the type does not take fails at once. A
 query whose columns are exactly a domain value's fields reads into that value; the others read into a private row
-type here, which turns itself into the domain value."""
+type here, which turns itself into the domain value. Field types, such as scope_type: ScopeType, are not checked at
+runtime: they say what the query returns, and the store tests check each read.
+
+Admin review widens what a transaction reads and what a confirm indexes (_check_visible, _scope_filter). The records a
+request stores, and the suppressions it checks them against, stay in the caller's own scopes (_require_own_scope)."""
 
 import json
 from collections.abc import Collection, Mapping, Sequence
@@ -48,8 +52,8 @@ def _scope_filter(admission: Admission) -> tuple[sql.SQL, dict[str, str]]:
     return (_WHOLE_ORG if admission.admin_review else _CALLER_SCOPES), params
 
 
-# Each method guards its whole body, not only fetch (which guards itself), so that a failure in its own checks
-# or row mapping also refuses the commit.
+# Each method guards its whole body, not only rows and run (which guard themselves), so that a failure in its own
+# checks or row mapping also refuses the commit.
 
 _CURRENT_RELEASE = sql.SQL("SELECT current_release_id FROM release_pointers WHERE org_id = %(org)s")
 
@@ -179,6 +183,7 @@ _HMAC_BYTES = 32
 
 
 def _check_visible(admission: Admission, scope: ScopeRef) -> None:
+    """Refuse a scope the transaction may not see; admin review widens it to the caller's org."""
     if not admission.sees(scope):
         raise StoreAccessError("the caller may not see this scope")
 
@@ -432,10 +437,11 @@ class PgRevisionSearch:
             return self._session.rows(query, params, Neighbour)
 
 
-def _require_visible(admission: Admission, scope: ScopeRef) -> None:
-    """Refuse a scope that is not one of the caller's own. Writes are never widened by admin review."""
-    if not admission.sees_as_caller(scope):
-        raise StoreAccessError("the scope is not one the caller may see")
+def _require_own_scope(admission: Admission, scope: ScopeRef) -> None:
+    """Refuse a scope that is not one of the caller's own, whatever admin review allows: raw_records, record_blobs and
+    the suppressions a record is checked against."""
+    if not admission.sees_without_review(scope):
+        raise StoreAccessError("the scope is not one of the caller's own scopes")
 
 
 _SAME_SCOPE = sql.SQL("org_id = %(org)s AND scope_type = %(scope_type)s AND owner_id = %(owner)s")
@@ -506,12 +512,12 @@ class PgRecords:
 
     def lock_content(self, scope: ScopeRef, content_hmac: bytes) -> None:
         with self._session.guarded():
-            _require_visible(self._admission, scope)
+            _require_own_scope(self._admission, scope)
             self._session.run(_LOCK_CONTENT, {"key": _content_lock_key(scope, content_hmac)})
 
     def is_tombstoned(self, scope: ScopeRef, content_hmac: bytes) -> bool:
         with self._session.guarded():
-            _require_visible(self._admission, scope)
+            _require_own_scope(self._admission, scope)
             query = sql.SQL(
                 "SELECT EXISTS (SELECT 1 FROM raw_records WHERE {} AND ingest_status = 'tombstoned') AS hit"
             ).format(_SAME_CONTENT)
@@ -526,7 +532,7 @@ class PgRecords:
 
     def _live(self, scope: ScopeRef, content_hmac: bytes, *, locking: bool) -> LiveRecord | None:
         with self._session.guarded():
-            _require_visible(self._admission, scope)
+            _require_own_scope(self._admission, scope)
             query = sql.SQL(
                 "SELECT record_id, ingest_status, last_error_code,"
                 + " (ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())) AS expired,"
@@ -542,7 +548,7 @@ class PgRecords:
 
     def add(self, record: NewRecord) -> Lease:
         with self._session.guarded():
-            _require_visible(self._admission, record.scope)
+            _require_own_scope(self._admission, record.scope)
             if record.author_principal_id != self._admission.caller.principal_id:
                 raise StoreAccessError("a record's author is the caller who sends it")
             params = {
@@ -634,7 +640,7 @@ class PgSuppressions:
 
     def suppressed_quotes(self, scope: ScopeRef, quote_hmacs: Collection[bytes]) -> frozenset[bytes]:
         with self._session.guarded():
-            _require_visible(self._admission, scope)
+            _require_own_scope(self._admission, scope)
             wanted = list(quote_hmacs)
             if not wanted:
                 return frozenset()

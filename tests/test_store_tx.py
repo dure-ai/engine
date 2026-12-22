@@ -262,7 +262,7 @@ def test_a_closed_pool_gives_a_store_error_that_is_not_retryable(seeded: Seeded)
 
 
 def test_commit_is_refused_after_a_caught_interrupt(store: PgStore, monkeypatch: pytest.MonkeyPatch) -> None:
-    def interrupted(self: Session, query: object, params: object, row: object) -> NoReturn:
+    def interrupted(self: Session, query: object, params: object, row_type: object) -> NoReturn:
         raise KeyboardInterrupt
 
     with pytest.raises(CommitRefusedError), store.write_tx(caller()) as uow:

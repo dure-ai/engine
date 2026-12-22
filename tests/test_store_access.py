@@ -280,3 +280,26 @@ def test_no_session_setting_holds_the_caller_identity_after_a_transaction(seeded
 def test_set_local_rejects_a_name_outside_the_allow_list(store: PgStore) -> None:
     with pytest.raises(ValueError, match=r"dure\.org_id"), store.read_tx(caller()) as uow:
         _ = uow.set_local(cast(LocalSetting, cast(object, "dure.org_id")), "acme-org")
+
+
+# Admin review widens what a transaction reads and indexes, never the records it stores or the suppressions it checks
+# them against.
+ANOTHER_TEAM = ScopeRef("acme-org", "team", "team-b")
+
+
+def test_admin_review_does_not_open_another_teams_records(store: PgStore) -> None:
+    admin = with_role(caller(), "admin")
+
+    with pytest.raises(StoreAccessError, match="not one of the caller's own scopes"), store.write_tx(
+        admin, admin_review=True
+    ) as uow:
+        uow.records.lock_content(ANOTHER_TEAM, b"\x00" * 32)
+
+
+def test_admin_review_does_not_open_another_teams_suppressions(store: PgStore) -> None:
+    admin = with_role(caller(), "admin")
+
+    with pytest.raises(StoreAccessError, match="not one of the caller's own scopes"), store.read_tx(
+        admin, admin_review=True
+    ) as uow:
+        _ = uow.suppressions.suppressed_quotes(ANOTHER_TEAM, [b"\x00" * 32])
