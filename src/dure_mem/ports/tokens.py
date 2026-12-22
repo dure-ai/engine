@@ -89,7 +89,7 @@ class TokenStore(Protocol):
         from one consistent state of both tables. Nothing is cached, so the verifier sees a revocation, and a role
         change that narrows the token's scopes, from the next request on.
 
-        PrincipalRecord checks the id rules and the role when it is built, so an implementation that reads a
+        A database failure leaves as a StoreError. PrincipalRecord checks the id rules and the role when it is built, so an implementation that reads a
         stored row breaking them gets a ValueError from the constructor. Nothing turns that into a refusal on
         this path: the verifier lets it reach the middleware, which answers 500. The operator commands catch it
         and refuse with the row's id instead."""

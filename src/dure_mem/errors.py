@@ -1,11 +1,27 @@
-"""Engine errors. Standard library only, so every layer may import this module."""
+"""Engine errors. Standard library only, so every layer may import this module.
+
+The errors fall into four families, each answered in one place:
+
+- Startup refusals (DbConnectError, DbRoleError, EmbeddingModelError) stop dure-serve or a dure command with an exit
+  status; no request ever sees them.
+- The pipeline signal (LlmUnavailableError) is not an error to the caller: the pipeline moves the record to
+  judging_pending, and memory_record answers queued_for_judging.
+- Store failures (StoreError and its subclasses) leave the store as they are. At each request boundary
+  store_failure_code decides whether the caller may send the same request again; any other store failure is a
+  server error there.
+- The caller contract (ErrorCode, RETRYABLE, DureError) is what a tool call fails with; the MCP entry turns a
+  DureError into the tool error envelope.
+
+A ValueError from a domain value is not in any family: the same checks also run on stored rows, where a failure is
+our bug, not the caller's. A tool turns one into INVALID_ARGUMENT only in its own argument parse step, where the
+value came from the caller.
+"""
 
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Literal, assert_never
 
-# What the pipeline does next depends on the reason, so it is a closed set.
-LlmFailureReason = Literal["budget_exceeded", "llm_rate_limited", "llm_error", "invalid_response"]
+# ---- Startup refusals: an exit status of dure-serve or a dure command.
 
 
 class DbConnectError(Exception):
@@ -39,16 +55,26 @@ class EmbeddingModelError(Exception):
         super().__init__(f"stored vectors belong to {found}, not the configured {configured}; embed them again first")
 
 
+# ---- The pipeline signal: judging_pending, not an error to the caller.
+
+# What the pipeline does next depends on the reason, so it is a closed set.
+LlmFailureReason = Literal["budget_exceeded", "llm_rate_limited", "llm_error", "invalid_response"]
+
+
 class LlmUnavailableError(Exception):
     """The LLM call gave no usable answer.
 
     This is not a tool error: the record is already stored, the pipeline puts it in judging_pending and
-    memory_record answers queued_for_judging(<reason>).
+    memory_record answers queued_for_judging(<reason>). The embedder raises it too, for an embedding call that gave
+    no usable answer.
     """
 
     def __init__(self, reason: LlmFailureReason, detail: str = "") -> None:
         super().__init__(f"{reason}: {detail}" if detail else reason)
         self.reason: LlmFailureReason = reason
+
+
+# ---- Store failures: retryable or a server error, decided by store_failure_code at each request boundary.
 
 
 class StoreError(Exception):
@@ -133,6 +159,32 @@ class CommitRefusedError(StoreError):
     rolled back instead of committing a partial write; the first caught failure is the cause."""
 
 
+def store_failure_code(failure: StoreError) -> ErrorCode | None:
+    """The code for a store failure the caller may send again unchanged, or None when it is a server error.
+
+    The one rule for every request boundary (the tool entry, the bearer check), so they cannot answer the same
+    failure differently. A connection lost in a write is not retryable: whether the write committed is unknown, and
+    no code says so."""
+    match failure:
+        case StoreUnavailableError(retryable=True):
+            return "STORE_UNAVAILABLE"
+        case LockTimeoutError():
+            return "LOCK_TIMEOUT"
+        case _:
+            return None
+
+
+# What the caller, and the log line, are told for each code store_failure_code returns.
+STORE_FAILURE_MESSAGES: Mapping[ErrorCode, str] = MappingProxyType(
+    {
+        "STORE_UNAVAILABLE": "the database is unavailable; the same call may be sent again",
+        "LOCK_TIMEOUT": "a lock wait timed out; the same call may be sent again",
+    }
+)
+
+
+# ---- The caller contract: the tool error envelope.
+
 # The codes a tool call can fail with. app/ services decide several of them (a stale change set, a
 # self-approval), so they live here rather than in the MCP adapter.
 ErrorCode = Literal[
@@ -174,7 +226,10 @@ RETRYABLE: frozenset[ErrorCode] = frozenset(
 
 class DureError(Exception):
     """A failure the caller is told about, with a code from ErrorCode. The MCP adapter turns it into the tool
-    error envelope; authentication failures never get here, they are a plain HTTP 401."""
+    error envelope; authentication failures never get here, they are a plain HTTP 401.
+
+    It is not the base of the other engine errors, on purpose: `except DureError` at the entry would otherwise turn
+    a store failure or a startup refusal into an envelope."""
 
     def __init__(
         self,

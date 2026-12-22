@@ -21,7 +21,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import IssuedToken
-from dure_mem.errors import StoreUnavailableError
+from dure_mem.errors import StoreError, store_failure_code
 from dure_mem.ports.tokens import TokenStore
 
 # Reasons go to this logger only; the caller always gets the same generic 401.
@@ -117,25 +117,31 @@ class BearerAuthMiddleware:
             except AuthFailure as e:
                 await self._reject(e, scope, receive, send)
                 return
-            except Exception as e:  # noqa: BLE001 - the store port names no failure class; any failure refuses the request
+            except StoreError as e:
                 await self._store_failed(e, scope, receive, send)
+                return
+            except Exception as e:  # noqa: BLE001 - a bug, such as a stored row that breaks the id rules: refused as one
+                await self._failed(e, scope, receive, send)
                 return
             scope.setdefault("state", {})["caller"] = caller
         await self.app(scope, receive, send)
 
-    @staticmethod
-    async def _store_failed(error: Exception, scope: Scope, receive: Receive, send: Send) -> None:
-        """The token store failed, so the request is refused. The path is decoded client input, so %r keeps a
+    @classmethod
+    async def _store_failed(cls, error: StoreError, scope: Scope, receive: Receive, send: Send) -> None:
+        """The token store failed, so the request is refused: a 503 the client may retry when store_failure_code
+        says the same request may be sent again, as under a flood of requests (a busy server, not a bug, so one
+        warning line rather than a traceback), and a 500 otherwise. The path is decoded client input, so %r keeps a
         newline in it from forging a log line."""
-        if isinstance(error, StoreUnavailableError) and error.retryable:
-            # No connection became free in time, as under a flood of requests: a busy server, not a bug, so a 503
-            # the client may retry and one warning line rather than a traceback.
-            security_log.warning("auth check unavailable: %s path=%r", error, scope["path"])
-            response = JSONResponse({"error": "unavailable"}, status_code=503)
-        else:
-            security_log.error("auth check failed: path=%r", scope["path"], exc_info=error)
-            response = JSONResponse({"error": "internal"}, status_code=500)
-        await response(scope, receive, send)
+        if store_failure_code(error) is None:
+            await cls._failed(error, scope, receive, send)
+            return
+        security_log.warning("auth check unavailable: %s path=%r", error, scope["path"])
+        await JSONResponse({"error": "unavailable"}, status_code=503)(scope, receive, send)
+
+    @staticmethod
+    async def _failed(error: Exception, scope: Scope, receive: Receive, send: Send) -> None:
+        security_log.error("auth check failed: path=%r", scope["path"], exc_info=error)
+        await JSONResponse({"error": "internal"}, status_code=500)(scope, receive, send)
 
     @staticmethod
     async def _reject(failure: AuthFailure, scope: Scope, receive: Receive, send: Send) -> None:

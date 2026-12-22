@@ -30,7 +30,7 @@ from dure_mem.adapters.mcp.auth import caller_of
 from dure_mem.adapters.mcp.call_writes import CallWrites, tool_call
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import Scope
-from dure_mem.errors import DureError, ErrorCode, LockTimeoutError, StoreError, StoreUnavailableError
+from dure_mem.errors import STORE_FAILURE_MESSAGES, DureError, ErrorCode, StoreError, store_failure_code
 from dure_mem.ports.audit import AuditPort, EntryRejection
 
 logger = logging.getLogger(__name__)
@@ -203,26 +203,17 @@ def _tool_error(tool: str, failure: BaseException | None, writes: CallWrites) ->
 
 
 def _retryable_store_failure(tool: str, failure: StoreError) -> DureError | None:
-    """The retryable envelope error for a store failure, logged, or None when the failure is not retryable. After a
-    write lost its connection, whether it committed is unknown and no error code says so, so it stays a server
-    error. A tool whose failure needs another code, such as DELETE_FAILED for a lock timeout while deleting, raises
-    that DureError itself."""
-    match failure:
-        case StoreUnavailableError(retryable=True):
-            error = DureError("STORE_UNAVAILABLE", "the database is unavailable; the same call may be sent again")
-        case LockTimeoutError():
-            error = DureError("LOCK_TIMEOUT", "a lock wait timed out; the same call may be sent again")
-        case _:
-            return None
+    """The retryable envelope error for a store failure, logged, or None when it is a server error. A tool whose
+    failure needs another code, such as DELETE_FAILED for a lock timeout while deleting, raises that DureError
+    itself."""
+    code = store_failure_code(failure)
+    if code is None:
+        return None
     # The SDK logs only the failures it raises; this one reaches the caller as an envelope instead.
     logger.warning(
-        "tool %s failed with %s (sqlstate %s); the caller gets %s",
-        tool,
-        type(failure).__name__,
-        failure.sqlstate,
-        error.error_code,
+        "tool %s failed with %s (sqlstate %s); the caller gets %s", tool, type(failure).__name__, failure.sqlstate, code
     )
-    return error
+    return DureError(code, STORE_FAILURE_MESSAGES[code])
 
 
 def _error_result(error: DureError) -> CallToolResult:

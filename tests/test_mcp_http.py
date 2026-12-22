@@ -35,7 +35,14 @@ from dure_mem.config import ServerSettings
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import ALL_SCOPES, Scope
-from dure_mem.errors import DureError, ErrorCode
+from dure_mem.errors import (
+    ConnectionLostError,
+    DureError,
+    ErrorCode,
+    LockTimeoutError,
+    StoreError,
+    StoreUnavailableError,
+)
 from dure_mem.ports.audit import AuditPort, EntryRejection
 from tests.auth_world import NOW, AuditRow, MemoryAudit, World
 from tests.db import SQL_DIR
@@ -54,9 +61,21 @@ class Strict(BaseModel):
     n: int
 
 
+# What the store_failure tool raises, by its kind argument.
+STORE_FAILURES: Mapping[str, StoreError] = {
+    "pool-timeout": StoreUnavailableError("no database connection became free in time", retryable=True),
+    "lock-timeout": LockTimeoutError("a lock wait passed lock_timeout; the transaction cannot commit"),
+    "lost-write": ConnectionLostError("the database connection was lost", retryable=False),
+    "plain": StoreError("the database refused the request (UndefinedTable)"),
+}
+
+
 def build_mcp(audit: AuditPort) -> DureMCPServer:
     # Test-only tools next to the real rules. memory_policy and memory_delete keep their real entry rules.
-    rules = {**TOOL_RULES, **dict.fromkeys(("whoami", "echo_count", "stale", "crash", "expected_failure", "protocol_error"), READ)}
+    rules = {
+        **TOOL_RULES,
+        **dict.fromkeys(("whoami", "echo_count", "stale", "crash", "expected_failure", "protocol_error", "store_failure"), READ),
+    }
     mcp = DureMCPServer(audit, rules)
 
     @mcp.tool()
@@ -249,6 +268,28 @@ def test_an_admin_scope_on_a_non_admin_token_is_capped_away_before_the_role_chec
     body = envelope(call(client, token, "memory_policy", {}))
     assert body["error_code"] == "INSUFFICIENT_SCOPE"
     assert [r.result for r in audit.rows] == ["rejected_scope"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "code"),
+    [("pool-timeout", "STORE_UNAVAILABLE"), ("lock-timeout", "LOCK_TIMEOUT"), ("lost-write", None), ("plain", None)],
+)
+def test_a_store_failure_in_a_tool_gets_a_retryable_code_only_when_it_may_be_sent_again(
+    world: World, audit: MemoryAudit, kind: str, code: str | None
+) -> None:
+    mcp = build_mcp(audit)
+
+    @mcp.tool()
+    def store_failure(kind: str, ctx: Context) -> dict[str, str]:
+        raise STORE_FAILURES[kind]
+
+    with TestClient(create_app(world.verifier, mcp), base_url="http://127.0.0.1:8000") as client:
+        result = call(client, world.issue(), "store_failure", {"kind": kind})
+    assert result["isError"] is True
+    if code is None:
+        assert json_object(json_list(result["content"])[0])["text"] == "Error executing tool store_failure"
+    else:
+        assert (envelope(result)["error_code"], envelope(result)["retryable"]) == (code, True)
 
 
 def context_for(caller: CallerPrincipal) -> Context:
