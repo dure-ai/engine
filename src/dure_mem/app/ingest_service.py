@@ -24,7 +24,7 @@ from dure_mem.domain.gates import conditions_quoted, quote_span
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef, ScopeType
 from dure_mem.domain.text_norm import content_hmac, fold_whitespace, nfc, quote_norm_hmac
 from dure_mem.errors import DureError, LlmUnavailableError
-from dure_mem.ports.audit import ROLE_REFUSAL, SCOPE_REFUSAL, AuditPort
+from dure_mem.ports.audit import ROLE_REFUSAL, SCOPE_REFUSAL, AuditPort, EntryRefusal
 from dure_mem.ports.llm import Condition, ExtractedClaimDraft, LlmPort, Verdict
 from dure_mem.ports.store import Lease, LiveRecord, NewRecord, StorePort
 
@@ -228,6 +228,16 @@ class Admitted:
 RELEASE_S = 5.0
 
 
+def _write_refusal(caller: CallerPrincipal, kind: ScopeType) -> EntryRefusal | None:
+    """Why caller may not write to their own scope of this kind, or None when they may: the entry's refusal rows, with
+    a message that names the scope or the role. A missing scope is reported before the role."""
+    if WRITE_SCOPE[kind] not in caller.scopes:
+        return replace(SCOPE_REFUSAL, message=f"writing to the {kind} scope needs {WRITE_SCOPE[kind]}")
+    if not may_write(caller, kind):
+        return replace(ROLE_REFUSAL, message=f"the {caller.role} role may not write to the {kind} scope")
+    return None
+
+
 class IngestService:
     def __init__(self, store: StorePort, llm: LlmPort, audit: AuditPort, key: HmacKey) -> None:
         self._store: StorePort = store
@@ -354,13 +364,10 @@ class IngestService:
         if not _is_scope_type(scope_type):
             raise DureError("INVALID_ARGUMENT", f"scope must be one of {get_args(ScopeType)}", field="scope")
         kind = scope_type
-        # The audit row records the refusal kind; the caller gets the same code with a message naming the scope.
-        if WRITE_SCOPE[kind] not in caller.scopes:
-            await self._audit(caller, TOOL, SCOPE_REFUSAL)
-            raise DureError(SCOPE_REFUSAL.error_code, f"writing to the {kind} scope needs {WRITE_SCOPE[kind]}")
-        if not may_write(caller, kind):
-            await self._audit(caller, TOOL, ROLE_REFUSAL)
-            raise DureError(ROLE_REFUSAL.error_code, f"the {caller.role} role may not write to the {kind} scope")
+        refusal = _write_refusal(caller, kind)
+        if refusal is not None:
+            await self._audit(caller, TOOL, refusal)
+            raise refusal.error()
         return own_scope(caller, kind)
 
     async def _gate(

@@ -26,12 +26,14 @@ from types import MappingProxyType
 from typing import Literal
 
 import anyio
+import anyio.lowlevel
 import psycopg
 from psycopg import sql
 from psycopg.pq import TransactionStatus
 from psycopg.rows import class_row
 from psycopg_pool import PoolClosed, PoolTimeout
 
+from dure_mem.config import PoolSettings
 from dure_mem.errors import (
     CommitRefusedError,
     ConnectionLostError,
@@ -49,11 +51,6 @@ Query = sql.SQL | sql.Composed
 # The bound on each shielded step that waits on the server: a rollback, and a COMMIT once a cancel has arrived. A COMMIT
 # nobody cancels is left to the server's statement_timeout.
 SETTLE_S = 5.0
-
-# The bound on a whole write that must finish once its attempt has happened (the ledger row of a paid call, the audit
-# row of a refusal): the checkout, the statements and the commit. Its own name, though today the same value as
-# SETTLE_S: SETTLE_S bounds one step that waits on the server, this a whole short write.
-WRITE_S = 5.0
 
 # A read transaction runs READ ONLY; a write transaction may write, and a write lost at COMMIT may have committed.
 type TxMode = Literal["read", "write"]
@@ -172,16 +169,27 @@ async def pooled(pool: AsyncPool, mode: TxMode) -> AsyncGenerator[AsyncConnectio
         await _give_back(pool, conn)
 
 
-async def finish_shielded[T](write: Callable[[], Awaitable[T]], *, what: str) -> T:
-    """Run write to its end although the caller is cancelled meanwhile, within WRITE_S, and return its result; a
-    cancel is delivered at the caller's next await afterwards. For a row that records an attempt that already
-    happened, which a cancel must not lose. A write that does not finish within WRITE_S is cancelled there: its
-    connection is rolled back, or closed, and given back to the pool by pooled, and it raises a StoreUnavailableError
-    that is not retryable, since a COMMIT already sent may have gone through."""
-    with anyio.move_on_after(WRITE_S, shield=True):
-        return await write()
-    logger.warning("%s did not finish within %s s", what, WRITE_S)
-    raise StoreUnavailableError(f"{what} did not finish within {WRITE_S} s", retryable=False)
+def write_bound_s(settings: PoolSettings, *, lock_waits: int) -> float:
+    """The bound on a whole write that must finish once its attempt has happened (the ledger row of a paid call, the
+    audit row of a refusal), on a pool with settings: its checkout, lock_waits statements that may each wait out
+    lock_timeout, and its commit (SETTLE_S). It is larger than everything inside it, so a pool or lock timeout inside
+    the write ends as itself, retryable as anywhere else, and only a write that stalls past all of them ends at the
+    bound."""
+    return settings.checkout_timeout_s + lock_waits * settings.lock_timeout_s + SETTLE_S
+
+
+async def finish_shielded(write: Callable[[], Awaitable[None]], *, bound_s: float, what: str) -> None:
+    """Run write to its end although the caller is cancelled meanwhile, within bound_s; a cancel is delivered at the
+    caller's next await afterwards. For a row that records an attempt that already happened, which a cancel must not
+    lose. A write that does not finish within bound_s is cancelled there: its connection is rolled back, or closed,
+    and given back to the pool by pooled, and it raises a StoreUnavailableError that is not retryable, since a COMMIT
+    already sent may have gone through. A cancel of the caller that is already pending then wins over that error.
+    The caller logs the failure: it knows what the row was for."""
+    with anyio.move_on_after(bound_s, shield=True):
+        await write()
+        return
+    await anyio.lowlevel.checkpoint()
+    raise StoreUnavailableError(f"{what} did not finish within {bound_s} s", retryable=False)
 
 
 async def begin(conn: AsyncConnection, mode: TxMode) -> None:

@@ -253,3 +253,11 @@ def table_locked(db: DbUnderTest, table: str) -> Generator[Connection]:
         _ = conn.execute(sql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(sql.Identifier(table)))
         yield conn
         conn.rollback()
+
+
+SHORT_BOUND_S = 0.3
+
+
+def short_write_bound(settings: PoolSettings, *, lock_waits: int) -> float:
+    """Stands in for session.write_bound_s where a test needs a shielded write to run out of time quickly."""
+    return SHORT_BOUND_S

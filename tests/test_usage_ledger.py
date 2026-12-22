@@ -16,11 +16,11 @@ import pytest
 from psycopg import sql
 from psycopg.rows import dict_row
 
-from dure_mem.config import LlmSettings
+from dure_mem.config import LlmSettings, PoolSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import StoreError, StoreUnavailableError
-from dure_mem.infra.postgres import session
+from dure_mem.infra.postgres import usage_ledger
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool
 from dure_mem.infra.postgres.usage_ledger import COLUMNS, ledger_params, pg_ledger_sink
 from dure_mem.infra.upstage.llm_client import SolarLlm
@@ -34,6 +34,7 @@ from tests.store_db import (
     app_backends_waiting_on_a_lock,
     end_session_at_commit,
     open_test_pool,
+    short_write_bound,
     table_locked,
     wait_for,
 )
@@ -95,7 +96,7 @@ def delete_record(db: DbUnderTest, record_id: int) -> None:
 
 
 async def test_a_row_is_stored_as_given(pool: AsyncPool, fresh_db: DbUnderTest) -> None:
-    await pg_ledger_sink(pool)(ROW)
+    await pg_ledger_sink(pool, TEST_SETTINGS)(ROW)
 
     (row,) = stored(fresh_db)
     assert {k: v for k, v in row.items() if k not in {"call_id", "created_at"}} == {
@@ -141,7 +142,7 @@ def test_every_value_of_a_row_reaches_the_insert() -> None:
 
 
 async def test_postgres_fills_the_call_id_and_the_time(pool: AsyncPool, fresh_db: DbUnderTest) -> None:
-    await pg_ledger_sink(pool)(ROW)
+    await pg_ledger_sink(pool, TEST_SETTINGS)(ROW)
 
     (row,) = stored(fresh_db)
     assert isinstance(row["call_id"], int)
@@ -150,14 +151,14 @@ async def test_postgres_fills_the_call_id_and_the_time(pool: AsyncPool, fresh_db
 
 @pytest.mark.parametrize("purpose", ["extract", "judge", "embed"])
 async def test_each_purpose_is_stored(pool: AsyncPool, fresh_db: DbUnderTest, purpose: LedgerPurpose) -> None:
-    await pg_ledger_sink(pool)(replace(ROW, purpose=purpose))
+    await pg_ledger_sink(pool, TEST_SETTINGS)(replace(ROW, purpose=purpose))
 
     (row,) = stored(fresh_db)
     assert row["purpose"] == purpose
 
 
 async def test_an_estimate_is_marked_as_one(pool: AsyncPool, fresh_db: DbUnderTest) -> None:
-    await pg_ledger_sink(pool)(replace(ROW, usage=replace(ROW.usage, is_estimate=True)))
+    await pg_ledger_sink(pool, TEST_SETTINGS)(replace(ROW, usage=replace(ROW.usage, is_estimate=True)))
 
     (row,) = stored(fresh_db)
     assert row["usd_is_estimate"] is True
@@ -166,14 +167,14 @@ async def test_an_estimate_is_marked_as_one(pool: AsyncPool, fresh_db: DbUnderTe
 async def test_the_record_id_of_an_existing_record_is_kept(pool: AsyncPool, fresh_db: DbUnderTest) -> None:
     record_id = raw_record(fresh_db)
 
-    await pg_ledger_sink(pool)(replace(ROW, record_id=record_id))
+    await pg_ledger_sink(pool, TEST_SETTINGS)(replace(ROW, record_id=record_id))
 
     (row,) = stored(fresh_db)
     assert row["record_id"] == record_id
 
 
 async def test_each_call_is_its_own_row(pool: AsyncPool, fresh_db: DbUnderTest) -> None:
-    sink = pg_ledger_sink(pool)
+    sink = pg_ledger_sink(pool, TEST_SETTINGS)
 
     await sink(ROW)
     await sink(ROW)
@@ -186,7 +187,7 @@ async def test_a_cost_that_is_not_finite_is_refused_and_not_written(
     pool: AsyncPool, fresh_db: DbUnderTest, usd: float
 ) -> None:
     with pytest.raises(ValueError, match="estimated_usd must be finite"):
-        await pg_ledger_sink(pool)(replace(ROW, estimated_usd=usd))
+        await pg_ledger_sink(pool, TEST_SETTINGS)(replace(ROW, estimated_usd=usd))
 
     assert stored(fresh_db) == []
 
@@ -196,7 +197,7 @@ async def test_a_row_whose_record_is_gone_is_kept_without_it(pool: AsyncPool, fr
     record_id = raw_record(fresh_db)
     delete_record(fresh_db, record_id)
 
-    await pg_ledger_sink(pool)(replace(ROW, record_id=record_id))
+    await pg_ledger_sink(pool, TEST_SETTINGS)(replace(ROW, record_id=record_id))
 
     (row,) = stored(fresh_db)
     assert row["record_id"] is None
@@ -228,7 +229,7 @@ async def test_a_row_whose_record_is_being_deleted_is_kept_without_it(
 ) -> None:
     """The delete has not committed when the row is written; the insert waits on it, then writes the row alone."""
     record_id = raw_record(fresh_db)
-    await write_while(fresh_db, pg_ledger_sink(pool), replace(ROW, record_id=record_id), hold_s=hold_s, commit=True)
+    await write_while(fresh_db, pg_ledger_sink(pool, TEST_SETTINGS), replace(ROW, record_id=record_id), hold_s=hold_s, commit=True)
 
     (row,) = stored(fresh_db)
     assert row["record_id"] is None
@@ -239,7 +240,7 @@ async def test_a_row_waits_for_a_delete_of_its_record_that_rolls_back(fresh_db: 
     record_id = raw_record(fresh_db)
     patient = await open_test_pool(fresh_db.app_url, PATIENT)
     try:
-        sink = pg_ledger_sink(patient)
+        sink = pg_ledger_sink(patient, PATIENT)
         await write_while(fresh_db, sink, replace(ROW, record_id=record_id), hold_s=0.05, commit=False)
     finally:
         await close_pool(patient)
@@ -258,7 +259,7 @@ async def test_a_refused_row_does_not_reach_the_error_text(pool: AsyncPool, fres
     assert HMAC_START in str(driver.value)
 
     with pytest.raises(StoreError) as caught:
-        await pg_ledger_sink(pool)(refused)
+        await pg_ledger_sink(pool, TEST_SETTINGS)(refused)
 
     assert caught.value.sqlstate == "23514"  # check_violation
     assert HMAC_START not in str(caught.value)
@@ -266,7 +267,7 @@ async def test_a_refused_row_does_not_reach_the_error_text(pool: AsyncPool, fres
 
 async def test_a_refused_row_keeps_the_driver_error_out_of_the_chain(pool: AsyncPool) -> None:
     with pytest.raises(StoreError) as caught:
-        await pg_ledger_sink(pool)(replace(ROW, estimated_usd=-1.0))
+        await pg_ledger_sink(pool, TEST_SETTINGS)(replace(ROW, estimated_usd=-1.0))
 
     # A handler that walks the chain, such as an error reporter, finds no driver error and so no row.
     assert caught.value.__cause__ is None
@@ -278,18 +279,19 @@ async def test_a_connection_lost_during_the_commit_is_not_retryable(pool: AsyncP
     end_session_at_commit(fresh_db.migrator_url, sql.Identifier("llm_usage_ledger"))
 
     with pytest.raises(StoreUnavailableError) as caught:
-        await pg_ledger_sink(pool)(ROW)
+        await pg_ledger_sink(pool, TEST_SETTINGS)(ROW)
 
     assert caught.value.retryable is False
 
 
 async def test_no_free_connection_in_time_is_retryable(fresh_db: DbUnderTest) -> None:
     """Nothing was sent, so the caller may write the row again."""
-    one = await open_test_pool(fresh_db.app_url, replace(ONE_CONNECTION, checkout_timeout_s=0.3))
+    settings = replace(ONE_CONNECTION, checkout_timeout_s=0.3)
+    one = await open_test_pool(fresh_db.app_url, settings)
     held = await one.getconn()
     try:
         with pytest.raises(StoreUnavailableError) as caught:
-            await pg_ledger_sink(one)(ROW)
+            await pg_ledger_sink(one, settings)(ROW)
     finally:
         await one.putconn(held)
         await close_pool(one)
@@ -302,7 +304,7 @@ async def test_a_refused_row_leaves_the_connection_ready_for_the_next_row(fresh_
     """With one connection, the next write certainly reuses the one the refused write rolled back."""
     one = await open_test_pool(fresh_db.app_url, ONE_CONNECTION)
     try:
-        sink = pg_ledger_sink(one)
+        sink = pg_ledger_sink(one, ONE_CONNECTION)
         with pytest.raises(StoreError):
             await sink(replace(ROW, estimated_usd=-1.0))
 
@@ -319,9 +321,41 @@ async def test_a_closed_pool_gives_a_store_error_that_is_not_retryable(fresh_db:
     await close_pool(closed)
 
     with pytest.raises(StoreUnavailableError) as caught:
-        await pg_ledger_sink(closed)(ROW)
+        await pg_ledger_sink(closed, TEST_SETTINGS)(ROW)
 
     assert caught.value.retryable is False
+
+
+# Equal checkout and lock timeouts, as in the defaults (5 s each), scaled down: the write's bound must outlast both.
+EQUAL_TIMEOUTS = PoolSettings(min_size=1, max_size=1, checkout_timeout_s=0.5, lock_timeout_s=0.5)
+
+
+async def test_with_equal_timeouts_a_row_whose_record_delete_outlasts_lock_timeout_is_kept_without_it(
+    fresh_db: DbUnderTest,
+) -> None:
+    record_id = raw_record(fresh_db)
+    pool = await open_test_pool(fresh_db.app_url, EQUAL_TIMEOUTS)
+    try:
+        sink = pg_ledger_sink(pool, EQUAL_TIMEOUTS)
+        await write_while(fresh_db, sink, replace(ROW, record_id=record_id), hold_s=1.0, commit=True)
+    finally:
+        await close_pool(pool)
+
+    (row,) = stored(fresh_db)
+    assert row["record_id"] is None
+
+
+async def test_with_equal_timeouts_no_free_connection_is_still_retryable(fresh_db: DbUnderTest) -> None:
+    pool = await open_test_pool(fresh_db.app_url, EQUAL_TIMEOUTS)
+    held = await pool.getconn()
+    try:
+        with pytest.raises(StoreUnavailableError) as caught:
+            await pg_ledger_sink(pool, EQUAL_TIMEOUTS)(ROW)
+    finally:
+        await pool.putconn(held)
+        await close_pool(pool)
+
+    assert (str(caught.value), caught.value.retryable) == ("no database connection became free in time", True)
 
 
 # The shield: the call is paid, so the row is written although the request is cancelled meanwhile.
@@ -333,7 +367,7 @@ async def test_a_cancel_while_the_row_is_written_still_stores_it(fresh_db: DbUnd
     reached: list[str] = []
     patient = await open_test_pool(fresh_db.app_url, PATIENT)
     try:
-        sink = pg_ledger_sink(patient)
+        sink = pg_ledger_sink(patient, PATIENT)
         with table_locked(fresh_db, "llm_usage_ledger") as holder, anyio.CancelScope() as scope:
 
             async def paid_call() -> None:
@@ -360,10 +394,11 @@ async def test_a_cancel_while_the_row_is_written_still_stores_it(fresh_db: DbUnd
 async def test_a_row_that_runs_past_its_bound_fails_and_gives_its_connection_back(
     fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(session, "WRITE_S", 0.3)
-    one = await open_test_pool(fresh_db.app_url, replace(ONE_CONNECTION, lock_timeout_s=5.0))
+    monkeypatch.setattr(usage_ledger, "write_bound_s", short_write_bound)
+    settings = replace(ONE_CONNECTION, lock_timeout_s=5.0)
+    one = await open_test_pool(fresh_db.app_url, settings)
     try:
-        sink = pg_ledger_sink(one)
+        sink = pg_ledger_sink(one, settings)
         with table_locked(fresh_db, "llm_usage_ledger"), pytest.raises(StoreUnavailableError) as caught:
             await sink(ROW)
         await sink(ROW)  # the one connection is back in the pool
@@ -406,7 +441,7 @@ def on_the_loop(sink: LedgerSink, row: LedgerRow) -> None:
 async def test_a_solar_call_writes_its_row_through_the_sink(pool: AsyncPool, fresh_db: DbUnderTest) -> None:
     """The sync client runs in a worker thread and reaches the async sink on the loop, as it will until it is async."""
     sent: list[bytes] = []
-    sink = pg_ledger_sink(pool)
+    sink = pg_ledger_sink(pool, TEST_SETTINGS)
 
     def transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
         sent.append(body)

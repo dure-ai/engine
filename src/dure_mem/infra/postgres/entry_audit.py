@@ -1,21 +1,44 @@
 """The AuditPort on the Postgres store: each refused tool call is one short write transaction of its own, opened
 as the refused caller, so the row stays although the call itself changes nothing."""
 
+import logging
+from functools import partial
+
+from dure_mem.config import PoolSettings
 from dure_mem.domain.models import CallerPrincipal
-from dure_mem.infra.postgres.session import finish_shielded
+from dure_mem.errors import StoreError
+from dure_mem.infra.postgres.session import finish_shielded, write_bound_s
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.audit import AuditPort, EntryRefusal
 
+logger = logging.getLogger(__name__)
 
-def pg_entry_audit(store: PgStore) -> AuditPort:
-    """An AuditPort that writes each row through store, shielded with its own bound (session.finish_shielded): the
-    refusal has happened, so a request cancelled while its row is written still leaves the row."""
+
+def pg_entry_audit(store: PgStore, settings: PoolSettings) -> AuditPort:
+    """An AuditPort that writes each row through store, shielded with a bound derived from the pool's settings
+    (session.write_bound_s, one lock wait): the refusal has happened, so a request cancelled while its row is written
+    still leaves the row. A row that cannot be written is logged with the refusal it records, and its StoreError
+    leaves to the entry, which keeps the call refused."""
+    bound_s = write_bound_s(settings, lock_waits=1)
 
     async def record(caller: CallerPrincipal, tool: str, refusal: EntryRefusal) -> None:
-        async def write() -> None:
-            async with store.write_tx(caller) as uow:
-                await uow.audit.add_entry_rejection(tool, refusal)
-
-        await finish_shielded(write, what="the entry audit row")
+        try:
+            await finish_shielded(partial(_add_row, store, caller, tool, refusal), bound_s=bound_s, what="the entry audit row")
+        except StoreError as e:
+            logger.error(
+                "entry audit row lost: tool=%s org=%s principal=%s result=%s (%s, sqlstate %s)",
+                tool,
+                caller.org_id,
+                caller.principal_id,
+                refusal.result,
+                type(e).__name__,
+                e.sqlstate,
+            )
+            raise
 
     return record
+
+
+async def _add_row(store: PgStore, caller: CallerPrincipal, tool: str, refusal: EntryRefusal) -> None:
+    async with store.write_tx(caller) as uow:
+        await uow.audit.add_entry_rejection(tool, refusal)

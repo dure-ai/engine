@@ -8,13 +8,15 @@ made for. It inserts and reads nothing back, so there is no scope filter to appl
 
 import math
 from collections.abc import Mapping
+from functools import partial
 
 import psycopg
 from psycopg import sql
 
+from dure_mem.config import PoolSettings
 from dure_mem.errors import StoreError
 from dure_mem.infra.postgres.pool import AsyncPool
-from dure_mem.infra.postgres.session import finish_shielded, pooled
+from dure_mem.infra.postgres.session import finish_shielded, pooled, write_bound_s
 from dure_mem.ports.ledger import LedgerRow, LedgerSink
 
 # The columns the sink fills, written once: the INSERT is built from them, and _params must give each one.
@@ -59,12 +61,13 @@ def ledger_params(row: LedgerRow) -> Mapping[str, object]:
     }
 
 
-def pg_ledger_sink(pool: AsyncPool) -> LedgerSink:
+def pg_ledger_sink(pool: AsyncPool, settings: PoolSettings) -> LedgerSink:
     """A LedgerSink that inserts each row on a connection from pool and commits it before returning.
 
-    The call the row records has already been paid for, so the write runs shielded with its own bound
-    (session.finish_shielded): a request cancelled meanwhile still leaves the row, and a stalled database cannot hold
-    the request without limit.
+    The call the row records has already been paid for, so the write runs shielded (session.finish_shielded): a
+    request cancelled meanwhile still leaves the row. Its bound is derived from settings, the pool's settings, with
+    room for two lock waits (the insert and the insert again without the record), so a stalled database cannot hold
+    the request without limit, and a pool or lock timeout inside the write ends as itself.
 
     Raises ValueError, before taking a connection, for a cost that is not finite: Postgres would store NaN in the
     numeric column, and the CHECK that the cost is not negative passes it. A database failure leaves as a
@@ -75,6 +78,8 @@ def pg_ledger_sink(pool: AsyncPool) -> LedgerSink:
     way, so a row can lose its record_id although the record stays; its cost is kept either way.
     """
 
+    bound_s = write_bound_s(settings, lock_waits=2)
+
     async def write(row: LedgerRow) -> None:
         # Checked here and not in LedgerRow: a row that refused itself would fail inside the adapter, before the
         # adapter's guard around the sink, and the answer the caller already paid for would be lost.
@@ -82,7 +87,7 @@ def pg_ledger_sink(pool: AsyncPool) -> LedgerSink:
             raise ValueError(f"estimated_usd must be finite, got {row.estimated_usd!r}")
         failure: StoreError | None = None
         try:
-            await finish_shielded(lambda: _insert(pool, ledger_params(row)), what="the ledger row")
+            await finish_shielded(partial(_insert, pool, ledger_params(row)), bound_s=bound_s, what="the ledger row")
         except StoreError as e:
             failure = e
         if failure is not None:

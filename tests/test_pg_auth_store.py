@@ -2,6 +2,7 @@
 nothing is cached, a lookup gives its connection back however it ends, and a refused tool call leaves one committed
 audit row, also when the request is cancelled while it is written."""
 
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -12,11 +13,12 @@ import psycopg
 import pytest
 
 from dure_mem.adapters.mcp.auth import TokenVerifier
+from dure_mem.config import PoolSettings
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import IssuedToken
-from dure_mem.errors import StoreUnavailableError
-from dure_mem.infra.postgres import session
+from dure_mem.errors import LockTimeoutError, StoreUnavailableError
+from dure_mem.infra.postgres import entry_audit
 from dure_mem.infra.postgres.entry_audit import pg_entry_audit
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool
 from dure_mem.infra.postgres.token_store import pg_token_lookup
@@ -29,6 +31,7 @@ from tests.store_db import (
     app_backends_waiting_on_a_lock,
     open_store,
     open_test_pool,
+    short_write_bound,
     table_locked,
     terminate_backend,
     wait_for,
@@ -277,7 +280,7 @@ async def test_a_cancelled_lookup_gives_its_connection_back_to_the_pool(db: DbUn
 async def test_a_refused_call_leaves_one_committed_audit_row(db: DbUnderTest) -> None:
     bob = CallerPrincipal("acme", "bob", "core", "member", "human", frozenset({"memory:read"}))
     async with open_store(db.app_url) as (store, _):
-        audit: AuditPort = pg_entry_audit(store)
+        audit: AuditPort = pg_entry_audit(store, TEST_SETTINGS)
         await audit(bob, "memory_policy", SCOPE_REFUSAL)
     assert audit_rows(db) == BOB_REFUSED
 
@@ -288,7 +291,7 @@ async def test_a_cancel_while_the_audit_row_is_written_still_leaves_the_row(db: 
     reaches the request once it is."""
     reached: list[str] = []
     async with open_store(db.app_url, PATIENT) as (store, _):
-        audit = pg_entry_audit(store)
+        audit = pg_entry_audit(store, PATIENT)
         with table_locked(db, "decision_audit_log") as holder, anyio.CancelScope() as scope:
 
             async def refused_call() -> None:
@@ -313,12 +316,55 @@ async def test_a_cancel_while_the_audit_row_is_written_still_leaves_the_row(db: 
 async def test_an_audit_row_that_runs_past_its_bound_fails_and_gives_its_connection_back(
     db: DbUnderTest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(session, "WRITE_S", 0.3)
-    async with open_store(db.app_url, replace(ONE_CONNECTION, lock_timeout_s=3.0)) as (store, _):
-        audit = pg_entry_audit(store)
+    monkeypatch.setattr(entry_audit, "write_bound_s", short_write_bound)
+    settings = replace(ONE_CONNECTION, lock_timeout_s=3.0)
+    async with open_store(db.app_url, settings) as (store, _):
+        audit = pg_entry_audit(store, settings)
         with table_locked(db, "decision_audit_log"), pytest.raises(StoreUnavailableError) as caught:
             await audit(BOB, "memory_policy", SCOPE_REFUSAL)
         await audit(BOB, "memory_policy", SCOPE_REFUSAL)  # the one connection is back in the pool
     assert caught.value.retryable is False
     assert str(caught.value) == "the entry audit row did not finish within 0.3 s"
     assert audit_rows(db) == BOB_REFUSED
+
+
+# Equal checkout and lock timeouts, as in the defaults (5 s each), scaled down: the audit row's bound must outlast
+# both, so each ends as its own retryable error.
+EQUAL_TIMEOUTS = PoolSettings(min_size=1, max_size=1, checkout_timeout_s=0.5, lock_timeout_s=0.5)
+
+
+@pytest.mark.anyio
+async def test_with_equal_timeouts_an_audit_row_without_a_free_connection_is_retryable(db: DbUnderTest) -> None:
+    async with open_store(db.app_url, EQUAL_TIMEOUTS) as (store, pool):
+        held = await pool.getconn()
+        try:
+            with pytest.raises(StoreUnavailableError) as caught:
+                await pg_entry_audit(store, EQUAL_TIMEOUTS)(BOB, "memory_policy", SCOPE_REFUSAL)
+        finally:
+            await pool.putconn(held)
+    assert caught.value.retryable is True
+
+
+@pytest.mark.anyio
+async def test_with_equal_timeouts_an_audit_row_that_waits_out_lock_timeout_is_a_lock_timeout(
+    db: DbUnderTest,
+) -> None:
+    async with open_store(db.app_url, EQUAL_TIMEOUTS) as (store, _):
+        with table_locked(db, "decision_audit_log"), pytest.raises(LockTimeoutError):
+            await pg_entry_audit(store, EQUAL_TIMEOUTS)(BOB, "memory_policy", SCOPE_REFUSAL)
+    assert audit_rows(db) == []
+
+
+@pytest.mark.anyio
+async def test_a_lost_audit_row_is_logged_with_the_refusal_it_records(
+    db: DbUnderTest, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.ERROR, logger="dure_mem.infra.postgres.entry_audit")
+    async with open_store(db.app_url, EQUAL_TIMEOUTS) as (store, _):
+        with table_locked(db, "decision_audit_log"), pytest.raises(LockTimeoutError):
+            await pg_entry_audit(store, EQUAL_TIMEOUTS)(BOB, "memory_policy", SCOPE_REFUSAL)
+    [record] = caplog.records
+    assert record.getMessage() == (
+        "entry audit row lost: tool=memory_policy org=acme principal=bob result=rejected_scope"
+        " (LockTimeoutError, sqlstate 55P03)"
+    )

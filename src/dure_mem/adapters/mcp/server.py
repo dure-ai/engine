@@ -198,4 +198,4 @@ def build_app(pool: AsyncPool, pool_settings: PoolSettings, settings: ServerSett
     store = PgStore(
         pool, transaction_timeout_s=pool_settings.transaction_timeout_s, write_committed=note_write_committed
     )
-    return create_app(TokenVerifier(pg_token_lookup(pool)), DureMCPServer(pg_entry_audit(store)), settings)
+    return create_app(TokenVerifier(pg_token_lookup(pool)), DureMCPServer(pg_entry_audit(store, pool_settings)), settings)
