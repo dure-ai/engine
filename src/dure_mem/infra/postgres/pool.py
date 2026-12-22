@@ -63,9 +63,11 @@ async def open_pool(url: str, settings: PoolSettings, *, open_wait_s: float | No
     timeouts = server_timeouts(settings)
 
     async def configure(conn: AsyncConnection) -> None:
+        # In autocommit, so a connection the pool opens in the background never sits idle in a transaction.
+        await conn.set_autocommit(True)
         for name, value in timeouts.items():
             _ = await conn.execute("SELECT set_config(%s, %s, false)", (name, value))
-        await conn.commit()
+        await conn.set_autocommit(False)
 
     pool: AsyncPool = AsyncConnectionPool(
         url,

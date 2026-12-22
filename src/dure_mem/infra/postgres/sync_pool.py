@@ -22,9 +22,11 @@ def open_sync_pool(url: str, settings: PoolSettings, *, open_wait_s: float | Non
     timeouts = server_timeouts(settings)
 
     def configure(conn: Connection) -> None:
+        # In autocommit, so a connection the pool opens in the background never sits idle in a transaction.
+        conn.autocommit = True
         for name, value in timeouts.items():
             _ = conn.execute("SELECT set_config(%s, %s, false)", (name, value))
-        conn.commit()
+        conn.autocommit = False
 
     pool: SyncPool = ConnectionPool(
         url,
