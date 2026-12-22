@@ -13,7 +13,7 @@ I/O and is shielded without a bound. So after a cancel, a transaction gives its 
 
 A cancel during a statement closes the connection without cancelling the statement on the server: psycopg's own
 server-side cancel is an await, and the same cancel interrupts it. The server notices the closed connection within
-client_connection_check_interval (pool.server_settings) and ends the statement, releasing its locks.
+client_connection_check_interval (pool.ClientCheck) and ends the statement, releasing its locks.
 
 These steps never raise over the error or cancel that ended the block: a failure in one is logged, and the connection
 is closed instead.

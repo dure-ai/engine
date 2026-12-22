@@ -193,9 +193,26 @@ def test_serve_stops_with_exit_3_when_the_role_check_cannot_run(
     assert server.main([]) == 3
     err = capsys.readouterr().err
     assert "cannot check the database role on dure_app@" in err
-    assert f"({type(failure).__name__})" in err
+    assert "(OperationalError, sqlstate None)" in err
     assert "secret-detail" not in err
     assert APP_PASSWORD not in err
+    assert fake_uvicorn.configs == []
+
+
+def test_serve_stops_with_exit_2_when_the_database_refuses_the_role_check_for_good(
+    fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A missing privilege (42501) does not go away on a restart, so a service manager must not loop on it."""
+
+    def refused(conn: object) -> None:
+        raise psycopg.errors.InsufficientPrivilege("permission denied for table api_tokens")
+
+    env.setenv("DURE_DB_URL", fresh_db.app_url)
+    env.setattr(role_check, "verify_db_role", refused)
+    assert server.main([]) == 2
+    err = capsys.readouterr().err
+    assert "(InsufficientPrivilege, sqlstate 42501)" in err
+    assert "permission denied" not in err
     assert fake_uvicorn.configs == []
 
 
@@ -213,7 +230,7 @@ def test_serve_help_lists_each_exit_status(capsys: pytest.CaptureFixture[str]) -
         _ = server.main(["--help"])
     out = capsys.readouterr().out
     assert "  0  stopped" in out
-    assert "  2  usage error, a missing or invalid setting, or a role that is not dure_app" in out
+    assert "  2  usage error, a missing or invalid setting, a role that is not dure_app, or a role check" in out
     assert "  3  the database could not be reached, or the role check could not run" in out
 
 

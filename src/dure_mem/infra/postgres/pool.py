@@ -2,10 +2,7 @@
 
 import logging
 import math
-import threading
-from collections.abc import Mapping
-from dataclasses import dataclass, field
-from types import MappingProxyType
+from dataclasses import dataclass
 
 import anyio
 import psycopg
@@ -14,23 +11,15 @@ from psycopg_pool import AsyncConnectionPool, PoolTimeout
 from dure_mem.config import DbUrl, PoolSettings
 from dure_mem.errors import DbConnectError
 from dure_mem.infra.postgres.connection_type import AsyncConnection
+from dure_mem.infra.postgres.server_limits import SET_SERVER_LIMITS, TCP_KEEPALIVES, server_limit_params
 
 logger = logging.getLogger(__name__)
 
 type AsyncPool = AsyncConnectionPool[AsyncConnection]
 
-# Sets one setting for the session, outside any transaction (configure runs in autocommit).
+# Sets one setting for the session, outside any transaction (configure runs in autocommit): the client check, which
+# the server may refuse on its own.
 SET_FOR_THE_SESSION = "SELECT set_config(%s, %s, false)"
-
-
-def server_settings(settings: PoolSettings) -> dict[str, str]:
-    """The Postgres timeouts each pooled connection gets, in the whole milliseconds the server takes."""
-    seconds = {
-        "lock_timeout": settings.lock_timeout_s,
-        "statement_timeout": settings.statement_timeout_s,
-        "idle_in_transaction_session_timeout": settings.idle_in_transaction_timeout_s,
-    }
-    return {name: f"{round(value * 1000)}ms" for name, value in seconds.items()}
 
 
 # How often the server checks, while a statement runs, that the client is still connected. A cancel on the event loop
@@ -45,40 +34,24 @@ class ClientCheck:
     """Whether one pool's connections get CLIENT_CHECK. A server that cannot tell that a client has gone (the Windows
     build) refuses any value but 0. The first refusal is logged once, and later connections of the pool skip the
     setting, so there a cancelled statement runs on until lock_timeout or statement_timeout ends it. Mutable on
-    purpose: it is the pool's own memory of the server's answer. The sync pool configures connections in several
-    threads at once, hence the lock."""
+    purpose: it is the pool's own memory of the server's answer. The pool configures its connections on the event
+    loop, and note_refusal does not await, so two connections cannot interleave in it."""
 
     refused: bool = False
-    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
     def value(self) -> str:
         return f"{round(CLIENT_CHECK_S * 1000)}ms"
 
     def note_refusal(self) -> None:
-        with self._lock:
-            first = not self.refused
-            self.refused = True
-        if first:
-            logger.warning(
-                "the database server refuses %s; a cancelled statement runs on until lock_timeout or"
-                " statement_timeout ends it",
-                CLIENT_CHECK,
-            )
-
-
-# A dead network path leaves a socket read blocked, and no server timeout reaches it. Keepalives probe an idle
-# connection after 30 s, every 10 s, 3 times; tcp_user_timeout drops one whose sent data stays unacknowledged
-# for 60 s, where the platform supports it.
-TCP_KEEPALIVES: Mapping[str, int] = MappingProxyType(
-    {
-        "keepalives": 1,
-        "keepalives_idle": 30,
-        "keepalives_interval": 10,
-        "keepalives_count": 3,
-        "tcp_user_timeout": 60_000,
-    }
-)
+        if self.refused:
+            return
+        self.refused = True
+        logger.warning(
+            "the database server refuses %s; a cancelled statement runs on until lock_timeout or statement_timeout"
+            " ends it",
+            CLIENT_CHECK,
+        )
 
 
 def open_wait(settings: PoolSettings, open_wait_s: float | None) -> float:
@@ -107,15 +80,14 @@ async def open_pool(url: str, settings: PoolSettings, *, open_wait_s: float | No
     connection attempts is left running."""
     wait_s = open_wait(settings, open_wait_s)
     db_url = checked_url(url)
-    timeouts = server_settings(settings)
+    limits = server_limit_params(settings)
     client_check = ClientCheck()
 
     async def configure(conn: AsyncConnection) -> None:
         # In autocommit, so a connection the pool opens in the background never sits idle in a transaction, and a
         # setting the server refuses leaves no failed transaction behind.
         await conn.set_autocommit(True)
-        for name, value in timeouts.items():
-            _ = await conn.execute(SET_FOR_THE_SESSION, (name, value))
+        _ = await conn.execute(SET_SERVER_LIMITS, limits)
         if not client_check.refused:
             try:
                 _ = await conn.execute(SET_FOR_THE_SESSION, (CLIENT_CHECK, client_check.value))

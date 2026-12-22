@@ -287,7 +287,22 @@ def test_the_role_check_connection_has_the_pools_server_timeouts(fresh_db: DbUnd
             "SELECT current_setting('lock_timeout'), current_setting('statement_timeout'),"
             " current_setting('idle_in_transaction_session_timeout'), current_setting('client_connection_check_interval')"
         ).fetchall()
-    assert rows == [("1500ms", "7s", "9s", "1s")]
+        parameters = conn.info.get_parameters()
+    # No client check: nothing cancels a statement of this sync connection by closing it, so the server default (0).
+    assert rows == [("1500ms", "7s", "9s", "0")]
+    assert {name: parameters.get(name) for name in ("keepalives", "keepalives_idle", "connect_timeout")} == {
+        "keepalives": "1",
+        "keepalives_idle": "30",
+        "connect_timeout": "5",
+    }
+
+
+@pytest.mark.parametrize(
+    ("sqlstate", "permanent"),
+    [(None, False), ("08006", False), ("57P01", False), ("28P01", True), ("42501", True), ("42P01", True)],
+)
+def test_only_a_refused_login_or_a_missing_privilege_or_object_is_permanent(sqlstate: str | None, permanent: bool) -> None:
+    assert DbConnectError("cannot check the database role", sqlstate=sqlstate).is_permanent is permanent
 
 
 def test_the_role_check_passes_for_dure_app_on_its_own_connection(fresh_db: DbUnderTest) -> None:

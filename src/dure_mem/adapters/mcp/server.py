@@ -98,6 +98,12 @@ EXIT_SETUP = 2  # also argparse's own status for a usage error
 # succeed, as when the engine starts before the database after a reboot, so a service manager may restart on it.
 EXIT_DB_UNAVAILABLE = 3
 
+
+def _db_exit_status(error: DbConnectError) -> int:
+    """EXIT_SETUP for a database failure that starting again does not fix (DbConnectError.is_permanent), and
+    EXIT_DB_UNAVAILABLE for one it may."""
+    return EXIT_SETUP if error.is_permanent else EXIT_DB_UNAVAILABLE
+
 _DESCRIPTION = f"""Serve the engine over MCP Streamable HTTP, in one process, on 127.0.0.1 and DURE_PORT.
 
 environment:
@@ -107,7 +113,8 @@ environment:
 
 exit status:
   {EXIT_STOPPED}  stopped
-  {EXIT_SETUP}  usage error, a missing or invalid setting, or a role that is not dure_app; starting again does not help
+  {EXIT_SETUP}  usage error, a missing or invalid setting, a role that is not dure_app, or a role check the database
+     refused for good (sqlstate class 28 or 42); starting again does not help
   {EXIT_DB_UNAVAILABLE}  the database could not be reached, or the role check could not run; starting again later may
      succeed, but a wrong password or database name also ends here, so check the log if it keeps failing
 """
@@ -136,7 +143,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_SETUP
     except DbConnectError as e:
         print(f"dure-serve: {e}", file=sys.stderr)
-        return EXIT_DB_UNAVAILABLE
+        return _db_exit_status(e)
     try:
         return anyio.run(_serve, db.app.text, pool_settings, settings)
     except KeyboardInterrupt:
@@ -151,7 +158,7 @@ async def _serve(url: str, pool_settings: PoolSettings, settings: ServerSettings
         pool = await open_pool(url, pool_settings)
     except DbConnectError as e:
         print(f"dure-serve: {e}", file=sys.stderr)
-        return EXIT_DB_UNAVAILABLE
+        return _db_exit_status(e)
     try:
         # One process. The LLM adapter keeps the cost budget and the per-key concurrency slots in process memory,
         # so a second worker would double the budget cap and the per-key call limit, and each process would open

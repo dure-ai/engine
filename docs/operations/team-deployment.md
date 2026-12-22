@@ -43,12 +43,14 @@ loopback address the MCP SDK accepts only loopback `Host` headers, to protect ag
 
 **What the time limit stops, and what it does not.** It ends the caller's wait, and the work where it can:
 
-- A tool call answers 504 at the limit, and the tool is cancelled there. A transaction it has open rolls back, and a
-  commit already under way finishes first, so what it committed stays committed. `memory_record` ends its hold on a
-  text it has stored, so the same text sent again picks it up at once. A model call already sent runs on in a worker
-  thread until the provider answers.
-- A slow token lookup cannot be interrupted, so its 504 is sent when the lookup returns. The database statement
-  timeout bounds it, and the proxy's `proxy_read_timeout` is the outer bound.
+- A tool call answers 504 at the limit, and the tool is cancelled at its next wait: an open transaction rolls back,
+  and a commit already under way finishes, so what it committed stays committed. `memory_record` ends its hold on a
+  text it has stored, so the same text sent again picks it up at once. Two rows are written even after the cancel,
+  because the attempt they record has already happened: the audit row of a refused call and the ledger row of a paid
+  model call. Each write is shielded, within a limit derived from the pool's checkout and lock timeouts. A model call
+  already sent runs on in a worker thread until the provider answers.
+- A slow token lookup is cancelled at the limit too. The 504 is sent once its database connection is rolled back,
+  or closed, within 5 seconds, and given back to the pool.
 
 So a 504 does not mean nothing happened. A client must not send a write again after a 504 without first checking
 whether the first one took effect.
@@ -58,14 +60,15 @@ whether the first one took effect.
 `dure-serve` starts the engine: one process, bound to `127.0.0.1` on `DURE_PORT`. Before it serves, it checks
 that `DURE_DB_URL` connects as the restricted `dure_app` role. It stops before serving with:
 
-- exit status 2 when a setting is missing or invalid, or the role is not `dure_app`;
-- exit status 3 when the database cannot be reached, or the role check cannot run.
+- exit status 2 when a setting is missing or invalid, the role is not `dure_app`, or the database refuses the role
+  check for good (SQLSTATE class 28, a refused login, or 42, a missing privilege or object);
+- exit status 3 when the database cannot be reached, or the role check cannot run for another reason.
 
 Ctrl-C (SIGINT) stops it with exit status 0, after it has closed its database connections.
 
-**Database connections.** Until #122, the engine holds two connection pools: one for the token check and the startup
-role check, and one for everything else. Each holds up to `max_size` connections (10 by default), so the engine may
-hold up to 20, and the server's `max_connections` needs room for both. After #122 there is one pool again.
+**Database connections.** The engine holds one connection pool, for the token check and everything else, of up to
+`max_size` connections (10 by default); the server's `max_connections` needs room for it. The startup role check
+opens one connection of its own before the pool and closes it again.
 
 **A cancelled statement on the database server.** When a request is cancelled (the time limit, a client that went
 away) during a database statement, the engine closes that connection, and the server ends the statement within about
@@ -144,7 +147,7 @@ ships 1.24.0, on which `nginx -t` fails at that line. In that case install nginx
 5. Open only 443 (and 80, which the template refuses) in the host firewall. Port 8000 stays closed: it listens on
    loopback anyway.
 
-**Flood limits.** Every request to `/mcp` takes one of the token check's database connections,
+**Flood limits.** Every request to `/mcp` takes one of the engine's database connections for its token check,
 forged tokens included, and a tool call refused for its scope or role writes an audit row. A flood from one address
 could fill the pool, after which valid callers get 503 until it drains, and could fill the audit log. The template
 limits each client to 20 requests a second (bursts of 40) and 20 open connections on `/mcp`, and 2 a second on

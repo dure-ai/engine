@@ -26,6 +26,7 @@ REGISTRY: tuple[Entry, ...] = (
                 "infra/postgres/pool.py",
                 "infra/postgres/role_check.py",
                 "infra/postgres/session.py",
+                "infra/postgres/server_limits.py",
                 "infra/postgres/entry_audit.py",
                 "infra/postgres/usage_ledger.py",
                 "adapters/cli.py",
@@ -90,6 +91,16 @@ REGISTRY: tuple[Entry, ...] = (
         ),
         allowed_callers=frozenset(),
         tests=("tests/test_usage_ledger.py",),
+    ),
+    Entry(
+        path="infra/postgres/server_limits.py",
+        allows=frozenset({"raw_sql"}),
+        reason=(
+            "The limits every app-role connection gets: one statement that sets the pool's server timeouts on a"
+            " connection, in autocommit, before any request uses it. It reads and writes no table."
+        ),
+        allowed_callers=frozenset({"infra/postgres/pool.py", "infra/postgres/connection.py"}),
+        tests=("tests/test_pool.py", "tests/test_db_role.py"),
     ),
     Entry(
         path="infra/postgres/migrate.py",

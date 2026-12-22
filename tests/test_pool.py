@@ -427,7 +427,7 @@ async def test_the_async_pool_configures_a_connection_outside_a_transaction(
     pool = await open_test_pool(fresh_db.app_url, PoolSettings(min_size=1, max_size=1))
     await close_pool(pool)
 
-    assert statuses == [TransactionStatus.IDLE] * 4
+    assert statuses == [TransactionStatus.IDLE] * 2  # the timeouts, then the client check
 
 
 # A server that cannot tell that a client has gone (the Windows build) refuses any client_connection_check_interval

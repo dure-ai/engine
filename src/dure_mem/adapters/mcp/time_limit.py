@@ -1,16 +1,16 @@
 """A time limit on each HTTP request, so a caller does not wait, and hold its connection and the proxy's slot,
 without bound.
 
-At the limit the caller gets 504 at once, and the work is cancelled where it can be:
-- An MCP tool runs in the MCP session's own task group, outside the request, and is cancelled at its next await. A
-  transaction it has open rolls back, and a commit already under way finishes first, so what it committed stays
-  committed. memory_record ends the lease on a record it has stored before the cancel goes on, so the same text sent
-  again takes the record over at once. A call into a sync library that the tool hands to a worker thread (the LLM
-  call, until #119) runs on in that thread. A refused call's audit row is still written: that write is shielded, with
-  a bound of its own.
-- The bearer check runs inside the request on the event loop, so a slow token lookup is cancelled at the limit like a
-  tool: its connection is rolled back, or closed, and given back to the pool before the 504 is sent, which the
-  store's cleanup bound (session.SETTLE_S) keeps short.
+At the limit the work is cancelled where it can be, and the caller gets 504:
+- An MCP tool runs in the MCP session's own task group, outside the request, so its 504 is sent at the limit without
+  waiting for the tool. The tool is cancelled at its next await. A transaction it has open rolls back, and a commit
+  already under way finishes first, so what it committed stays committed. memory_record ends the lease on a record it has
+  stored before the cancel goes on, so the same text sent again takes the record over at once. A row for an attempt that has already happened, a refused call's
+  audit row or a paid call's ledger row, is still written: that write is shielded, within a bound of its own
+  (session.write_bound_s). A call into a sync library that the tool hands to a worker thread (the LLM call, until
+  #119) runs on in that thread.
+- The bearer check runs inside the request, on the event loop, so a slow token lookup is cancelled at the limit, and
+  the 504 is sent once its connection is rolled back, or closed, within session.SETTLE_S, and given back to the pool.
 
 So a 504 does not mean nothing happened. A client must not send a write again after a 504 without first reading
 whether the first one took effect.

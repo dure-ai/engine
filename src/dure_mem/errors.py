@@ -25,6 +25,11 @@ from typing import Literal, assert_never
 # ---- Startup refusals: an exit status of dure-serve or a dure command.
 
 
+# SQLSTATE classes of a database failure that starting again does not fix: 28, the server refused the login, and 42,
+# a privilege or an object the check needs is missing.
+_PERMANENT_SQLSTATE_CLASSES = frozenset({"28", "42"})
+
+
 class DbConnectError(Exception):
     """A database connection failed. The message names the host and database but never the password.
     sqlstate is the server's error code when the driver reports one."""
@@ -32,6 +37,13 @@ class DbConnectError(Exception):
     def __init__(self, message: str, *, sqlstate: str | None = None) -> None:
         super().__init__(message)
         self.sqlstate: str | None = sqlstate
+
+    @property
+    def is_permanent(self) -> bool:
+        """Whether starting again cannot fix it, by its sqlstate. A failure to connect at all carries no sqlstate in
+        the driver, so a wrong password or database name counts as not permanent: it cannot be told apart from a
+        server that is still starting."""
+        return self.sqlstate is not None and self.sqlstate[:2] in _PERMANENT_SQLSTATE_CLASSES
 
 
 class DbRoleError(Exception):
