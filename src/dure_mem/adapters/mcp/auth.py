@@ -18,7 +18,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from dure_mem.adapters.mcp.http_answers import unavailable
+from dure_mem.adapters.mcp.http_answers import send_unavailable
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import IssuedToken
 from dure_mem.errors import StoreError, store_failure_error
@@ -145,7 +145,7 @@ class BearerAuthMiddleware:
             await cls._failed(error, scope, receive, send)
             return
         security_log.warning("auth check unavailable: %s sqlstate=%s path=%r", error, error.sqlstate, scope["path"])
-        await unavailable()(scope, receive, send)
+        await send_unavailable(scope, receive, send)
 
     @staticmethod
     async def _failed(error: Exception, scope: Scope, receive: Receive, send: Send) -> None:
@@ -164,8 +164,9 @@ class BearerAuthMiddleware:
 
 
 def caller_of(request: Request) -> CallerPrincipal:
-    """The caller BearerAuthMiddleware put on the request. Works as a FastAPI dependency for REST routes, and
-    tools reach it through their context. Raises TypeError when the request did not pass the middleware."""
+    """The caller BearerAuthMiddleware put on the request. Tools reach it through their context; a REST route calls it
+    in its own async body. Do not pass it to Depends(): FastAPI runs a sync dependency in a worker thread. Raises
+    TypeError when the request did not pass the middleware."""
     caller = getattr(request.state, "caller", None)
     if not isinstance(caller, CallerPrincipal):
         raise TypeError("request has no authenticated caller; is BearerAuthMiddleware installed?")

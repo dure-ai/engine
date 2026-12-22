@@ -6,7 +6,6 @@ from datetime import datetime, timedelta
 from typing import Annotated
 
 import anyio
-import anyio.to_thread
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
@@ -22,6 +21,7 @@ from dure_mem.domain.tokens import IssuedToken, Scope
 from dure_mem.errors import LockTimeoutError, StoreError, StoreUnavailableError
 from dure_mem.ports.tokens import TokenMatch
 from tests.auth_world import NOW, MemoryAudit, MemoryTokenStore, World
+from tests.handoffs import Handoffs, counting_handoffs
 from tests.mcp_http_client import serving
 from tests.untyped import untyped_caller
 
@@ -383,9 +383,6 @@ async def test_a_slow_token_store_does_not_hold_up_other_requests(world: World):
 
 @pytest.mark.anyio
 async def test_the_bearer_check_hands_nothing_to_a_worker_thread(world: World, monkeypatch: pytest.MonkeyPatch):
-    async def refuse(*args: object, **kwargs: object) -> object:
-        raise AssertionError("the bearer check handed a call to a worker thread")
-
     app = create_app(world.verifier, DureMCPServer(MemoryAudit()))
 
     # An async route that calls caller_of itself: as a dependency, the sync caller_of would run in a thread too.
@@ -393,11 +390,11 @@ async def test_the_bearer_check_hands_nothing_to_a_worker_thread(world: World, m
     async def whoami(request: Request) -> dict[str, str]:
         return {"principal_id": caller_of(request).principal_id}
 
-    monkeypatch.setattr(anyio.to_thread, "run_sync", refuse)
     token = world.issue()
     async with serving(app) as client:
-        response = await client.get("/whoami-async", headers={"Authorization": f"Bearer {token}"})
-    assert (response.status_code, response.json()) == (200, {"principal_id": "alice"})
+        with counting_handoffs(monkeypatch) as handoffs:
+            response = await client.get("/whoami-async", headers={"Authorization": f"Bearer {token}"})
+    assert (response.status_code, response.json(), handoffs) == (200, {"principal_id": "alice"}, Handoffs())
 
 
 def test_client_sent_team_and_role_are_ignored(world: World):
