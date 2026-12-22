@@ -1120,20 +1120,26 @@ async def cancel_during_extraction(
     return seen
 
 
-async def test_a_cancel_during_extraction_leaves_the_record_judging_pending(seeded: Seeded, store: PgStore) -> None:
+# (status, last error, whether the lease has ended)
+_LEASE_STATE = "SELECT ingest_status, last_error_code, next_retry_at <= now() FROM raw_records"
+
+
+async def test_a_cancel_during_extraction_leaves_the_record_collected_with_its_lease_ended(
+    seeded: Seeded, store: PgStore
+) -> None:
     _ = await cancel_during_extraction(store, Gate(FakeLlm(claims=[claim()])))
 
-    assert rows(seeded, "SELECT ingest_status, last_error_code FROM raw_records") == [
-        ("judging_pending", "request_cancelled")
-    ]
+    assert rows(seeded, _LEASE_STATE) == [("collected", None, True)]
 
 
-async def test_a_record_queued_by_a_cancel_is_due_for_a_retry(seeded: Seeded, store: PgStore) -> None:
+async def test_a_resend_after_a_cancel_takes_the_record_over_and_extracts(seeded: Seeded, store: PgStore) -> None:
     _ = await cancel_during_extraction(store, Gate(FakeLlm(claims=[claim()])))
+    [(cancelled_record,)] = rows(seeded, "SELECT record_id FROM raw_records")
+    llm = FakeLlm(claims=[claim()])
 
-    # Due like an LLM error: a minute from when the record was queued.
-    due = rows(seeded, "SELECT next_retry_at - now() BETWEEN interval '50 seconds' AND interval '60 seconds' FROM raw_records")
-    assert due == [(True,)]
+    again = admitted(await service(store, llm).record(writer(), TEXT))
+
+    assert (again.record_id, len(llm.calls)) == (cancelled_record, 1)
 
 
 async def test_a_cancel_during_extraction_still_reaches_the_request(store: PgStore) -> None:
@@ -1153,14 +1159,6 @@ async def test_the_llm_call_is_not_waited_for_after_a_cancel(store: PgStore) -> 
     assert time.monotonic() - started < 5
 
 
-async def test_a_text_queued_by_a_cancel_is_answered_as_queued_for_judging(store: PgStore) -> None:
-    _ = await cancel_during_extraction(store, Gate(FakeLlm(claims=[claim()])))
-
-    again = outcome(await service(store).record(writer(), TEXT))
-
-    assert (again.outcome, again.reason) == ("queued_for_judging", "llm_unavailable")
-
-
 async def test_a_cancel_after_another_request_took_the_record_over_changes_nothing(seeded: Seeded, store: PgStore) -> None:
     # While the cancelled request extracts, its lease is replaced, as a takeover would replace it.
     def take_over() -> None:
@@ -1172,11 +1170,11 @@ async def test_a_cancel_after_another_request_took_the_record_over_changes_nothi
     assert rows(seeded, "SELECT ingest_status, last_error_code FROM raw_records") == [("collected", None)]
 
 
-async def test_a_queueing_write_that_cannot_finish_in_time_lets_the_cancel_through(
+async def test_a_release_that_cannot_finish_in_time_lets_the_cancel_through(
     fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     # Another session holds the record's row lock past the request's bound, and lock_timeout is longer still.
-    monkeypatch.setattr(ingest_service, "PARK_S", 0.3)
+    monkeypatch.setattr(ingest_service, "RELEASE_S", 0.3)
     holder = psycopg.connect(fresh_db.migrator_url)
     try:
         async with open_store(fresh_db.app_url, LONG_LOCKS) as (pg, _):
@@ -1193,12 +1191,12 @@ async def test_a_queueing_write_that_cannot_finish_in_time_lets_the_cancel_throu
 
     assert seen == ["cancelled"]
     assert waited < LONG_LOCKS.lock_timeout_s
-    assert "ran out of time queueing cancelled record" in caplog.text
+    assert "ran out of time releasing cancelled record" in caplog.text
     with psycopg.connect(fresh_db.migrator_url) as conn:
-        assert conn.execute("SELECT ingest_status FROM raw_records").fetchall() == [("collected",)]
+        assert conn.execute(_LEASE_STATE).fetchall() == [("collected", None, False)]
 
 
-async def test_a_cancel_right_after_the_claim_commits_still_queues_the_record(
+async def test_a_cancel_right_after_the_claim_commits_still_ends_the_lease(
     seeded: Seeded, store: PgStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The cancel lands at the first await after the claim's commit, which is inside holding.
@@ -1215,20 +1213,18 @@ async def test_a_cancel_right_after_the_claim_commits_still_queues_the_record(
         scopes.append(scope)
         _ = await service(store).record(writer(), TEXT)
 
-    assert rows(seeded, "SELECT ingest_status, last_error_code FROM raw_records") == [
-        ("judging_pending", "request_cancelled")
-    ]
+    assert rows(seeded, _LEASE_STATE) == [("collected", None, True)]
 
 
-async def test_a_queueing_write_that_raises_still_lets_the_cancel_through(
+async def test_a_release_that_raises_still_lets_the_cancel_through(
     seeded: Seeded, store: PgStore, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    async def broken(self: object, lease: Lease, reason: str) -> bool:
-        raise RuntimeError("the queueing write broke")
+    async def broken(self: object, lease: Lease) -> bool:
+        raise RuntimeError("the release broke")
 
-    monkeypatch.setattr(PgRecords, "mark_judging_pending", broken)
+    monkeypatch.setattr(PgRecords, "release", broken)
 
     seen = await cancel_during_extraction(store, Gate(FakeLlm(claims=[claim()])))
 
     assert seen == ["cancelled"]
-    assert "could not queue cancelled record" in caplog.text
+    assert "could not release cancelled record" in caplog.text

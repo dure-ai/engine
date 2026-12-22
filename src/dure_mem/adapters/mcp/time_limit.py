@@ -4,8 +4,9 @@ without bound.
 At the limit the caller gets 504 at once, and the work is cancelled where it can be:
 - An MCP tool runs in the MCP session's own task group, outside the request, and is cancelled at its next await. A
   transaction it has open rolls back, and a commit already under way finishes first, so what it committed stays
-  committed. memory_record moves a record it has stored to judging_pending before the cancel goes on. A call into a
-  sync library that the tool hands to a worker thread (the LLM call, until #119) runs on in that thread.
+  committed. memory_record ends the lease on a record it has stored before the cancel goes on, so the same text sent
+  again takes the record over at once. A call into a sync library that the tool hands to a worker thread (the LLM
+  call, until #119) runs on in that thread.
 - The bearer check runs inside the request, in a worker thread (until #122). A slow token lookup cannot be
   interrupted, so its 504 is sent when the lookup returns. The database statement timeout bounds that.
 

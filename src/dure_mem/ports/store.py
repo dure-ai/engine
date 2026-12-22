@@ -25,10 +25,6 @@ from dure_mem.ports.embedder import Vector
 # refuses the text.
 LiveStatus = Literal["collected", "judging_pending", "judged"]
 
-# Why a record waits in judging_pending: its LLM call failed, or the request was cancelled after the record committed
-# (the request time limit, a client that went away) and before its judging ended. Kept in last_error_code.
-PendingReason = LlmFailureReason | Literal["request_cancelled"]
-
 
 # What a derived row can be made from: the input_type values of lineage_edges.
 LineageInputType = Literal["record", "claim", "change_set", "revision"]
@@ -141,10 +137,16 @@ class RecordWriter(Protocol):
         record over, or it is no longer collected. Taken before judging starts, so that only the holder judges."""
         ...
 
-    async def mark_judging_pending(self, lease: Lease, reason: PendingReason) -> bool:
-        """A leased record whose LLM call failed, or whose request was cancelled before its judging ended. Every
-        reason but invalid_response is due for a retry in a minute; invalid_response gives the same answer again, so
-        it waits for an admin. False, changing nothing, when the lease is no longer held."""
+    async def mark_judging_pending(self, lease: Lease, reason: LlmFailureReason) -> bool:
+        """A leased record whose LLM call failed. Every reason but invalid_response is due for a retry in a minute;
+        invalid_response gives the same answer again, so it waits for an admin. False, changing nothing, when the lease
+        is no longer held."""
+        ...
+
+    async def release(self, lease: Lease) -> bool:
+        """End a leased record's lease now and leave it collected, for a request that stopped before its judging
+        ended: the next request for the same text takes the record over at once, rather than once the lease has run
+        out. False, changing nothing, when the lease is no longer held."""
         ...
 
     async def mark_judged(self, lease: Lease, *, no_change_reasons: Sequence[str] = ()) -> bool:

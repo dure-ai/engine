@@ -294,7 +294,7 @@ async def test_a_deleted_text_gets_suppressed_content(client: AsyncClient, world
     assert error_code(result) == "SUPPRESSED_CONTENT"
 
 
-async def test_a_request_that_hits_the_time_limit_while_judging_leaves_the_record_judging_pending(
+async def test_a_request_that_hits_the_time_limit_while_judging_ends_the_records_lease(
     world: World, audit: MemoryAudit, pg_store: PgStore, fresh_db: DbUnderTest
 ) -> None:
     async def stuck(_: CallerPrincipal, admitted: Admitted) -> RecordOutcome:
@@ -304,17 +304,19 @@ async def test_a_request_that_hits_the_time_limit_while_judging_leaves_the_recor
     mcp = DureMCPServer(audit)
     add_record_tool(mcp, IngestService(pg_store, FakeLlm(claims=[CLAIM]), audit, KEY), stuck)
     app = create_app(world.verifier, mcp, ServerSettings(request_time_limit_s=0.5))
+    call = rpc("tools/call", {"name": "memory_record", "arguments": {"text": TEXT}}, 3)
     async with serving(app) as c:
-        response = await apost(c, rpc("tools/call", {"name": "memory_record", "arguments": {"text": TEXT}}, 3), world.issue(scopes=WRITER))
+        response = await apost(c, call, world.issue(scopes=WRITER))
 
         with anyio.fail_after(5):
-            while (state := record_state(fresh_db)) == [("collected", None)]:
+            while (state := record_state(fresh_db)) == [("collected", False)]:
                 await anyio.sleep(0.05)
 
     assert response.status_code == 504
-    assert state == [("judging_pending", "request_cancelled")]
+    assert state == [("collected", True)]
 
 
 def record_state(db: DbUnderTest) -> list[tuple[object, ...]]:
+    """(status, whether the lease has ended) of each record."""
     with psycopg.connect(db.migrator_url) as conn:
-        return conn.execute("SELECT ingest_status, last_error_code FROM raw_records").fetchall()
+        return conn.execute("SELECT ingest_status, next_retry_at <= now() FROM raw_records").fetchall()

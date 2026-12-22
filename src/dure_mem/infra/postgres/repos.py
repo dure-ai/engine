@@ -25,6 +25,7 @@ from dure_mem.errors import (
     ErrorCode,
     IndexInputMissingError,
     IndexReason,
+    LlmFailureReason,
     RevisionNotIndexableError,
     StoreAccessError,
     StoreError,
@@ -40,7 +41,6 @@ from dure_mem.ports.store import (
     LiveStatus,
     Neighbour,
     NewRecord,
-    PendingReason,
 )
 
 # The SQL form of domain.access.can_see_scope. It is written apart from that function on purpose:
@@ -463,9 +463,9 @@ def _content_lock_key(scope: ScopeRef, content_hmac: bytes) -> str:
     return json.dumps(["raw_records.content", scope.org_id, scope.scope_type, scope.owner_id, content_hmac.hex()])
 
 
-# While a request works on a collected record, next_retry_at holds the end of its lease. A cancelled request moves
-# its record to judging_pending itself, but one that crashed, or whose last write failed, leaves it collected, and
-# nothing ends a request's work when its lease runs out. So a record whose lease has run out was left by a request
+# While a request works on a collected record, next_retry_at holds the end of its lease. A cancelled request ends its
+# lease itself (release), but one that crashed, or whose last write failed, leaves it running, and nothing ends a
+# request's work when its lease runs out. So a record whose lease has run out was left by a request
 # that either stopped or is still running slowly, and the next request for the same text takes it over. Every state
 # write compares the lease, so after a takeover the slow request writes nothing; the length only sets how long an
 # abandoned record waits for that next request.
@@ -605,12 +605,15 @@ class PgRecords:
             case _:
                 return None
 
-    async def mark_judging_pending(self, lease: Lease, reason: PendingReason) -> bool:
+    async def mark_judging_pending(self, lease: Lease, reason: LlmFailureReason) -> bool:
         retry_at = sql.SQL("NULL") if reason == "invalid_response" else _FIRST_RETRY
         assignments = sql.SQL(
             "ingest_status = 'judging_pending', last_error_code = %(reason)s, next_retry_at = {}"
         ).format(retry_at)
         return bool(await self._update_leased(lease, assignments, {"reason": reason}))
+
+    async def release(self, lease: Lease) -> bool:
+        return bool(await self._update_leased(lease, sql.SQL("next_retry_at = now()"), {}))
 
     async def mark_judged(self, lease: Lease, *, no_change_reasons: Sequence[str] = ()) -> bool:
         assignments = sql.SQL(

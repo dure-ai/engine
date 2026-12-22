@@ -4,8 +4,9 @@ The record is stored and committed before the LLM is called, so no transaction w
 call leaves the record in judging_pending rather than losing it. While a request works on a collected record it holds
 a lease on it. Once the lease has run out, whether its request stopped (a crash, a database error after the record
 committed) or is only slow, the next request for the same text takes the record over, and the earlier request's
-writes change nothing from then on. Judging the kept candidates against current knowledge is the next step; record()
-hands them over as an Admitted.
+writes change nothing from then on. A request that is cancelled (the time limit, a client that went away) ends its
+lease itself, so the next request does not wait for it to run out. Judging the kept candidates against current
+knowledge is the next step; record() hands them over as an Admitted.
 """
 
 import logging
@@ -57,8 +58,6 @@ _QUEUED_REASON: Mapping[str, QueuedReason] = {
     "llm_rate_limited": "llm_rate_limited",
     "llm_error": "llm_unavailable",
     "invalid_response": "llm_unavailable",
-    # A request cancelled after its record committed: the record waits for the retry job as after an LLM error.
-    "request_cancelled": "llm_unavailable",
 }
 
 
@@ -223,10 +222,10 @@ class Admitted:
         return self.lease.record_id
 
 
-# How long a cancelled request may spend moving its record to judging_pending before the cancel goes on. The write's
-# own commit (or rollback) is shielded with the store's bound, session.SETTLE_S, so a stalled database can hold the
-# cancel for up to about PARK_S + SETTLE_S, 10 s with the defaults, plus however long the pool's own lock is held.
-PARK_S = 5.0
+# How long a cancelled request may spend ending its record's lease before the cancel goes on. The write's own commit
+# gets the store's bound, session.SETTLE_S, once the cancel has arrived, so a stalled database can hold the cancel for
+# up to about RELEASE_S + SETTLE_S, 10 s with the defaults, plus however long the pool's own lock is held.
+RELEASE_S = 5.0
 
 
 class IngestService:
@@ -258,33 +257,33 @@ class IngestService:
     @asynccontextmanager
     async def holding(self, caller: CallerPrincipal, lease: Lease) -> AsyncGenerator[None]:
         """The work this request does on a stored record while it holds lease: extracting and gating here, judging
-        in the tool. When the request is cancelled (the time limit, a client that went away), the record moves to
-        judging_pending before the cancel goes on, so the retry job picks it up instead of it waiting out a lease
-        nobody holds. No LLM call is shielded; only that one write is. Any other failure leaves the record collected
-        until its lease runs out, and its id is logged."""
+        in the tool. When the request is cancelled (the time limit, a client that went away), the record's lease ends
+        before the cancel goes on, and the record stays collected: the next request for the same text takes it over
+        at once, rather than once a lease nobody holds has run out. No LLM call is shielded; only that one write is.
+        Any other failure leaves the record collected until its lease runs out, and its id is logged."""
         try:
             yield
         except anyio.get_cancelled_exc_class():
-            await self._park(caller, lease)
+            await self._release(caller, lease)
             raise
         except Exception as e:
             # Only the class: the message, or that of an error it was raised from, can repeat the recorded text.
             logger.error("%s failed on stored record %d: %s", TOOL, lease.record_id, type(e).__name__)
             raise
 
-    async def _park(self, caller: CallerPrincipal, lease: Lease) -> None:
-        """Move the record to judging_pending for a cancelled request. Never raises, so the cancel stays the error
-        that leaves; when the write fails or runs out of time, the record waits out its lease instead."""
+    async def _release(self, caller: CallerPrincipal, lease: Lease) -> None:
+        """End the lease of a cancelled request's record. Never raises, so the cancel stays the error that leaves; when
+        the write fails or runs out of time, the record waits out its lease instead."""
         held = False
-        with anyio.move_on_after(PARK_S, shield=True) as bound:
+        with anyio.move_on_after(RELEASE_S, shield=True) as bound:
             try:
                 async with self._store.write_tx(caller) as uow:
-                    held = await uow.records.mark_judging_pending(lease, "request_cancelled")
+                    held = await uow.records.release(lease)
             except Exception as e:  # noqa: BLE001 - the cancel must leave, whatever the write raised
-                logger.error("%s could not queue cancelled record %d: %s", TOOL, lease.record_id, type(e).__name__)
+                logger.error("%s could not release cancelled record %d: %s", TOOL, lease.record_id, type(e).__name__)
                 return
         if bound.cancelled_caught:
-            logger.warning("%s ran out of time queueing cancelled record %d", TOOL, lease.record_id)
+            logger.warning("%s ran out of time releasing cancelled record %d", TOOL, lease.record_id)
         elif not held:
             logger.info("%s left cancelled record %d to the request that took it over", TOOL, lease.record_id)
 
