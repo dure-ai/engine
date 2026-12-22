@@ -7,8 +7,9 @@ At the limit the work is cancelled where it can be, and the caller gets 504:
   already under way finishes first, so what it committed stays committed. memory_record ends the lease on a record it has
   stored before the cancel goes on, so the same text sent again takes the record over at once. A row for an attempt that has already happened, a refused call's
   audit row or a paid call's ledger row, is still written: that write is shielded, within a bound of its own
-  (session.write_bound_s). A call into a sync library that the tool hands to a worker thread (the LLM call, until
-  #119) runs on in that thread.
+  (session.write_bound_s). A model call cut off before its request is written whole is not charged; one cut off
+  after it is charged its reservation and its ledger row is written (infra/upstage/paid_call.py). A model call with
+  too little time left before the limit is not sent at all.
 - The bearer check runs inside the request, on the event loop, so a slow token lookup is cancelled at the limit, and
   the 504 is sent once its connection is rolled back, or closed, within session.SETTLE_S, and given back to the pool.
 

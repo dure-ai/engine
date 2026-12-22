@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 from dure_mem.domain.models import ScopeRef
+from dure_mem.ports.ledger import TokenUsage
 
 Verdict = Literal["same", "update", "contradict", "new", "deleted"]
 RationaleCode = Literal["exact_match", "value_changed", "negated", "scope_differs", "unrelated", "source_removed"]
@@ -63,11 +64,29 @@ class LlmComparisonResult:
 
 @dataclass(frozen=True)
 class LlmCallMeta:
+    """What one call cost: the model and prompt that answered, its token counts (reported or estimated, as usage
+    says) and its cost at the price band of the call."""
+
     model_version: str  # "<returned model id>@<prompt id>", e.g. solar-mini-4-5-261203@judge-v2
-    input_tokens: int
-    output_tokens: int
-    cached_tokens: int
+    usage: TokenUsage
     estimated_usd: float
+
+
+@dataclass(frozen=True)
+class Extraction:
+    """What extract_claims found: the candidate claims, the sentences no claim used, and the call's cost."""
+
+    claims: tuple[ExtractedClaimDraft, ...]
+    unclaimed_sentences: tuple[str, ...]
+    meta: LlmCallMeta
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """The judge's answer for one candidate, and the call's cost, kept apart from the judged content."""
+
+    result: LlmComparisonResult
+    meta: LlmCallMeta
 
 
 class LlmPort(Protocol):
@@ -81,23 +100,23 @@ class LlmPort(Protocol):
     @property
     def version_tag(self) -> str: ...
 
-    def extract_claims(
+    async def extract_claims(
         self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
-    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
-        """(extracted claims, sentences no claim used, call meta).
+    ) -> Extraction:
+        """The claims raw_text states.
 
         previous_text is the record's earlier text when the record replaces one, and None otherwise. With it, the
         claims include those that previous_text states and raw_text no longer does, quoted from previous_text.
         """
         ...
 
-    def compare_claim(
+    async def compare_claim(
         self,
         candidate: ExtractedClaimDraft,
         existing: Sequence[ExistingKnowledgeBrief],
         *,
         scope: ScopeRef,
         record_id: int | None = None,
-    ) -> tuple[LlmComparisonResult, LlmCallMeta]:
+    ) -> Comparison:
         """Five-value verdict and verbalized confidence against current knowledge in the same scope."""
         ...

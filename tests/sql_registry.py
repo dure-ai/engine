@@ -33,7 +33,7 @@ REGISTRY: tuple[Entry, ...] = (
                 "adapters/mcp/server.py",
                 "infra/upstage/embedder.py",
                 "infra/upstage/llm_client.py",
-                "infra/upstage/pricing.py",
+                "infra/upstage/budget.py",
             }
         ),
         tests=("tests/test_config.py", "tests/test_db_connect.py"),

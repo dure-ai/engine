@@ -170,7 +170,7 @@ When an abstraction stays:
 ## Errors
 
 - **Catch by class.** When failures differ by exception class, use one `try` with several `except` clauses. Do not tell them apart by message text.
-- **Catch the documented base class** for a failure, not the one subclass you happened to see. For example, a transport failure in `urllib` can be an `OSError` or an `http.client.HTTPException`.
+- **Catch the documented base class** for a failure, not the one subclass you happened to see. For example, a transport failure in `httpx2` is any `httpx2.RequestError`, not only the `ConnectError` a test happened to raise.
 - **Never send raw exception text to a caller.** An unexpected exception becomes a generic message to the caller and a full traceback in the server log.
 - **Keep caller errors and server bugs apart.** A bug in our code must not come back as `INVALID_ARGUMENT`.
 - **No secrets in messages.** When a library's message can contain one, drop it with `raise ... from None` and keep the useful fields (such as `sqlstate`) on our own exception. Do not redact by replacing the secret in the text; it misses copies and garbles the rest.

@@ -1,0 +1,145 @@
+"""Test doubles shared by the Solar client tests: a scripted transport, a gate that holds calls, a recording ledger,
+and one builder for the PaidCalls they run through.
+
+Each test file keeps its own date constant: the chat and embedding tests sit in different price bands on purpose.
+"""
+
+import json
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
+
+import anyio
+
+from dure_mem.domain.models import ScopeRef
+from dure_mem.domain.text_norm import hmac_sha256
+from dure_mem.infra.upstage.budget import BudgetGuard
+from dure_mem.infra.upstage.paid_call import PaidCalls
+from dure_mem.infra.upstage.slots import CallSlots
+from dure_mem.infra.upstage.transport import HttpResponse, Sleep, Transport
+from dure_mem.ports.ledger import LedgerRow, LedgerSink
+
+SCOPE = ScopeRef("org-1", "team", "team-a")
+PROMPT_HMAC = hmac_sha256(b"test-hmac-key")
+
+type Request = dict[str, object]
+
+
+@dataclass(frozen=True)
+class Sent:
+    """One request a scripted transport got."""
+
+    url: str
+    headers: dict[str, str]
+    body: Request
+    raw: bytes
+    timeout: float
+
+
+@dataclass(frozen=True)
+class Unsent:
+    """A transport failure before the request's body was written whole, such as a refused connection."""
+
+    error: Exception
+
+
+# A step of a Script: a response, a failure after the body was written whole (a bare exception), a failure before it
+# (Unsent), or a function of the request that answers it.
+type Step = HttpResponse | Exception | Unsent | Callable[[Request], HttpResponse]
+
+
+class Script:
+    """A Transport that answers from a list of steps and keeps what it was sent."""
+
+    def __init__(self, *steps: Step) -> None:
+        self.steps = list(steps)
+        self.sent: list[Sent] = []
+
+    async def __call__(
+        self, url: str, headers: Mapping[str, str], body: bytes, timeout: float, *, on_sent: Callable[[], None]
+    ) -> HttpResponse:
+        request: Request = json.loads(body)
+        self.sent.append(Sent(url, dict(headers), request, body, timeout))
+        step = self.steps.pop(0)
+        if isinstance(step, Unsent):
+            raise step.error
+        on_sent()
+        if isinstance(step, Exception):
+            raise step
+        return step if isinstance(step, HttpResponse) else step(request)
+
+
+class Gate:
+    """A Transport that holds every call, once its body is sent, until release is set, and counts the calls in flight
+    per org. org_of reads the org from the request; answer makes the response."""
+
+    def __init__(self, org_of: Callable[[Request], str], answer: Callable[[Request], HttpResponse]) -> None:
+        self.release = anyio.Event()
+        self._org_of = org_of
+        self._answer = answer
+        self.in_flight: dict[str, int] = {}
+        self.peak: dict[str, int] = {}
+        self.total = 0
+        self.peak_total = 0
+
+    async def __call__(
+        self, url: str, headers: Mapping[str, str], body: bytes, timeout: float, *, on_sent: Callable[[], None]
+    ) -> HttpResponse:
+        request: Request = json.loads(body)
+        org = self._org_of(request)
+        on_sent()
+        self.in_flight[org] = self.in_flight.get(org, 0) + 1
+        self.peak[org] = max(self.peak.get(org, 0), self.in_flight[org])
+        self.total += 1
+        self.peak_total = max(self.peak_total, self.total)
+        try:
+            await self.release.wait()
+        finally:
+            self.in_flight[org] -= 1
+            self.total -= 1
+        return self._answer(request)
+
+
+@dataclass
+class Rig:
+    """A PaidCalls on a transport double, and what a test reads after its calls."""
+
+    calls: PaidCalls
+    budget: BudgetGuard
+    rows: list[LedgerRow] = field(default_factory=list[LedgerRow])
+    sleeps: list[float] = field(default_factory=list[float])
+
+
+def rig(  # noqa: PLR0913 - each is a collaborator a test may set
+    transport: Transport,
+    *,
+    now: datetime,
+    cap: float | None = None,
+    per_org: int = 4,
+    per_key: int = 8,
+    clock: Callable[[], datetime] | None = None,
+    budget: BudgetGuard | None = None,
+    sleep: Sleep | None = None,
+    ledger: LedgerSink | None = None,
+) -> Rig:
+    """A PaidCalls on transport whose clock reads now (or clock), whose sleeps return at once and are recorded (or
+    run sleep), and whose ledger keeps its rows in Rig.rows (or is ledger)."""
+    rows: list[LedgerRow] = []
+    sleeps: list[float] = []
+
+    async def keep(row: LedgerRow) -> None:
+        rows.append(row)
+
+    async def record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    guard = BudgetGuard(cap) if budget is None else budget
+    calls = PaidCalls(
+        budget=guard,
+        slots=CallSlots(per_org=per_org, per_key=per_key),
+        ledger=keep if ledger is None else ledger,
+        transport=transport,
+        clock=(lambda: now) if clock is None else clock,
+        sleep=record_sleep if sleep is None else sleep,
+    )
+    return Rig(calls, guard, rows, sleeps)

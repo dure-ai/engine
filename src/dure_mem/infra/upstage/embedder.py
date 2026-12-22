@@ -3,23 +3,18 @@
 SolarEmbedder sends the texts in NFC, the form embed_text_hmac hashes, to the embeddings endpoint, inside a JSON
 request body. It cuts them into requests of at most settings.batch_size inputs and at most EMBED_MAX_REQUEST_TOKENS
 characters of text, one character counted as one token; a single text longer than that is sent alone, for the
-provider to refuse. Each request is one paid call, run like a SolarLlm call: it takes the concurrency slots, reserves
-the budget at the price band in force then, sends through transport.send, charges what the outcome may have cost, and
-writes one ledger row with purpose "embed" once the slots are released.
-
-The budget and the slots are passed in. A caller that passes SolarLlm's pair makes the two clients on one API key
-count against one cap and one per-key limit; nothing builds that pair yet.
+provider to refuse. Each request is one paid call through PaidCalls, the same step as a SolarLlm call, and writes one
+ledger row with purpose "embed". Passing SolarLlm's PaidCalls makes both clients on one API key count against one
+cap and one per-key limit.
 
 When a later batch fails, the earlier batches are paid and in the ledger, and the call still raises: the port returns
 all the vectors or none.
 """
 
 import json
-import logging
-import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from functools import partial
 from typing import cast
 
 from dure_mem.config import EMBED_MAX_REQUEST_TOKENS, EMBED_PASSAGE_MODEL, EMBED_QUERY_MODEL, EmbedSettings
@@ -27,36 +22,16 @@ from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import nfc
 from dure_mem.domain.vectors import vector_problem
 from dure_mem.errors import LlmUnavailableError
-from dure_mem.infra.upstage.ledger_write import PendingRow, ledger_after
 from dure_mem.infra.upstage.model_ids import ModelIdWarnings
-from dure_mem.infra.upstage.pricing import (
-    EMBED_PRICES,
-    BudgetGuard,
-    Held,
-    Usage,
-    cost_usd,
-    price_at,
-    reported_count,
-    reserve_at_current_band,
-)
-from dure_mem.infra.upstage.slots import CallSlots
-from dure_mem.infra.upstage.transport import (
-    MAX_RETRIES,
-    ErrorStatus,
-    HttpResponse,
-    NeverSent,
-    Outcome,
-    RateLimited,
-    SentAndLost,
-    Transport,
-    Unreadable,
-    send,
-    urllib_transport,
-)
-from dure_mem.ports.embedder import EMBEDDING_DIM, EmbedCallMeta, Vector
-from dure_mem.ports.ledger import LedgerRow, SyncLedgerSink
+from dure_mem.infra.upstage.paid_call import Endpoint, Paid, PaidCalls, paid_request
+from dure_mem.infra.upstage.pricing import EMBED_PRICES, reported_count
+from dure_mem.infra.upstage.transport import Unreadable
+from dure_mem.ports.embedder import EMBEDDING_DIM, EmbedCallMeta, EmbeddedPassages, EmbeddedQuery, Vector
+from dure_mem.ports.ledger import TokenUsage
 
-log = logging.getLogger(__name__)
+# An embedding request with less time than this left before its request's time limit is not sent. An embedding
+# answers well within it.
+MIN_SECONDS_LEFT = 2.0
 
 
 @dataclass(frozen=True)
@@ -65,7 +40,7 @@ class Embedded:
 
     vectors: tuple[Vector, ...] = field(repr=False)
     model_id: str | None
-    usage: Usage | None  # None when the response has no usable prompt_tokens
+    usage: TokenUsage  # as reported, or the request's estimate when the response has no usable prompt_tokens
 
 
 def _vector(value: object) -> Vector | str:
@@ -76,7 +51,7 @@ def _vector(value: object) -> Vector | str:
     return tuple(float(item) for item in cast("Sequence[int | float]", value))
 
 
-def _one_model(metas: Sequence[EmbedCallMeta]) -> str:
+def _one_model(models: Sequence[str]) -> str:
     """The one model every batch of a call was answered by.
 
     A call answered by one model other than the pinned one is only warned about (ModelIdWarnings): its vectors are
@@ -84,27 +59,27 @@ def _one_model(metas: Sequence[EmbedCallMeta]) -> str:
     are refused, because one call's vectors would then belong to two models. Every batch is paid and in the ledger by
     the time this runs.
     """
-    models = sorted({m.model for m in metas})
-    if len(models) > 1:
-        raise LlmUnavailableError("invalid_response", f"batches answered by different models: {', '.join(models)}")
-    return models[0]
+    distinct = sorted(set(models))
+    if len(distinct) > 1:
+        raise LlmUnavailableError("invalid_response", f"batches answered by different models: {', '.join(distinct)}")
+    return distinct[0]
 
 
-def _usage(value: object) -> Usage | None:
+def _input_tokens(value: object) -> int | None:
     """Input tokens from the response's usage block. An embedding has no output tokens, so only prompt_tokens counts.
 
     The count is read by reported_count, the chat reader's rule, bounded by the most one request can hold.
     """
     match value:
         case {"prompt_tokens": object() as raw}:
-            tokens = reported_count(raw, EMBED_MAX_REQUEST_TOKENS)
-            return None if tokens is None else Usage(tokens, 0)
+            return reported_count(raw, EMBED_MAX_REQUEST_TOKENS)
         case _:
             return None
 
 
-def read_embeddings_200(body: bytes, count: int) -> Embedded | Unreadable:
-    """The reader for an embeddings 200 body sent with count inputs.
+def read_embeddings_200(body: bytes, *, count: int, estimate: TokenUsage) -> Embedded | Unreadable:
+    """The reader for an embeddings 200 body sent with count inputs, charged at estimate when it reports no usable
+    count.
 
     Each item names the input it belongs to by its index, so the vectors are put in input order by index, not by
     their place in the list.
@@ -131,67 +106,33 @@ def read_embeddings_200(body: bytes, count: int) -> Embedded | Unreadable:
             return Unreadable(f"embedding {index} {vector}")
         by_index[index] = vector
     model_id = envelope.get("model")
+    tokens = _input_tokens(envelope.get("usage"))
     return Embedded(
         vectors=tuple(by_index[i] for i in range(count)),
         model_id=model_id if isinstance(model_id, str) and model_id else None,
-        usage=_usage(envelope.get("usage")),
+        usage=estimate if tokens is None else TokenUsage(tokens, 0),
     )
 
 
-@dataclass(frozen=True)
-class _Request:
-    """One embeddings request as it is sent and billed, built in one place so the sent, hashed and estimated text
-    cannot differ."""
-
-    model: str
-    count: int
-    scope: ScopeRef
-    record_id: int | None
-    payload: str = field(repr=False)  # estimated from; derives from the texts
-    body: bytes = field(repr=False)  # payload encoded once: what is sent and what prompt_hmac hashed
-    prompt_hmac: bytes = field(repr=False)  # of body, computed before the send, so a failing hash costs nothing
-
-    @property
-    def reservation(self) -> Usage:
-        """Held against the budget during the request; charged when the provider may have billed it."""
-        return Usage.estimated(self.payload, 0)
-
-
 class SolarEmbedder:
-    """EmbedderPort on Upstage Solar Embedding 2.
+    """EmbedderPort on Upstage Solar Embedding 2."""
 
-    Synchronous: an async caller runs it in a worker thread (for example `anyio.to_thread.run_sync`).
-    """
-
-    # budget and slots are shared with SolarLlm; the rest after settings are keyword-only collaborators a test can
-    # replace.
-    def __init__(  # noqa: PLR0913
-        self,
-        settings: EmbedSettings,
-        *,
-        budget: BudgetGuard,
-        slots: CallSlots,
-        prompt_hmac: Callable[[bytes], bytes],
-        ledger: SyncLedgerSink = lambda row: None,
-        transport: Transport = urllib_transport,
-        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
-        sleep: Callable[[float], None] = time.sleep,
-    ) -> None:
-        """Pass the budget and slots that SolarLlm uses on the same API key, so both clients count against one cap
-        and one per-key limit."""
-        now = clock()
-        if now.tzinfo is None:
-            raise ValueError("clock must return a timezone-aware datetime")
-        _ = price_at(now, EMBED_PRICES)  # a price table with a gap fails here, at startup, not on the first call
+    def __init__(self, settings: EmbedSettings, *, calls: PaidCalls, prompt_hmac: Callable[[bytes], bytes]) -> None:
+        """calls is the PaidCalls that SolarLlm uses on the same API key, so both clients count against one cap and
+        one per-key limit. prompt_hmac is the keyed hash of a request body, so the texts themselves are never
+        stored."""
+        self._endpoint = Endpoint(
+            name="Embedding",
+            url=settings.base_url.rstrip("/") + "/embeddings",
+            headers={"Authorization": f"Bearer {settings.api_key}", "Content-Type": "application/json"},
+            timeout=settings.timeout,
+            prices=EMBED_PRICES,
+            min_seconds_left=MIN_SECONDS_LEFT,
+        )
+        _ = calls.band_now(self._endpoint.prices)
         self._settings = settings
-        self._url = settings.base_url.rstrip("/") + "/embeddings"
-        self._budget = budget
-        self._slots = slots
-        self._prompt_hmac = prompt_hmac  # keyed hash of the request body, so the texts themselves are never stored
-        self._ledger = ledger
-        self._transport = transport
-        self._clock = clock
-        self._sleep = sleep
+        self._calls = calls
+        self._prompt_hmac = prompt_hmac
         self._model_id_warnings = {
             model: ModelIdWarnings(model, "Embedder") for model in (EMBED_PASSAGE_MODEL, EMBED_QUERY_MODEL)
         }
@@ -204,29 +145,29 @@ class SolarEmbedder:
     def query_model(self) -> str:
         return EMBED_QUERY_MODEL
 
-    def embed_passages(
+    async def embed_passages(
         self, texts: Sequence[str], *, scope: ScopeRef, record_id: int | None = None
-    ) -> tuple[list[Vector], EmbedCallMeta]:
+    ) -> EmbeddedPassages:
         if isinstance(texts, str):
             # A str is a sequence of its characters, and each one would be sent and paid for as an input.
             raise TypeError("texts must be a sequence of texts, not one string")
         # Every text is normalized before the first request, so a bad one raises before any batch is paid for.
         sent = [nfc(text) for text in texts]
-        vectors: list[Vector] = []
-        metas: list[EmbedCallMeta] = []
-        for batch in self._batches(sent):
-            batch_vectors, meta = self._call(self.passage_model, batch, scope, record_id)
-            vectors.extend(batch_vectors)
-            metas.append(meta)
-        if not metas:
-            return [], EmbedCallMeta(self.passage_model, 0, 0.0)
-        return vectors, EmbedCallMeta(
-            _one_model(metas), sum(m.input_tokens for m in metas), sum(m.estimated_usd for m in metas)
+        batches = [await self._call(self.passage_model, batch, scope, record_id) for batch in self._batches(sent)]
+        if not batches:
+            return EmbeddedPassages((), EmbedCallMeta(self.passage_model, TokenUsage(0, 0), 0.0))
+        usage = TokenUsage(
+            sum(b.usage.input_tokens for b in batches), 0, is_estimate=any(b.usage.is_estimate for b in batches)
+        )
+        return EmbeddedPassages(
+            tuple(vector for b in batches for vector in b.answer.vectors),
+            EmbedCallMeta(_one_model([b.model for b in batches]), usage, sum(b.estimated_usd for b in batches)),
         )
 
-    def embed_query(self, text: str, *, scope: ScopeRef) -> tuple[Vector, EmbedCallMeta]:
-        (vector,), meta = self._call(self.query_model, [nfc(text)], scope, None)
-        return vector, meta
+    async def embed_query(self, text: str, *, scope: ScopeRef) -> EmbeddedQuery:
+        paid = await self._call(self.query_model, [nfc(text)], scope, None)
+        (vector,) = paid.answer.vectors
+        return EmbeddedQuery(vector, EmbedCallMeta(paid.model, paid.usage, paid.estimated_usd))
 
     def _batches(self, texts: list[str]) -> Iterator[list[str]]:
         """texts in order, cut into requests within both of the provider's limits.
@@ -246,88 +187,19 @@ class SolarEmbedder:
         if batch:
             yield batch
 
-    def _call(
-        self, model: str, texts: Sequence[str], scope: ScopeRef, record_id: int | None
-    ) -> tuple[tuple[Vector, ...], EmbedCallMeta]:
-        request = self._request(model, texts, scope, record_id)
-        # The same order as SolarLlm._call: the reservation is settled, the slots are released, then the row is
-        # written, and the slots are taken before the reservation. The wait for the slots can cross a price change,
-        # so the band is read with the reservation, after the slots.
-        with (
-            ledger_after(self._ledger, "Embedding") as pending,
-            self._slots.hold(scope.org_id),
-            reserve_at_current_band(self._budget, self._clock, request.reservation, prices=EMBED_PRICES) as held,
-        ):
-            outcome = send(
-                self._post(request.body),
-                read=lambda body: read_embeddings_200(body, request.count),
-                sleep=self._sleep,
-                clock=self._clock,
-            )
-            return self._bill(request, held, pending, outcome)
-
-    def _bill(
-        self, request: _Request, held: Held, pending: PendingRow, outcome: Outcome[Embedded]
-    ) -> tuple[tuple[Vector, ...], EmbedCallMeta]:
-        """Charges what the outcome may have cost, and raises for every outcome but an answer."""
-        match outcome:
-            case NeverSent(cause):
-                raise LlmUnavailableError("llm_error", type(cause).__name__) from cause
-            case RateLimited():
-                raise LlmUnavailableError("llm_rate_limited", f"429 after {MAX_RETRIES} retries")
-            case ErrorStatus(status, body):
-                # The body can quote the input, and a log line is out of reach of a targeted delete, so only its
-                # length is logged.
-                log.warning("Embedding HTTP %d (%d-byte body)", status, len(body))
-                raise LlmUnavailableError("llm_error", f"HTTP {status}")
-            case SentAndLost(cause):
-                # The provider may have finished and billed it, so charge the reservation.
-                pending.row, _ = self._record(request, held, request.reservation, request.model)
-                raise LlmUnavailableError("llm_error", type(cause).__name__) from cause
-            case Unreadable(problem):
-                # A 200 was still paid for.
-                pending.row, _ = self._record(request, held, request.reservation, request.model)
-                raise LlmUnavailableError("invalid_response", problem)
-            case Embedded() as answer:
-                model_id = request.model if answer.model_id is None else answer.model_id
-                self._model_id_warnings[request.model].note(model_id)
-                usage = request.reservation if answer.usage is None else answer.usage
-                pending.row, meta = self._record(request, held, usage, model_id)
-                return answer.vectors, meta
-
-    def _request(self, model: str, texts: Sequence[str], scope: ScopeRef, record_id: int | None) -> _Request:
-        payload = json.dumps({"model": model, "input": list(texts)}, ensure_ascii=False)
-        body = payload.encode()
-        return _Request(
-            model=model,
-            count=len(texts),
+    async def _call(self, model: str, texts: Sequence[str], scope: ScopeRef, record_id: int | None) -> Paid[Embedded]:
+        request = paid_request(
+            self._endpoint,
+            json.dumps({"model": model, "input": list(texts)}, ensure_ascii=False),
             scope=scope,
             record_id=record_id,
-            payload=payload,
-            body=body,
-            prompt_hmac=self._prompt_hmac(body),
-        )
-
-    def _post(self, body: bytes) -> Callable[[], HttpResponse]:
-        """One POST of body to the embeddings endpoint, ready to be sent and resent."""
-        headers = {"Authorization": f"Bearer {self._settings.api_key}", "Content-Type": "application/json"}
-        return lambda: self._transport(self._url, headers, body, self._settings.timeout)
-
-    def _record(
-        self, request: _Request, held: Held, usage: Usage, model_id: str
-    ) -> tuple[LedgerRow, EmbedCallMeta]:
-        """Settles the request against the budget and returns its ledger row and meta."""
-        usd = cost_usd(held.band, usage)
-        # Settled before the sink runs: while the ledger row is written, the request counts once, not twice.
-        self._budget.settle(held.reservation, usd)
-        row = LedgerRow(
-            scope=request.scope,
-            record_id=request.record_id,
-            model=model_id,
             purpose="embed",
-            usage=usage,
-            estimated_usd=usd,
-            price_table_id=held.band.id,
-            prompt_hmac=request.prompt_hmac,
+            model=model,
+            max_output_tokens=0,
+            prompt_hmac=self._prompt_hmac,
         )
-        return row, EmbedCallMeta(model_id, usage.input_tokens, usd)
+        paid = await self._calls.run(
+            request, partial(read_embeddings_200, count=len(texts), estimate=request.estimate)
+        )
+        self._model_id_warnings[model].note(paid.model)
+        return paid

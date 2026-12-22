@@ -1,4 +1,5 @@
-# The root configuration, plus the rule that keeps the sync psycopg pool out of the package. Tests may use it.
+# The root configuration, plus the rules that keep the sync psycopg pool and urllib's HTTP client out of the package.
+# Tests may use them.
 extend = "../pyproject.toml"
 
 [lint.flake8-tidy-imports.banned-api]
@@ -8,3 +9,6 @@ extend = "../pyproject.toml"
 # waiting on the database. What runs before the loop (the startup role check) or outside it (the operator commands)
 # opens a single connection through infra/postgres/connection.py instead.
 "psycopg_pool.ConnectionPool".msg = "the sync pool blocks the event loop; use infra/postgres/pool.py"
+# Model calls run on the event loop too. urllib's client blocks it, and it reads proxies and follows redirects on its
+# own terms; every Upstage call goes through infra/upstage/transport.py on httpx2 instead.
+"urllib.request".msg = "urllib's HTTP client blocks the event loop; use infra/upstage/transport.py"

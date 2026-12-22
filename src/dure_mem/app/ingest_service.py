@@ -13,11 +13,9 @@ import logging
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from functools import partial
 from typing import Literal, TypeIs, get_args
 
 import anyio
-import anyio.to_thread
 
 from dure_mem.domain.access import WRITE_SCOPE, may_write, own_scope
 from dure_mem.domain.gates import conditions_quoted, quote_span
@@ -349,7 +347,7 @@ class IngestService:
         and does not go on to judging. A renewal is noted in hold before its COMMIT."""
         record_id = lease.record_id
         try:
-            drafts, unclaimed = await self._extract(text, scope, record_id)
+            extraction = await self._llm.extract_claims(text, previous_text=None, scope=scope, record_id=record_id)
         except LlmUnavailableError as e:
             async with self._store.write_tx(caller) as uow:
                 held = await uow.records.mark_judging_pending(lease, e.reason)
@@ -359,7 +357,7 @@ class IngestService:
                 else _taken_over(record_id)
             )
 
-        kept, dropped = await self._gate(caller, scope, text, drafts)
+        kept, dropped = await self._gate(caller, scope, text, extraction.claims)
         reasons = tuple(dict.fromkeys(dropped))
         async with self._store.write_tx(caller) as uow:
             if kept:
@@ -373,21 +371,8 @@ class IngestService:
         if not held:
             return _taken_over(record_id)
         if renewed is not None:
-            return Admitted(renewed, scope, text, tuple(kept), tuple(unclaimed))
+            return Admitted(renewed, scope, text, tuple(kept), extraction.unclaimed_sentences)
         return RecordOutcome("no_change", record_id, reasons=reasons)
-
-    async def _extract(self, text: str, scope: ScopeRef, record_id: int) -> tuple[list[ExtractedClaimDraft], list[str]]:
-        """The claims the LLM finds in text, and the sentences no claim covers.
-
-        Temporary: LlmPort is sync, so the call runs in a worker thread, a named exception to "nothing waits on the
-        event loop". When the request is cancelled the thread is left to finish; it no longer holds a token of anyio's
-        thread limiter then, so such threads are bounded by the request rate, not by the limiter, until the provider
-        answers. Replaced by #119, which makes the port async."""
-        drafts, unclaimed, _ = await anyio.to_thread.run_sync(
-            partial(self._llm.extract_claims, text, previous_text=None, scope=scope, record_id=record_id),
-            abandon_on_cancel=True,
-        )
-        return drafts, unclaimed
 
     async def _target(self, caller: CallerPrincipal, scope_type: str) -> ScopeRef:
         if not _is_scope_type(scope_type):

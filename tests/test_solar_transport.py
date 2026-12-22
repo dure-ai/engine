@@ -2,25 +2,27 @@
 
 import http.server
 import logging
-import os
-import subprocess
-import sys
 import threading
-import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime
-from typing import cast, override
+from typing import override
 
+import httpx2
 import pytest
 
-from dure_mem.infra.upstage import transport
 from dure_mem.infra.upstage.transport import (
     HttpResponse,
+    HttpTransport,
+    SendProgress,
     Unreadable,
     backoff_seconds,
     retry_wait_seconds,
     send,
 )
+from tests.redirect_servers import serving_redirects
+
+pytestmark = pytest.mark.anyio
 
 NOW = datetime(2026, 12, 12, 3, 0, tzinfo=UTC)
 EPOCH = int(NOW.timestamp())
@@ -73,14 +75,22 @@ def _reader_with_a_typo(body: bytes) -> object:
     [(_reader_quoting_the_body, "ValueError"), (_reader_with_a_typo, "AttributeError")],
     ids=["value-error", "attribute-error"],
 )
-def test_a_reader_that_raises_gives_an_unreadable_answer_and_logs_where(
+async def test_a_reader_that_raises_gives_an_unreadable_answer_and_logs_where(
     caplog: pytest.LogCaptureFixture, reader: Callable[[bytes], object], error: str
 ):
+    async def post(on_sent: Callable[[], None]) -> HttpResponse:
+        on_sent()
+        return HttpResponse(200, {}, b"secret-text")
+
+    async def no_sleep(seconds: float) -> None:
+        raise AssertionError("a 200 is not retried")
+
     with caplog.at_level(logging.ERROR, logger="dure_mem.infra.upstage.transport"):
-        outcome = send(
-            lambda: HttpResponse(200, {}, b"secret-text"),
+        outcome = await send(
+            post,
+            progress=SendProgress(),
             read=reader,
-            sleep=lambda _: None,
+            sleep=no_sleep,
             clock=lambda: datetime(2026, 12, 20, tzinfo=UTC),
         )
 
@@ -94,16 +104,23 @@ def test_a_reader_that_raises_gives_an_unreadable_answer_and_logs_where(
     assert record.exc_info is None
 
 
-def _serve() -> tuple[http.server.HTTPServer, list[str | None]]:
-    """A local server that answers every POST with 200, and the Authorization header of each request it got."""
-    seen: list[str | None] = []
+@contextmanager
+def recording_server() -> Generator[tuple[int, list[str]]]:
+    """A local server that answers every request with 200, and the request line of each request it got: a POST for a
+    request sent to it, a CONNECT for one it was asked to tunnel, which it refuses."""
+    seen: list[str] = []
 
     class Recording(http.server.BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             _ = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            seen.append(self.headers.get("Authorization"))
+            seen.append(self.requestline)
             self.send_response(200)
             self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_CONNECT(self) -> None:
+            seen.append(self.requestline)
+            self.send_response(403)
             self.end_headers()
 
         @override
@@ -111,73 +128,80 @@ def _serve() -> tuple[http.server.HTTPServer, list[str | None]]:
             pass
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Recording)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server, seen
-
-
-def test_plain_http_to_a_loopback_host_does_not_go_through_a_proxy():
-    """The opener reads http_proxy when the module is imported, so the call runs in a process started with it set."""
-    (api, api_seen), (proxy, proxy_seen) = _serve(), _serve()
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
     try:
-        env = {k: v for k, v in os.environ.items() if k.lower() not in {"http_proxy", "no_proxy", "all_proxy"}}
-        env["http_proxy"] = f"http://127.0.0.1:{proxy.server_port}"
-        script = (
-            "from dure_mem.infra.upstage.transport import urllib_transport\n"
-            f"r = urllib_transport('http://127.0.0.1:{api.server_port}/v1/embeddings',"
-            " {'Authorization': 'Bearer k'}, b'{}', 5.0)\n"
-            "print(r.status)"
-        )
-        done = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True)
+        yield server.server_port, seen
     finally:
-        for server in (api, proxy):
-            server.shutdown()
-            server.server_close()
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
 
-    assert done.stdout.strip() == "200"
-    assert api_seen == ["Bearer k"]
+
+PROXY_VARIABLES = ["http_proxy", "https_proxy", "all_proxy", "no_proxy"]
+
+
+@pytest.fixture
+def no_proxy_settings(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    """The environment without any proxy variable, in either case. The transport reads them when it is built."""
+    for name in PROXY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    return monkeypatch
+
+
+async def post_once(url: str) -> HttpResponse:
+    transport = HttpTransport()
+    try:
+        return await transport(url, {"Authorization": "Bearer k"}, b"{}", 5.0, on_sent=lambda: None)
+    finally:
+        await transport.aclose()
+
+
+@pytest.mark.parametrize("variable", ["http_proxy", "HTTP_PROXY", "all_proxy"])
+async def test_plain_http_to_a_loopback_host_does_not_go_through_a_proxy(
+    no_proxy_settings: pytest.MonkeyPatch, variable: str
+):
+    """Through a proxy the key would reach it unencrypted; plain http only ever goes to a loopback test server."""
+    with recording_server() as (api_port, api_seen), recording_server() as (proxy_port, proxy_seen):
+        no_proxy_settings.setenv(variable, f"http://127.0.0.1:{proxy_port}")
+
+        response = await post_once(f"http://127.0.0.1:{api_port}/v1/embeddings")
+
+    assert response.status == 200
+    assert api_seen == ["POST /v1/embeddings HTTP/1.1"]
     assert proxy_seen == []
 
 
-def test_https_goes_through_the_proxy_https_proxy_names():
-    """A team server may reach the API only through a proxy. The call runs in a process started with https_proxy set,
-    and the proxy, which refuses the tunnel, records the CONNECT it got."""
-    tunnels: list[str] = []
+@pytest.mark.parametrize("variable", ["https_proxy", "HTTPS_PROXY", "all_proxy"])
+async def test_https_goes_through_the_proxy_https_proxy_names(no_proxy_settings: pytest.MonkeyPatch, variable: str):
+    """A team server may reach the API only through a proxy. The proxy here refuses the tunnel and records the
+    CONNECT it got."""
+    with recording_server() as (proxy_port, proxy_seen):
+        no_proxy_settings.setenv(variable, f"http://127.0.0.1:{proxy_port}")
 
-    class RefusingProxy(http.server.BaseHTTPRequestHandler):
-        def do_CONNECT(self) -> None:
-            tunnels.append(self.path)
-            self.send_response(502)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+        with pytest.raises(httpx2.ProxyError):
+            await post_once("https://api.upstage.invalid/v1/embeddings")
 
-        @override
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    proxy = http.server.HTTPServer(("127.0.0.1", 0), RefusingProxy)
-    threading.Thread(target=proxy.serve_forever, daemon=True).start()
-    try:
-        env = {k: v for k, v in os.environ.items() if k.lower() not in {"https_proxy", "no_proxy", "all_proxy"}}
-        env["https_proxy"] = f"http://127.0.0.1:{proxy.server_port}"
-        script = (
-            "from dure_mem.infra.upstage.transport import urllib_transport\n"
-            "try:\n"
-            "    urllib_transport('https://api.upstage.invalid/v1/embeddings', {}, b'{}', 5.0)\n"
-            "except OSError:\n"
-            "    pass\n"
-        )
-        _ = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True)
-    finally:
-        proxy.shutdown()
-        proxy.server_close()
-
-    assert tunnels == ["api.upstage.invalid:443"]
+    assert proxy_seen == ["CONNECT api.upstage.invalid:443 HTTP/1.1"]
 
 
-@pytest.mark.parametrize("name", ["_OPENER", "_DIRECT_OPENER"])
-def test_each_opener_follows_no_redirect(name: str):
-    """The redirect tests' servers are plain http, so they reach only _DIRECT_OPENER; _OPENER is the one that carries
-    the key to the real API."""
-    handlers = cast("list[object]", vars(getattr(transport, name))["handlers"])
-    redirect_handlers = [type(h).__name__ for h in handlers if isinstance(h, urllib.request.HTTPRedirectHandler)]
-    assert redirect_handlers == ["_NoRedirect"]
+async def test_a_host_that_no_proxy_names_goes_direct(no_proxy_settings: pytest.MonkeyPatch):
+    with recording_server() as (proxy_port, proxy_seen):
+        no_proxy_settings.setenv("https_proxy", f"http://127.0.0.1:{proxy_port}")
+        no_proxy_settings.setenv("no_proxy", "api.upstage.invalid")
+
+        with pytest.raises(httpx2.ConnectError):  # the .invalid name does not resolve
+            await post_once("https://api.upstage.invalid/v1/embeddings")
+
+    assert proxy_seen == []
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+async def test_a_redirect_is_returned_and_not_followed(no_proxy_settings: pytest.MonkeyPatch, code: int):
+    """Following it would resend the Authorization header to another host."""
+    with serving_redirects(code) as servers:
+        response = await post_once(f"http://127.0.0.1:{servers.api_port}/v1/embeddings")
+
+    assert response.status == code
+    assert servers.seen_elsewhere == []

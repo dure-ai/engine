@@ -2,24 +2,22 @@
 
 send() classifies the outcome (never arrived, lost after sending, rate limited, an error status, an unreadable 200, an
 answer); the caller passes the reader for its endpoint's 200 body and decides what each outcome costs.
+
+A request counts as sent once its body has been written whole. Until then nothing can have reached the provider
+whole, so a failure or a cancel up to that point (connecting, the TLS handshake, a proxy's CONNECT, writing the body)
+is not billed. From then until its response, the provider may have billed it.
 """
 
-import http.client
-import json
 import logging
 import math
-import socket
 import traceback
-import urllib.error
-import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from http import HTTPStatus
-from http.client import HTTPMessage
-from typing import IO, Protocol, override
+from typing import Protocol
 
-from dure_mem.infra.upstage.pricing import Usage
+import httpx2
 
 log = logging.getLogger(__name__)
 
@@ -42,54 +40,65 @@ class HttpResponse:
 
 
 class Transport(Protocol):
-    """Raises urllib.error.URLError, or a bare ConnectionRefusedError or socket.gaierror, for a failure while it
-    connects or writes the request, as urllib does; the adapter classifies that as a request that never arrived
-    whole. Any other OSError or http.client.HTTPException is classified as a request that may have arrived and been
-    billed. So is an HTTPError, which carries a response; return an HTTP error status as an HttpResponse instead of
-    raising it."""
+    """POSTs body to url and returns the response, an HTTP error status included.
 
-    def __call__(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse: ...
+    Calls on_sent once the request body has been written whole, and not before. Raises httpx2.RequestError for a
+    failure that left no response; whether it counts as billed depends only on whether on_sent was called.
+    """
 
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """urlopen follows 301/302/303 and resends the Authorization header to the new host. Returning None makes
-    urllib raise HTTPError with the 3xx code instead, so the call fails as llm_error and the key stays put."""
-
-    @override
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: IO[bytes],
-        code: int,
-        msg: str,
-        headers: HTTPMessage,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        return None
+    async def __call__(
+        self, url: str, headers: Mapping[str, str], body: bytes, timeout: float, *, on_sent: Callable[[], None]
+    ) -> HttpResponse: ...
 
 
-def _opener(*handlers: urllib.request.BaseHandler) -> urllib.request.OpenerDirector:
-    """An opener with handlers that follows no redirect, unlike urllib's default."""
-    return urllib.request.build_opener(_NoRedirect, *handlers)
+class HttpTransport:
+    """The Transport for Upstage calls, on the process's one httpx2 client, so connections are reused across calls.
+
+    Build one per process at the entry point, share it between the clients, and close it on shutdown.
+
+    - Redirects are not followed: a 3xx comes back as an error status, so the Authorization header is never resent to
+      another host.
+    - https goes through the proxy that HTTPS_PROXY or ALL_PROXY names, unless NO_PROXY names the host, as urllib did;
+      a team server may reach the API only through a proxy. The environment is read when the client is built.
+    - Plain http only ever goes to a loopback test server (config.check_endpoint), and through a proxy the key would
+      reach the proxy unencrypted, so it goes direct whatever HTTP_PROXY says.
+    - Certificates are checked against the system's trust store, or SSL_CERT_FILE / SSL_CERT_DIR when set.
+    """
+
+    def __init__(self) -> None:
+        self._client = httpx2.AsyncClient(follow_redirects=False, trust_env=True, mounts={"http://": None})
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def __call__(
+        self, url: str, headers: Mapping[str, str], body: bytes, timeout: float, *, on_sent: Callable[[], None]
+    ) -> HttpResponse:
+        response = await self._client.post(
+            url, content=body, headers=dict(headers), timeout=timeout, extensions={"trace": SentWhenWritten(on_sent)}
+        )
+        return HttpResponse(response.status_code, dict(response.headers.items()), response.content)
 
 
-# urllib rather than http.client: urllib reads HTTPS_PROXY, and a team server may reach the API only through a
-# proxy.
-_OPENER = _opener()
-# Plain http only ever goes to a loopback test server (check_endpoint), and through a proxy the key would reach the
-# proxy unencrypted, so it goes direct whatever http_proxy says.
-_DIRECT_OPENER = _opener(urllib.request.ProxyHandler({}))
+class SentWhenWritten:
+    """A trace hook that calls on_sent once the POST's body has been written whole.
 
+    Through a proxy, an https request first sends a CONNECT on the same hook; its body does not count.
+    """
 
-def urllib_transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
-    req = urllib.request.Request(url, body, dict(headers), method="POST")
-    opener = _DIRECT_OPENER if req.type == "http" else _OPENER
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            return HttpResponse(resp.status, dict(resp.headers.items()), resp.read())
-    except urllib.error.HTTPError as e:
-        with e:  # an HTTPError holds the response's socket until it is closed
-            return HttpResponse(e.code, dict(e.headers.items()), e.read())
+    def __init__(self, on_sent: Callable[[], None]) -> None:
+        self._on_sent = on_sent
+        self._writing_post = False
+
+    async def __call__(self, event: str, info: Mapping[str, object]) -> None:
+        match event:
+            case "http11.send_request_body.started":
+                request = info.get("request")
+                self._writing_post = getattr(request, "method", None) == b"POST"
+            case "http11.send_request_body.complete" if self._writing_post:
+                self._on_sent()
+            case _:
+                pass
 
 
 def _finite_float(value: str) -> float | None:
@@ -127,14 +136,14 @@ def backoff_seconds(headers: Mapping[str, str], attempt: int, now: datetime) -> 
 
 @dataclass(frozen=True)
 class NeverSent:
-    """The request never arrived whole (see _never_sent), so it is treated as not billed."""
+    """The request failed before its body was written whole, so it is treated as not billed."""
 
     cause: Exception
 
 
 @dataclass(frozen=True)
 class SentAndLost:
-    """The request may have reached the provider, but no response came back."""
+    """The request was written whole, but no response came back. The provider may have billed it."""
 
     cause: Exception
 
@@ -159,33 +168,47 @@ class Unreadable:
     problem: str
 
 
-@dataclass(frozen=True)
-class Answered:
-    """A 200 with a readable chat completion envelope."""
-
-    content: str
-    finish_reason: object
-    model_id: str | None
-    usage: Usage | None  # None when the response has no usable usage block
-
-
-# T is what the endpoint's reader makes of a readable 200, such as Answered for a chat completion.
+# T is what the endpoint's reader makes of a readable 200.
 type Outcome[T] = NeverSent | SentAndLost | RateLimited | ErrorStatus | Unreadable | T
 
+# One POST of the request, given the hook to call once its body is written whole.
+type Post = Callable[[Callable[[], None]], Awaitable[HttpResponse]]
+type Sleep = Callable[[float], Awaitable[None]]
 
-def send[T](
-    post: Callable[[], HttpResponse],
+
+class SendProgress:
+    """Whether the request in flight may have been billed: from the moment its body is written whole until its
+    response arrives. A cancel in that window leaves a call that may be paid; at any other moment it leaves none."""
+
+    def __init__(self) -> None:
+        self._out = False
+
+    @property
+    def is_out(self) -> bool:
+        return self._out
+
+    def sent(self) -> None:
+        self._out = True
+
+    def answered(self) -> None:
+        self._out = False
+
+
+async def send[T](
+    post: Post,
     *,
+    progress: SendProgress,
     read: Callable[[bytes], T | Unreadable],
-    sleep: Callable[[float], None],
+    sleep: Sleep,
     clock: Callable[[], datetime],
 ) -> Outcome[T]:
     """Sends a request with post, retrying a 429 up to MAX_RETRIES times, and says what it came to. read turns the
-    body of a 200 into the endpoint's answer, or Unreadable."""
+    body of a 200 into the endpoint's answer, or Unreadable. progress follows the request in flight, so a caller
+    that is cancelled meanwhile can tell whether it may have been billed."""
     try:
-        resp = _post_until_not_limited(post, sleep, clock)
-    except (OSError, http.client.HTTPException) as e:
-        return NeverSent(e) if _never_sent(e) else SentAndLost(e)
+        resp = await _post_until_not_limited(post, progress, sleep, clock)
+    except httpx2.RequestError as e:
+        return SentAndLost(e) if progress.is_out else NeverSent(e)
     match resp.status:
         case HTTPStatus.OK:
             return _read_or_unreadable(read, resp.body)
@@ -193,6 +216,25 @@ def send[T](
             return RateLimited()
         case status:
             return ErrorStatus(status, resp.body)
+
+
+async def _post_until_not_limited(
+    post: Post, progress: SendProgress, sleep: Sleep, clock: Callable[[], datetime]
+) -> HttpResponse:
+    """The first response that is not a 429, or the last 429 once MAX_RETRIES retries have run out."""
+    resp = await _post_once(post, progress)
+    for attempt in range(MAX_RETRIES):
+        if resp.status != HTTPStatus.TOO_MANY_REQUESTS:
+            break
+        await sleep(backoff_seconds(resp.headers, attempt, clock()))
+        resp = await _post_once(post, progress)
+    return resp
+
+
+async def _post_once(post: Post, progress: SendProgress) -> HttpResponse:
+    resp = await post(progress.sent)
+    progress.answered()
+    return resp
 
 
 def _read_or_unreadable[T](read: Callable[[bytes], T | Unreadable], body: bytes) -> T | Unreadable:
@@ -213,51 +255,3 @@ def _raised_at(e: BaseException) -> str:
     """The innermost frames of e's traceback as file:line in function, without e's message or any local value."""
     frames = traceback.extract_tb(e.__traceback__)[-_LOGGED_FRAMES:]
     return " <- ".join(f"{f.filename.rsplit('/', 1)[-1]}:{f.lineno} in {f.name}" for f in reversed(frames))
-
-
-def _post_until_not_limited(
-    post: Callable[[], HttpResponse], sleep: Callable[[float], None], clock: Callable[[], datetime]
-) -> HttpResponse:
-    """The first response that is not a 429, or the last 429 once MAX_RETRIES retries have run out."""
-    resp = post()
-    for attempt in range(MAX_RETRIES):
-        if resp.status != HTTPStatus.TOO_MANY_REQUESTS:
-            break
-        sleep(backoff_seconds(resp.headers, attempt, clock()))
-        resp = post()
-    return resp
-
-
-def read_chat_200(body: bytes) -> Answered | Unreadable:
-    """The reader for a chat completion's 200 body."""
-    try:
-        out = json.loads(body)
-    except ValueError as e:
-        return Unreadable(f"envelope: {e}")
-    match out:
-        case {"choices": [{"message": {"content": str() | None as content}} as choice, *_]}:
-            model_id = out.get("model")
-            return Answered(
-                content=content or "",
-                finish_reason=choice.get("finish_reason"),
-                model_id=model_id if isinstance(model_id, str) and model_id else None,
-                usage=Usage.reported(out.get("usage")),
-            )
-        case _:
-            return Unreadable("envelope: no choices[0].message.content string")
-
-
-def _never_sent(e: Exception) -> bool:
-    """True when the failure is classified as a request that never arrived whole, so the call is treated as not
-    billed.
-
-    urllib wraps every failure while it connects or writes the request (refused, DNS, connect timeout, TLS, an
-    unreachable network, a broken pipe mid-body) in URLError, whatever the reason, and every such URLError is
-    classified as never arrived whole. That does not show how far the send got: a reset while writing the last bytes
-    may still reach the provider and be billed, so the rule leans toward under-billing. A failure while urllib waits
-    for or reads the response is not wrapped and is classified as possibly billed. The bare refusal and DNS errors
-    cover transports that do not wrap. HTTPError is a URLError that carries a response, so the request arrived.
-    """
-    if isinstance(e, urllib.error.HTTPError):
-        return False
-    return isinstance(e, urllib.error.URLError | ConnectionRefusedError | socket.gaierror)

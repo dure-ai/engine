@@ -454,7 +454,7 @@ class EmbedSettings:
     """The Upstage API key, the endpoint, the inputs per request and the request timeout.
 
     Only the key is read from the environment, the same one as LlmSettings. The embedder has no cost cap or
-    concurrency limits of its own: its caller passes it a BudgetGuard and CallSlots, which should be the LLM's.
+    concurrency limits of its own: its caller passes it the LLM's PaidCalls, which holds the cap and the limits.
     """
 
     api_key: str = field(repr=False)

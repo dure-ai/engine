@@ -1,18 +1,10 @@
-"""What an Upstage call costs: the price bands, the token counts of a call and the in-process budget."""
+"""What an Upstage call costs: the price bands, and the token counts of a call as the provider reports them or as
+they are estimated. The budget that these costs are held against is in budget.py."""
 
-import logging
-import threading
-from collections.abc import Callable, Generator
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Self
 
-from dure_mem.config import LLM_BUDGET_ENV
-from dure_mem.errors import LlmUnavailableError
 from dure_mem.ports.ledger import TokenUsage
-
-log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -52,41 +44,34 @@ def price_at(at: datetime, prices: tuple[PriceBand, ...] | None = None) -> Price
     raise LookupError(f"no price band covers {at.isoformat()}")
 
 
-@dataclass(frozen=True)
-class Usage(TokenUsage):
-    """Token counts of one Upstage call (ports.ledger.TokenUsage), with the two ways this provider's counts are
-    made: estimated from the prompt, or reported in the response."""
+def estimated_usage(prompt: str, output_tokens: int) -> TokenUsage:
+    """One input token per prompt character. A guess, not a bound: it runs high for English and near even for Korean,
+    but emoji and chat-template tokens can go past it, so the actual cost can exceed a reservation made from it."""
+    return TokenUsage(len(prompt), output_tokens, is_estimate=True)
 
-    @classmethod
-    def estimated(cls, prompt: str, output_tokens: int) -> Self:
-        """One input token per prompt character. A guess, not a bound: it runs high for English and near even for
-        Korean, but emoji and chat-template tokens can go past it, so the actual cost can exceed a reservation made
-        from it."""
-        return cls(len(prompt), output_tokens, is_estimate=True)
 
-    @classmethod
-    def reported(cls, usage: object) -> Self | None:
-        """The response's `usage` block, or None when it is missing or any count is not reported_count's.
+def reported_chat_usage(usage: object) -> TokenUsage | None:
+    """A chat response's `usage` block, or None when it is missing or any count is not reported_count's.
 
-        A cached count that is missing or null is 0: the prompt and completion counts are still the bill. Only a cached
-        count that is present and not a token count makes the block unusable.
-        """
-        raw: tuple[object, object, object]
-        match usage:
-            case {
-                "prompt_tokens": object() as p,
-                "completion_tokens": object() as c,
-                "prompt_tokens_details": {"cached_tokens": object() as k},
-            }:
-                raw = (p, c, 0 if k is None else k)
-            case {"prompt_tokens": object() as p, "completion_tokens": object() as c}:
-                raw = (p, c, 0)
-            case _:
-                return None
-        prompt, completion, cached = (reported_count(n, CHAT_MAX_REPORTED_TOKENS) for n in raw)
-        if prompt is None or completion is None or cached is None:
+    A cached count that is missing or null is 0: the prompt and completion counts are still the bill. Only a cached
+    count that is present and not a token count makes the block unusable.
+    """
+    raw: tuple[object, object, object]
+    match usage:
+        case {
+            "prompt_tokens": object() as p,
+            "completion_tokens": object() as c,
+            "prompt_tokens_details": {"cached_tokens": object() as k},
+        }:
+            raw = (p, c, 0 if k is None else k)
+        case {"prompt_tokens": object() as p, "completion_tokens": object() as c}:
+            raw = (p, c, 0)
+        case _:
             return None
-        return cls(prompt, completion, cached)
+    prompt, completion, cached = (reported_count(n, CHAT_MAX_REPORTED_TOKENS) for n in raw)
+    if prompt is None or completion is None or cached is None:
+        return None
+    return TokenUsage(prompt, completion, cached)
 
 
 def reported_count(value: object, max_tokens: int) -> int | None:
@@ -101,104 +86,10 @@ def reported_count(value: object, max_tokens: int) -> int | None:
     return value
 
 
-def cost_usd(band: PriceBand, usage: Usage) -> float:
+def cost_usd(band: PriceBand, usage: TokenUsage) -> float:
     uncached = max(usage.input_tokens - usage.cached_tokens, 0)
     return (
         uncached * band.input_per_m
         + usage.cached_tokens * band.cached_input_per_m
         + usage.output_tokens * band.output_per_m
     ) / 1_000_000
-
-
-@dataclass
-class Reservation:
-    """One call's hold on the budget. BudgetGuard.settle() swaps it for the actual cost; otherwise exit releases it."""
-
-    estimate_usd: float
-    settled: bool = field(default=False, init=False)
-
-
-class BudgetGuard:
-    """Keeps spent plus in-flight reservations within the cap. One instance per process; nothing is persisted."""
-
-    def __init__(self, cap_usd: float | None) -> None:
-        """cap_usd comes from LlmSettings, which refuses a cap that is not a finite number >= 0."""
-        if cap_usd is None:
-            # Logged here, not where the setting is read, so settings built in code without a cap say so too.
-            log.warning("%s is not set: LLM calls have no cost cap (development only)", LLM_BUDGET_ENV)
-        self._cap_usd = cap_usd
-        self._spent = 0.0
-        self._reserved = 0.0
-        self._lock = threading.Lock()
-
-    @property
-    def cap_usd(self) -> float | None:
-        return self._cap_usd
-
-    @property
-    def spent_usd(self) -> float:
-        return self._spent
-
-    @property
-    def reserved_usd(self) -> float:
-        return self._reserved
-
-    @contextmanager
-    def reserve(self, estimate_usd: float) -> Generator[Reservation]:
-        """Calls in flight hold their estimate, so concurrent calls cannot each pass the check and overshoot together.
-
-        On exit the estimate is released, unless settle() already swapped it for the actual cost.
-        """
-        with self._lock:
-            committed = self._spent + self._reserved
-            if self._cap_usd is not None and committed + estimate_usd > self._cap_usd:
-                raise LlmUnavailableError(
-                    "budget_exceeded",
-                    f"committed {committed:.6f} + estimate {estimate_usd:.6f} > cap {self._cap_usd:.6f} USD",
-                )
-            self._reserved += estimate_usd
-        held = Reservation(estimate_usd)
-        try:
-            yield held
-        finally:
-            with self._lock:
-                if not held.settled:
-                    self._reserved -= estimate_usd
-
-    def settle(self, held: Reservation, actual_usd: float) -> None:
-        """Swap the reservation for the actual cost under one lock, so the call never counts twice."""
-        with self._lock:
-            if held.settled:
-                raise RuntimeError("reservation already settled")
-            held.settled = True
-            self._reserved -= held.estimate_usd
-            self._spent += actual_usd
-
-
-@dataclass(frozen=True)
-class Held:
-    """The price band a paid call is billed at and its reservation at that band, taken together."""
-
-    band: PriceBand
-    reservation: Reservation
-
-
-@contextmanager
-def reserve_at_current_band(
-    budget: BudgetGuard,
-    clock: Callable[[], datetime],
-    estimate: Usage,
-    *,
-    prices: tuple[PriceBand, ...],
-) -> Generator[Held]:
-    """Reads the band in force now from prices, and holds estimate's cost at that band on budget until the block exits.
-
-    prices has no default, so each client names its own table and none is priced at another's rates by omission.
-
-    Every Upstage client enters it once the call holds its slots. A call can wait for its slots behind other calls and
-    their 429 waits, across a price change, so the band is read only then; the call's reservation, its charge and its
-    ledger row all use the band yielded here.
-    """
-    band = price_at(clock(), prices)
-    with budget.reserve(cost_usd(band, estimate)) as reservation:
-        yield Held(band, reservation)

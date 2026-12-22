@@ -1,39 +1,36 @@
 """memory_record up to judging, against the database: storing a text once, refusals, the quote gate and LLM failure."""
 
-import asyncio
 import logging
-import threading
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Literal, override
 
 import anyio
-import anyio.to_thread
 import psycopg
 import pytest
 from psycopg import sql
 
 from dure_mem.app import ingest_service
 from dure_mem.app.ingest_service import Admitted, IngestService, LeaseHold, RecordOutcome
-from dure_mem.config import PoolSettings
+from dure_mem.config import LlmSettings, PoolSettings
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac
 from dure_mem.domain.tokens import Scope
 from dure_mem.errors import DureError, LlmFailureReason, StoreAccessError, StoreError
 from dure_mem.infra.postgres.repos import PgRecords
 from dure_mem.infra.postgres.uow import PgStore
+from dure_mem.infra.upstage import llm_client
 from dure_mem.infra.upstage.fake import FakeLlm
-from dure_mem.ports.llm import (
-    Condition,
-    ExtractedClaimDraft,
-    LlmCallMeta,
-)
+from dure_mem.infra.upstage.llm_client import SolarLlm
+from dure_mem.ports.llm import Condition, ExtractedClaimDraft, Extraction, LlmPort
 from dure_mem.ports.store import Lease, LiveRecord, NewRecord, RecordWriter
 from tests.async_barrier import Barrier
 from tests.auth_world import MemoryAudit
 from tests.db import DbUnderTest
+from tests.solar_doubles import PROMPT_HMAC, Script, rig
 from tests.store_db import Seeded, caller, open_store
 
 KEY = HmacKey("test-key-1", b"k" * 32)
@@ -55,8 +52,8 @@ def claim(quote: str = QUOTE, conditions: Sequence[Condition] = ()) -> Extracted
     return ExtractedClaimDraft(claim_text="No deploys on Thursday", quote_text=quote, conditions=tuple(conditions))
 
 
-def service(store: PgStore, llm: object | None = None, audit: MemoryAudit | None = None) -> IngestService:
-    return IngestService(store, llm or FakeLlm(claims=[claim()]), audit or MemoryAudit(), KEY)  # pyright: ignore[reportArgumentType]
+def service(store: PgStore, llm: LlmPort | None = None, audit: MemoryAudit | None = None) -> IngestService:
+    return IngestService(store, llm or FakeLlm(claims=[claim()]), audit or MemoryAudit(), KEY)
 
 
 def rows(seeded: Seeded, query: str, params: Sequence[object] = ()) -> list[tuple[object, ...]]:
@@ -542,6 +539,21 @@ async def test_the_same_text_after_an_llm_failure_answers_with_the_same_reason(s
     assert (again.outcome, again.record_id, again.reason) == ("queued_for_judging", first, "budget_exceeded")
 
 
+async def test_too_little_time_left_for_the_llm_leaves_the_record_judging_pending(seeded: Seeded, store: PgStore) -> None:
+    """A request with too little time before its limit sends no LLM call and queues the record, as an LLM failure
+    does: the record is already stored."""
+    script = Script()
+    now = datetime(2026, 12, 20, tzinfo=UTC)
+    llm = SolarLlm(LlmSettings("test-key", budget_usd=None), calls=rig(script, now=now).calls, prompt_hmac=PROMPT_HMAC)
+
+    with anyio.fail_after(llm_client.MIN_SECONDS_LEFT - 1):
+        result = outcome(await service(store, llm).record(writer(), TEXT))
+
+    assert (result.outcome, result.reason) == ("queued_for_judging", "llm_unavailable")
+    assert script.sent == []
+    assert rows(seeded, "SELECT ingest_status, last_error_code FROM raw_records") == [("judging_pending", "llm_error")]
+
+
 class CommittedCheckingLlm(FakeLlm):
     """Reads raw_records from another connection while extract runs, to see whether the record is committed."""
 
@@ -551,13 +563,14 @@ class CommittedCheckingLlm(FakeLlm):
         self.seen: int | None = None
 
     @override
-    def extract_claims(
+    async def extract_claims(
         self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
-    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
-        with psycopg.connect(self._url) as conn:
-            row = conn.execute("SELECT count(*) FROM raw_records WHERE record_id = %s", [record_id]).fetchone()
+    ) -> Extraction:
+        async with await psycopg.AsyncConnection.connect(self._url) as conn:
+            cursor = await conn.execute("SELECT count(*) FROM raw_records WHERE record_id = %s", [record_id])
+            row = await cursor.fetchone()
             self.seen = None if row is None else int(row[0])
-        return super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+        return await super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
 
 
 async def test_the_record_is_committed_before_the_llm_is_called(seeded: Seeded, store: PgStore) -> None:
@@ -700,13 +713,13 @@ class Crashing(FakeLlm):
         self.crashed: bool = False
 
     @override
-    def extract_claims(
+    async def extract_claims(
         self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
-    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
+    ) -> Extraction:
         if not self.crashed:
             self.crashed = True
             raise RuntimeError("crash")
-        return super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+        return await super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
 
 
 async def crash_once(ingest: IngestService) -> None:
@@ -769,9 +782,9 @@ class QuotingFailure(FakeLlm):
     """Fails the extraction with an error, not an LLM failure, whose message repeats the text."""
 
     @override
-    def extract_claims(
+    async def extract_claims(
         self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
-    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
+    ) -> Extraction:
         raise RuntimeError(f"cannot read {raw_text}")
 
 
@@ -783,12 +796,12 @@ class LosingUpdates(FakeLlm):
         self._seeded: Seeded = seeded
 
     @override
-    def extract_claims(
+    async def extract_claims(
         self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
-    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
-        with psycopg.connect(self._seeded.db.migrator_url) as conn:
-            _ = conn.execute("REVOKE UPDATE ON raw_records FROM dure_app")
-        return super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+    ) -> Extraction:
+        async with await psycopg.AsyncConnection.connect(self._seeded.db.migrator_url) as conn:
+            _ = await conn.execute("REVOKE UPDATE ON raw_records FROM dure_app")
+        return await super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
 
 
 def error_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -860,18 +873,15 @@ class Overtaken(FakeLlm):
         super().__init__(claims=[claim()])
         self._seeded: Seeded = seeded
         self._second: IngestService = second
-        # The extraction runs in a worker thread; the second request runs on the test's event loop.
-        self._loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
         self.second_result: RecordOutcome | Admitted | None = None
 
     @override
-    def extract_claims(
+    async def extract_claims(
         self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
-    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
+    ) -> Extraction:
         expire_leases(self._seeded)
-        second = asyncio.run_coroutine_threadsafe(self._second.record(writer(), TEXT), self._loop)
-        self.second_result = second.result(10)
-        return super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+        self.second_result = await self._second.record(writer(), TEXT)
+        return await super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
 
 
 def overtaken(seeded: Seeded, store: PgStore) -> Overtaken:
@@ -884,16 +894,17 @@ class Gate(FakeLlm):
     def __init__(self, answer: FakeLlm) -> None:
         super().__init__()
         self._answer: FakeLlm = answer
-        self.started: threading.Event = threading.Event()
-        self.release: threading.Event = threading.Event()
+        self.started: anyio.Event = anyio.Event()
+        self.release: anyio.Event = anyio.Event()
 
     @override
-    def extract_claims(
+    async def extract_claims(
         self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
-    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
+    ) -> Extraction:
         self.started.set()
-        assert self.release.wait(10)
-        return self._answer.extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+        with anyio.fail_after(10):
+            await self.release.wait()
+        return await self._answer.extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
 
 
 async def late_first_request(
@@ -912,10 +923,10 @@ async def late_first_request(
     with anyio.fail_after(10):
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(run, "first", a, first_done)
-            await anyio.to_thread.run_sync(a.started.wait)
+            await a.started.wait()
             expire_leases(seeded)
             tasks.start_soon(run, "second", b, anyio.Event())
-            await anyio.to_thread.run_sync(b.started.wait)
+            await b.started.wait()
             a.release.set()
             await first_done.wait()
             b.release.set()
@@ -1098,7 +1109,7 @@ async def cancel_during_extraction(
     """Send TEXT, cancel the request while its extraction waits at gate, and return what the request saw: "cancelled"
     when the cancel reached it while the extraction was still held at the gate, "cancelled after the extraction" when
     it reached it only once the gate had opened. between runs once the extraction has started, before the cancel. The
-    gate is released after the request has ended, so the extraction's worker thread can finish."""
+    gate is released only after the request has ended."""
     seen: list[str] = []
 
     async def send() -> None:
@@ -1112,7 +1123,7 @@ async def cancel_during_extraction(
         with anyio.fail_after(10):
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(send)
-                await anyio.to_thread.run_sync(gate.started.wait)
+                await gate.started.wait()
                 between()
                 tasks.cancel_scope.cancel()
     finally:
