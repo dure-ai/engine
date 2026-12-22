@@ -10,14 +10,17 @@ from dataclasses import replace
 import psycopg
 import pytest
 from psycopg import conninfo
+from psycopg_pool import PoolTimeout
 
 from dure_mem.config import DbSettings, DbUrl, OperatorSettings, PoolSettings
 from dure_mem.errors import DbConnectError, LockTimeoutError, StoreUnavailableError
 from dure_mem.infra.postgres.pool import open_pool
 from tests.db import DbUnderTest
-from tests.store_db import Seeded, caller, open_store, pointer_locked
+from tests.store_db import Seeded, caller, open_store, open_test_pool, pointer_locked
 
 SECRET = "s3cret-Pa55word-xyz"
+# Nothing listens on port 1, so every connection attempt is refused and the open waits until it gives up.
+UNREACHABLE = "postgresql://dure_app:pw@127.0.0.1:1/dure"
 
 
 def test_pool_settings_defaults() -> None:
@@ -100,7 +103,7 @@ def test_pool_settings_accept_the_server_timeouts_at_their_limits(overrides: dic
 
 
 def test_every_pool_connection_has_the_server_timeouts(fresh_db: DbUnderTest) -> None:
-    pool = open_pool(fresh_db.app_url, PoolSettings(min_size=2, max_size=2))
+    pool = open_test_pool(fresh_db.app_url, PoolSettings(min_size=2, max_size=2))
     names = ("lock_timeout", "statement_timeout", "idle_in_transaction_session_timeout")
     try:
         with pool.connection() as first, pool.connection() as second:
@@ -117,7 +120,7 @@ def test_every_pool_connection_has_the_server_timeouts(fresh_db: DbUnderTest) ->
 
 def test_a_statement_past_statement_timeout_fails(seeded: Seeded) -> None:
     settings = PoolSettings(min_size=1, max_size=1, lock_timeout_s=0.1, statement_timeout_s=0.2)
-    pool = open_pool(seeded.db.app_url, settings)
+    pool = open_test_pool(seeded.db.app_url, settings)
     try:
         with pytest.raises(psycopg.errors.QueryCanceled), pool.connection() as conn:
             _ = conn.execute("SELECT pg_sleep(2)")
@@ -185,7 +188,7 @@ def test_settings_refuse_a_password_that_is_not_utf8_without_echoing_it(
 
 def test_every_pool_connection_has_tcp_keepalives(fresh_db: DbUnderTest) -> None:
     # A dead network path would otherwise leave a socket read blocked with no limit.
-    pool = open_pool(fresh_db.app_url, PoolSettings(min_size=1, max_size=1))
+    pool = open_test_pool(fresh_db.app_url, PoolSettings(min_size=1, max_size=1))
     try:
         with pool.connection() as conn:
             params = conn.info.get_parameters()
@@ -282,3 +285,43 @@ def test_a_valid_url_is_not_taken_for_a_split_url(url: str, named: str) -> None:
         _ = open_pool(url, PoolSettings(checkout_timeout_s=0.2))
 
     assert named in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("settings", "open_args", "waited_s", "named"),
+    [
+        (PoolSettings(checkout_timeout_s=0.3), {}, 0.3, "no connection within 0.3 s"),
+        (PoolSettings(checkout_timeout_s=0.1), {"open_wait_s": 0.5}, 0.5, "no connection within 0.5 s"),
+    ],
+    ids=["checkout-timeout-by-default", "open-wait"],
+)
+def test_open_pool_waits_for_the_first_connection_and_names_the_wait(
+    settings: PoolSettings, open_args: dict[str, float], waited_s: float, named: str
+) -> None:
+    started = time.monotonic()
+    with pytest.raises(DbConnectError) as caught:
+        _ = open_pool(UNREACHABLE, settings, **open_args)
+    elapsed = time.monotonic() - started
+
+    assert elapsed >= waited_s
+    assert named in str(caught.value)
+
+
+def test_a_test_pool_checkout_waits_its_own_checkout_timeout(fresh_db: DbUnderTest) -> None:
+    # open_test_pool gives the open a longer wait than this checkout timeout, and the checkout must not get it.
+    settings = PoolSettings(min_size=1, max_size=1, checkout_timeout_s=0.2)
+    pool = open_test_pool(fresh_db.app_url, settings)
+    try:
+        with pool.connection(), pytest.raises(PoolTimeout) as caught:
+            _ = pool.getconn()
+    finally:
+        pool.close()
+
+    # psycopg_pool names the time the checkout waited.
+    assert "after 0.20 sec" in str(caught.value)
+
+
+@pytest.mark.parametrize("open_wait_s", [math.nan, math.inf, 0.0, -1.0], ids=["nan", "inf", "zero", "negative"])
+def test_open_pool_refuses_an_open_wait_that_is_not_a_finite_number_above_0(open_wait_s: float) -> None:
+    with pytest.raises(ValueError, match="open_wait_s"):
+        _ = open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=0.2), open_wait_s=open_wait_s)
