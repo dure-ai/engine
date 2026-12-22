@@ -17,6 +17,7 @@ from fastapi import FastAPI, Response
 from mcp.server.transport_security import TransportSecuritySettings
 
 from dure_mem.adapters.mcp.auth import BearerAuthMiddleware, TokenVerifier
+from dure_mem.adapters.mcp.call_writes import note_write_committed
 from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.time_limit import RequestTimeLimitMiddleware
 from dure_mem.config import APP_URL_ENV, DbSettings, PoolSettings, ServerSettings
@@ -159,5 +160,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def build_app(pool: Pool, pool_settings: PoolSettings, settings: ServerSettings) -> FastAPI:
     """The app on the Postgres token store and audit log, sharing one pool."""
-    store = PgStore(pool, transaction_timeout_s=pool_settings.transaction_timeout_s)
+    # The store reports each committed write to the entry, which then does not invite the caller to resend.
+    store = PgStore(
+        pool, transaction_timeout_s=pool_settings.transaction_timeout_s, write_committed=note_write_committed
+    )
     return create_app(TokenVerifier(PgTokenStore(pool)), DureMCPServer(PgEntryAudit(store)), settings)

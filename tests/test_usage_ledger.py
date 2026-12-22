@@ -11,20 +11,21 @@ from decimal import Decimal
 
 import psycopg
 import pytest
+from psycopg import sql
 from psycopg.rows import dict_row
 
 from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import StoreError, StoreUnavailableError
-from dure_mem.infra.postgres.pool import Pool, open_pool
+from dure_mem.infra.postgres.pool import Pool
 from dure_mem.infra.postgres.usage_ledger import pg_ledger_sink
 from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.transport import HttpResponse
 from dure_mem.ports.ledger import LedgerPurpose, LedgerRow
 from dure_mem.ports.llm import ExistingKnowledgeBrief, ExtractedClaimDraft
 from tests.db import DbUnderTest
-from tests.store_db import ONE_CONNECTION, TEST_SETTINGS, open_test_pool
+from tests.store_db import ONE_CONNECTION, TEST_SETTINGS, end_session_at_commit, open_test_pool
 
 HMAC = bytes.fromhex("8f3a" * 16)
 # Postgres cuts a long value short in an error's detail, so only the start of the HMAC is sure to appear there.
@@ -54,7 +55,7 @@ COLUMNS = (
 @pytest.fixture
 def pool(fresh_db: DbUnderTest) -> Iterator[Pool]:
     """An app-role pool: the sink writes as the runtime role, not as the table owner."""
-    app_pool = open_pool(fresh_db.app_url, TEST_SETTINGS)
+    app_pool = open_test_pool(fresh_db.app_url, TEST_SETTINGS)
     try:
         yield app_pool
     finally:
@@ -184,10 +185,12 @@ def test_a_row_whose_record_is_being_deleted_is_kept_without_it(
     assert row["record_id"] is None
 
 
-def test_a_row_waits_for_a_delete_of_its_record_that_rolls_back(pool: Pool, fresh_db: DbUnderTest) -> None:
+def test_a_row_waits_for_a_delete_of_its_record_that_rolls_back(fresh_db: DbUnderTest) -> None:
     """The record stays, so the row keeps it."""
     record_id = raw_record(fresh_db)
-    with psycopg.connect(fresh_db.migrator_url) as deleter:
+    # A lock_timeout far above the sleep, so a slow machine does not end the wait before the rollback.
+    patient = replace(TEST_SETTINGS, lock_timeout_s=5.0)
+    with open_test_pool(fresh_db.app_url, patient) as pool, psycopg.connect(fresh_db.migrator_url) as deleter:
         _ = deleter.execute("DELETE FROM raw_records WHERE record_id = %s", (record_id,))
         writer = threading.Thread(target=pg_ledger_sink(pool), args=(replace(ROW, record_id=record_id),))
         writer.start()
@@ -226,16 +229,7 @@ def test_a_refused_row_keeps_the_driver_error_out_of_the_chain(pool: Pool) -> No
 
 def test_a_connection_lost_during_the_commit_is_not_retryable(pool: Pool, fresh_db: DbUnderTest) -> None:
     """The commit may have run before the loss, so the caller must not write the row again."""
-    # A deferred trigger runs at COMMIT; this one ends the session that is committing.
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        _ = conn.execute(
-            "CREATE FUNCTION end_my_session() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS"
-            " $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL; END $$"
-        )
-        _ = conn.execute(
-            "CREATE CONSTRAINT TRIGGER lose_at_commit AFTER INSERT ON llm_usage_ledger"
-            " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION end_my_session()"
-        )
+    end_session_at_commit(fresh_db.migrator_url, sql.Identifier("llm_usage_ledger"))
 
     with pytest.raises(StoreUnavailableError) as caught:
         pg_ledger_sink(pool)(ROW)
@@ -260,7 +254,7 @@ def test_no_free_connection_in_time_is_retryable(fresh_db: DbUnderTest) -> None:
 
 def test_a_refused_row_leaves_the_connection_ready_for_the_next_row(fresh_db: DbUnderTest) -> None:
     """With one connection, the next write certainly reuses the one the refused write rolled back."""
-    one = open_pool(fresh_db.app_url, ONE_CONNECTION)
+    one = open_test_pool(fresh_db.app_url, ONE_CONNECTION)
     try:
         sink = pg_ledger_sink(one)
         with pytest.raises(StoreError):
@@ -275,7 +269,7 @@ def test_a_refused_row_leaves_the_connection_ready_for_the_next_row(fresh_db: Db
 
 
 def test_a_closed_pool_gives_a_store_error_that_is_not_retryable(fresh_db: DbUnderTest) -> None:
-    closed = open_pool(fresh_db.app_url, TEST_SETTINGS)
+    closed = open_test_pool(fresh_db.app_url, TEST_SETTINGS)
     closed.close()
 
     with pytest.raises(StoreUnavailableError) as caught:

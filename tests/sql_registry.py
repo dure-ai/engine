@@ -26,6 +26,7 @@ REGISTRY: tuple[Entry, ...] = (
                 "infra/postgres/pool.py",
                 "adapters/cli.py",
                 "adapters/mcp/server.py",
+                "infra/upstage/embedder.py",
                 "infra/upstage/llm_client.py",
                 "infra/upstage/pricing.py",
             }
@@ -113,5 +114,16 @@ REGISTRY: tuple[Entry, ...] = (
         ),
         allowed_callers=frozenset({"adapters/mcp/server.py"}),
         tests=("tests/test_pg_auth_store.py", "tests/test_serve.py"),
+    ),
+    Entry(
+        path="infra/postgres/embedding_check.py",
+        allows=frozenset({"raw_sql"}),
+        reason=(
+            "The startup check that every stored revision vector belongs to the configured embedding model. It runs"
+            " before any request, so there is no caller to bind a unit of work to. It reads model names and row"
+            " counts across all orgs, never a text or a vector."
+        ),
+        allowed_callers=frozenset(),
+        tests=("tests/test_embed_index.py",),
     ),
 )

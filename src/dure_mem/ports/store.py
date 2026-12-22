@@ -1,6 +1,7 @@
-"""The store port: every query runs in a unit of work bound to an authenticated caller."""
+"""The store port: every query on knowledge runs in a unit of work bound to an authenticated caller. The ledger sink
+and the startup model check are the exceptions, each a registered module that reads no caller's rows."""
 
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -13,11 +14,31 @@ from dure_mem.domain.models import (
     ScopeRef,
 )
 from dure_mem.errors import LlmFailureReason
+from dure_mem.ports.embedder import Vector
 
 # The raw_records.ingest_status values of a record that a new submission of the same text answers with, rather
 # than storing the text again. A discarded record is judged again when its text comes back, and a tombstoned one
 # refuses the text.
 LiveStatus = Literal["collected", "judging_pending", "judged"]
+
+
+# What a derived row can be made from: the input_type values of lineage_edges.
+LineageInputType = Literal["record", "claim", "change_set", "revision"]
+
+
+@dataclass(frozen=True)
+class LineageInput:
+    """One row an artifact was derived from, for lineage_edges. Deletion follows these edges to find what to
+    remove with the row."""
+
+    input_type: LineageInputType
+    input_id: str
+
+
+@dataclass(frozen=True)
+class Neighbour:
+    revision_id: int
+    cosine_distance: float  # 0 for the same direction, up to 2 for the opposite one
 
 
 class ReleaseReader(Protocol):
@@ -130,6 +151,58 @@ class SuppressionReader(Protocol):
         ...
 
 
+class EmbedCache(Protocol):
+    """Passage vectors found by the HMAC of the passage text, so the cache never holds the text. A row belongs to one
+    scope and one model: the same text in another scope, or under another model, is another row.
+
+    model is always the configured passage model (config.EMBED_PASSAGE_MODEL), not the model id a call answered with
+    (EmbedCallMeta.model): search and the startup check filter on the configured one, so a vector cached under
+    another id would never be found.
+
+    Both methods raise StoreAccessError, refusing the commit, when the caller may not see scope.
+    """
+
+    def get(self, scope: ScopeRef, model: str, text_hmac: bytes) -> Vector | None:
+        """The vector stored for the key, or None. pgvector stores each value as a float32, so the values come back
+        rounded to float32, not as the doubles given to put."""
+        ...
+
+    def put(
+        self, scope: ScopeRef, model: str, text_hmac: bytes, emb: Vector, *, lineage: Sequence[LineageInput]
+    ) -> bool:
+        """Store emb unless a vector is already there for the same key, and record each lineage input either way.
+        Returns whether emb was stored. lineage must name at least one input, so deletion can find every cache row.
+        Raises ValueError for a vector the store cannot compare (domain.vectors.vector_problem)."""
+        ...
+
+
+class RevisionIndex(Protocol):
+    """The index columns of a revision, written at confirm: its vector and model, its term counts and its length in
+    terms."""
+
+    def write_at_confirm(self, revision_id: int, *, model: str, text_hmac: bytes, terms: Mapping[str, int]) -> None:
+        """Index an active revision the caller may see, in the confirming transaction: copy the cached vector of its
+        passage, under model, from embed_cache in the revision's own scope, and write terms to revision_terms. It
+        makes no network call. model is the configured passage model, as for EmbedCache. Raises
+        IndexInputMissingError when the cache has no such vector, and RevisionNotIndexableError, whose reason says
+        which, when the revision is missing or hidden, not active, or already indexed."""
+        ...
+
+
+class RevisionSearch(Protocol):
+    """Search over the indexed revisions the caller may see."""
+
+    def nearest(self, emb: Vector, release_id: int, *, model: str, k: int) -> list[Neighbour]:
+        """The k active revisions live at release_id, visible to the caller and embedded by model, closest to emb
+        by cosine distance, closest first, and by revision_id on a tie. The search is exact.
+
+        Raises ValueError for a query vector the store cannot compare, a zero vector included: its distance to
+        anything is undefined. The embedder never answers one (it fails the call instead), so a zero query here is
+        a bug in the caller, not a query that should score 0.
+        """
+        ...
+
+
 class UnitOfWork(Protocol):
     """One transaction for one caller. Repositories reached through it apply the caller's scope filter
     and take the request's pinned release id as a bind parameter.
@@ -155,6 +228,15 @@ class UnitOfWork(Protocol):
     def suppressions(self) -> SuppressionReader: ...
 
     @property
+    def embed_cache(self) -> EmbedCache: ...
+
+    @property
+    def revision_index(self) -> RevisionIndex: ...
+
+    @property
+    def revision_search(self) -> RevisionSearch: ...
+
+    @property
     def admin_review(self) -> bool:
         """True only when the entry granted admin review for this request; it widens visibility to the
         caller's whole org. It is a checked call argument, never a database setting."""
@@ -168,6 +250,11 @@ class UnitOfWork(Protocol):
         ...
 
 
+# Told that a write transaction has committed. The MCP entry passes one in, so that it does not invite a caller to
+# send a call again after the call has written: the write would be applied twice.
+type WriteCommitted = Callable[[], None]
+
+
 class StorePort(Protocol):
     """Opens units of work. Each one holds a database connection only while its block runs; the unit of
     work cannot be used after the block ends.
@@ -175,8 +262,16 @@ class StorePort(Protocol):
     Both methods raise StoreAccessError before touching the database when caller is not a
     CallerPrincipal, when admin_review is not a bool or is asked for by a caller whose role is not admin, or
     (write_tx) when internal_capability names another org. Every database failure leaves as a StoreError.
-    A connection lost inside the block of write_tx raises a StoreUnavailableError that is not retryable;
-    inside read_tx, or before the block starts, one that is.
+    A connection lost before the block starts raises a retryable ConnectionLostError, since nothing has run. One
+    lost inside the block of write_tx, or at its commit, raises one that is not retryable, and the block is never
+    run again. A session the server ends because its block sat idle in the transaction is not retryable either,
+    in a read too. Reads go through read, the one place that runs a read again.
+
+    The store calls its WriteCommitted once a write_tx has committed. Only writes made through write_tx count: a
+    ledger row written on its own connection does not. A call whose read is lost after a paid model call is still
+    told it may be sent again; when the client resends the whole tool call, that call makes the model call again
+    and gets its own ledger row. The store's own second run of a read repeats no model call, and no row is written
+    twice.
     """
 
     def write_tx(
@@ -187,6 +282,10 @@ class StorePort(Protocol):
         internal_capability: InternalCapability | None = None,
     ) -> AbstractContextManager[UnitOfWork]: ...
 
-    def read_tx(self, caller: CallerPrincipal, *, admin_review: bool = False) -> AbstractContextManager[UnitOfWork]:
-        """A read-only transaction: a write through the unit of work fails with a StoreError."""
+    def read[T](self, caller: CallerPrincipal, block: Callable[[UnitOfWork], T], *, admin_review: bool = False) -> T:
+        """Run block in a read-only transaction and return what it returns; a write through the unit of work fails
+        with a StoreError. When the connection is lost, block runs once more on a new connection, so it must have
+        no effect outside the transaction. A second loss in a row raises a retryable ConnectionLostError. A session
+        the server ended because the block sat idle is not run again, and its ConnectionLostError is not retryable."""
         ...
+

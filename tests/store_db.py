@@ -12,13 +12,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 import psycopg
+from psycopg import sql
 
+from dure_mem.adapters.mcp.call_writes import note_write_committed
 from dure_mem.config import PoolSettings
 from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.domain.tokens import Role
 from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.pool import Pool, open_pool
 from dure_mem.infra.postgres.uow import PgStore
+from dure_mem.ports.store import WriteCommitted
 from tests.db import DbUnderTest
 
 ORGS = ("acme-org", "globex-org")
@@ -152,26 +155,47 @@ def add_revision(
 
 
 def open_test_pool(app_url: str, settings: PoolSettings) -> Pool:
-    """Open the pool as open_pool does, but wait for the first connection at least the default checkout timeout.
+    """Open the pool with settings, but wait for the first connection at least the default checkout timeout.
 
-    open_pool waits checkout_timeout_s for the first connection, and on a busy machine connecting can take longer
-    than a short checkout timeout. A test shortens the timeout for the checkouts it makes, so every checkout after
-    the open still waits settings.checkout_timeout_s, as in a pool that open_pool opened with settings.
+    On a busy machine connecting can take longer than the short checkout timeout a test sets for the checkouts
+    it makes. Those checkouts still wait settings.checkout_timeout_s.
     """
     open_wait_s = max(settings.checkout_timeout_s, PoolSettings().checkout_timeout_s)
-    pool = open_pool(app_url, replace(settings, checkout_timeout_s=open_wait_s))
-    # The store and the ledger sink call getconn without a timeout, so it waits pool.timeout.
-    pool.timeout = settings.checkout_timeout_s
-    return pool
+    return open_pool(app_url, settings, open_wait_s=open_wait_s)
 
 
 @contextmanager
-def open_store(app_url: str, settings: PoolSettings = TEST_SETTINGS) -> Generator[tuple[PgStore, Pool]]:
+def open_store(
+    app_url: str, settings: PoolSettings = TEST_SETTINGS, write_committed: WriteCommitted = note_write_committed
+) -> Generator[tuple[PgStore, Pool]]:
+    """An app-role store wired as the server wires it: committed writes are reported to the MCP entry."""
     pool = open_test_pool(app_url, settings)
     try:
-        yield PgStore(pool, transaction_timeout_s=settings.transaction_timeout_s), pool
+        yield PgStore(pool, transaction_timeout_s=settings.transaction_timeout_s, write_committed=write_committed), pool
     finally:
         pool.close()
+
+
+def terminate_backend(migrator_url: str, pid: int) -> None:
+    """End one backend's session from another session, and wait until it has exited."""
+    with psycopg.connect(migrator_url, autocommit=True) as conn:
+        _ = conn.execute("SELECT pg_terminate_backend(%s, 5000)", (pid,))
+
+
+def end_session_at_commit(migrator_url: str, table: sql.Identifier) -> None:
+    """Make COMMIT of any transaction that inserted into table end its own session. A deferred constraint trigger
+    runs at COMMIT, so the session ends while it commits."""
+    with psycopg.connect(migrator_url) as conn:
+        _ = conn.execute(
+            "CREATE FUNCTION end_my_session() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS"
+            " $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL; END $$"
+        )
+        _ = conn.execute(
+            sql.SQL(
+                "CREATE CONSTRAINT TRIGGER lose_at_commit AFTER INSERT ON {}"
+                " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION end_my_session()"
+            ).format(table)
+        )
 
 
 def terminate_app_connections(migrator_url: str, dbname: str) -> None:

@@ -13,24 +13,25 @@ still returns its answer or raises its LlmUnavailableError: the call is paid and
 
 import json
 import logging
-import threading
 import time
-from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 
 from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import LlmUnavailableError
+from dure_mem.infra.upstage import pricing
 from dure_mem.infra.upstage.answers import content_object, extract_result, judge_result
+from dure_mem.infra.upstage.ledger_write import PendingRow, ledger_after
+from dure_mem.infra.upstage.model_ids import ModelIdWarnings
 from dure_mem.infra.upstage.pricing import (
     BudgetGuard,
-    PriceBand,
-    Reservation,
+    Held,
     Usage,
     cost_usd,
     price_at,
+    reserve_at_current_band,
 )
 from dure_mem.infra.upstage.prompts import EXTRACT_PROMPT, JUDGE_PROMPT, Prompt, as_data
 from dure_mem.infra.upstage.slots import CallSlots
@@ -45,6 +46,7 @@ from dure_mem.infra.upstage.transport import (
     SentAndLost,
     Transport,
     Unreadable,
+    read_chat_200,
     send,
     urllib_transport,
 )
@@ -75,39 +77,6 @@ class _Request:
     prompt_hmac: bytes = field(repr=False)  # of body, computed before the send, so a failing hash costs nothing
 
 
-@dataclass(frozen=True)
-class _Held:
-    """The price band a call is billed at and its reservation at that band, both taken once the call holds its slots."""
-
-    band: PriceBand
-    reservation: Reservation
-
-
-@dataclass
-class _PendingRow:
-    """The one ledger row a call may produce, held until SolarLlm._ledger_after writes it."""
-
-    row: LedgerRow | None = None
-
-
-class ModelIdWarnings:
-    """Logs once per model id when an answer comes from a model other than the pinned one."""
-
-    def __init__(self, pinned: str) -> None:
-        self._pinned = pinned
-        self._lock = threading.Lock()
-        self._seen: set[str] = set()
-
-    def note(self, model_id: str) -> None:
-        if model_id == self._pinned:
-            return
-        with self._lock:
-            first = model_id not in self._seen
-            self._seen.add(model_id)
-        if first:
-            log.warning("LLM answered with model %s, not the pinned %s", model_id, self._pinned)
-
-
 class SolarLlm:
     """LlmPort on Upstage Solar mini 4.5 (OpenAI-compatible chat completions).
 
@@ -124,20 +93,28 @@ class SolarLlm:
         transport: Transport = urllib_transport,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Callable[[float], None] = time.sleep,
+        budget: BudgetGuard | None = None,
+        slots: CallSlots | None = None,
     ) -> None:
+        """budget and slots are passed when another client, such as the embedder, uses the same API key, so the cap
+        and the per-key limit count both clients' calls. When None, they are built from settings."""
         now = clock()
         if now.tzinfo is None:
             raise ValueError("clock must return a timezone-aware datetime")
         _ = price_at(now)  # a price table with a gap fails here, at startup, not on the first call
         self._settings = settings
         self._url = settings.base_url.rstrip("/") + "/chat/completions"
-        self._budget = BudgetGuard(settings.budget_usd)
+        self._budget = BudgetGuard(settings.budget_usd) if budget is None else budget
         self._prompt_hmac = prompt_hmac  # keyed hash of the request body, so the prompt itself is never stored
         self._ledger = ledger
         self._transport = transport
         self._clock = clock
         self._sleep = sleep
-        self._slots = CallSlots(per_org=settings.max_concurrent_per_org, per_key=settings.max_concurrent_per_key)
+        self._slots = (
+            CallSlots(per_org=settings.max_concurrent_per_org, per_key=settings.max_concurrent_per_key)
+            if slots is None
+            else slots
+        )
         self._model_id_warnings = ModelIdWarnings(PINNED_MODEL_ID)
 
     @property
@@ -190,47 +167,19 @@ class SolarLlm:
         # org's 429s, or waiting for a free key slot, holds no reservation that could push another call over the cap.
         # That wait can cross a price change, so the band is read with the reservation, after the slots.
         with (
-            self._ledger_after() as pending,
+            ledger_after(self._ledger, "LLM") as pending,
             self._slots.hold(scope.org_id),
-            self._reserve_at_current_band(request) as held,
+            # pricing.PRICES, not a bound name, so the table in force at call time is read, as price_at does.
+            reserve_at_current_band(self._budget, self._clock, request.reservation, prices=pricing.PRICES) as held,
         ):
-            outcome = send(self._post(request.body), sleep=self._sleep, clock=self._clock)
+            outcome = send(self._post(request.body), read=read_chat_200, sleep=self._sleep, clock=self._clock)
             answer, meta = self._bill(request, held, pending, outcome)
         if answer.finish_reason == "length":
             raise LlmUnavailableError("invalid_response", f"output truncated at max_tokens={self._settings.max_tokens}")
         return content_object(answer.content), meta
 
-    @contextmanager
-    def _reserve_at_current_band(self, request: _Request) -> Generator[_Held]:
-        """Reads the price band now and holds the request's reservation at it until the block exits."""
-        band = price_at(self._clock())
-        with self._budget.reserve(cost_usd(band, request.reservation)) as reservation:
-            yield _Held(band, reservation)
-
-    @contextmanager
-    def _ledger_after(self) -> Generator[_PendingRow]:
-        """Writes the call's ledger row, if it has one, once the block exits, also when it exits by an error.
-
-        A sink that raises is logged and does not replace the call's answer or its LlmUnavailableError.
-        """
-        pending = _PendingRow()
-        try:
-            yield pending
-        finally:
-            if pending.row is not None:
-                self._write_ledger(pending.row)
-
-    def _write_ledger(self, row: LedgerRow) -> None:
-        try:
-            self._ledger(row)
-        except Exception as e:  # noqa: BLE001 - any sink failure; only its class name is logged
-            # The call is paid and already counted in the budget. Raising would drop a paid answer, invite a
-            # second paid retry, and replace LlmUnavailableError, the one failure the port promises.
-            # Only the class name is logged: a database error can repeat the failing row, HMAC included.
-            log.error("LLM ledger write failed: %s (%s)", replace(row, prompt_hmac=b""), type(e).__name__)
-
     def _bill(
-        self, request: _Request, held: _Held, pending: _PendingRow, outcome: Outcome
+        self, request: _Request, held: Held, pending: PendingRow, outcome: Outcome[Answered]
     ) -> tuple[Answered, LlmCallMeta]:
         """Charges what the outcome may have cost, and raises for every outcome but an answer."""
         match outcome:
@@ -239,8 +188,9 @@ class SolarLlm:
             case RateLimited():
                 raise LlmUnavailableError("llm_rate_limited", f"429 after {MAX_RETRIES} retries")
             case ErrorStatus(status, body):
-                # The body tells a bad key from a schema rejection, so it goes to the log only.
-                log.warning("LLM HTTP %d: %s", status, body[:200].decode(errors="replace"))
+                # The body can quote the input, and a log line is out of reach of a targeted delete, so only its
+                # length is logged.
+                log.warning("LLM HTTP %d (%d-byte body)", status, len(body))
                 raise LlmUnavailableError("llm_error", f"HTTP {status}")
             case SentAndLost(cause):
                 # The provider may have finished and billed it, so charge the reservation.
@@ -291,7 +241,7 @@ class SolarLlm:
         return lambda: self._transport(self._url, headers, body, self._settings.timeout)
 
     def _record(
-        self, request: _Request, held: _Held, usage: Usage, model_id: str
+        self, request: _Request, held: Held, usage: Usage, model_id: str
     ) -> tuple[LedgerRow, LlmCallMeta]:
         """Settles the call against the budget and returns its ledger row and meta."""
         usd = cost_usd(held.band, usage)

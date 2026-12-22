@@ -280,8 +280,7 @@ class IngestService:
             else:
                 found.append((draft, span))
         hmacs = [quote_norm_hmac(self._key.secret, draft.quote_text) for draft, _ in found]
-        with self._store.read_tx(caller) as uow:
-            suppressed = uow.suppressions.suppressed_quotes(scope, hmacs)
+        suppressed = self._store.read(caller, lambda uow: uow.suppressions.suppressed_quotes(scope, hmacs))
         kept: list[GatedCandidate] = []
         for (draft, (start, end)), digest in zip(found, hmacs, strict=True):
             if digest in suppressed:

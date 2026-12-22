@@ -36,7 +36,8 @@ def pg_ledger_sink(pool: Pool) -> LedgerSink:
     StoreError that does not repeat the row. A failed write is not retried: a connection lost during the commit may
     have committed it, and a second insert would count the call twice. The one exception is a row whose raw record
     is gone or being deleted: the INSERT itself refuses it, before anything can commit, and it is written once more
-    without the record, as ON DELETE SET NULL would have left it.
+    without the record, as ON DELETE SET NULL would have left it. A lock wait that times out is treated the same
+    way, so a row can lose its record_id although the record stays; its cost is kept either way.
     """
 
     def write(row: LedgerRow) -> None:
@@ -58,8 +59,9 @@ def pg_ledger_sink(pool: Pool) -> LedgerSink:
                     _ = conn.execute(_INSERT, params)
             except psycopg.errors.ForeignKeyViolation, psycopg.errors.LockNotAvailable:
                 # The raw record was deleted while the call ran (23503), or a delete of it still holds its row lock
-                # (55P03 after lock_timeout). The record_id check is the only lock this INSERT waits on, and neither
-                # error can come from the commit, so nothing was written: the row goes in without its record.
+                # (55P03 after lock_timeout). 55P03 does not prove the record is gone: that delete may still roll back,
+                # and a table lock, such as a migration's on raw_records, gives it too. Neither error can come from
+                # the commit, so nothing was written: the row goes in without its record.
                 if row.record_id is None:
                     raise
                 with conn.transaction():

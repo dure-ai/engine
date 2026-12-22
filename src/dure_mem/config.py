@@ -4,6 +4,7 @@ import ipaddress
 import math
 import os
 import re
+import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -338,6 +339,50 @@ def _env_number[N: (int, float)](name: str, parse: Callable[[str], N], default: 
         raise ValueError(f"{name} cannot be read as {parse.__name__}: {raw!r}") from None
 
 
+def _written_port(parts: urllib.parse.SplitResult) -> str:
+    """The port as written in the URL, after the host (or after the brackets of an IPv6 host), or "" for none."""
+    host_and_port = parts.netloc.rpartition("@")[2]
+    if host_and_port.startswith("["):
+        host_and_port = host_and_port.partition("]")[2]
+    return host_and_port.partition(":")[2]
+
+
+def check_endpoint(owner: str, base_url: str, timeout: float) -> None:
+    """Refuses an endpoint the API key must not be sent to, or a timeout that is not a finite number of seconds above
+    0. The key goes out as a Bearer header, so the URL must be https; plain http is allowed only to a loopback host,
+    for a test server on the same machine."""
+    # urllib would strip or keep these and fail only when the request is sent; refuse them where they are read.
+    if base_url != base_url.strip():
+        raise ValueError(f"{owner}.base_url has spaces or other whitespace around it, got {base_url!r}")
+    if not base_url.isprintable():
+        raise ValueError(
+            f"{owner}.base_url has a character that is not printable, such as a control or zero-width character, "
+            f"got {base_url!r}"
+        )
+    parts = urllib.parse.urlsplit(base_url)
+    try:
+        _ = parts.port  # a bad port raises here, not at the first call
+    except ValueError:
+        problem = "is out of the range 0 to 65535" if _written_port(parts).isdigit() else "is not a number"
+        raise ValueError(f"{owner}.base_url has a port that {problem}, got {base_url!r}") from None
+    allowed_scheme = parts.scheme == "https" or (parts.scheme == "http" and _is_loopback_spelling(parts.hostname or ""))
+    if not parts.hostname or not allowed_scheme:
+        raise ValueError(f"{owner}.base_url must be an https URL (http only to a loopback host), got {base_url!r}")
+    if not _is_seconds(timeout):
+        raise ValueError(f"{owner}.timeout must be a finite number of seconds above 0, got {timeout!r}")
+
+
+def _is_seconds(value: object) -> bool:
+    """Whether value is a finite number above 0. Takes object: a caller outside the type checker may pass anything.
+    A bool is refused, and an int too large for a float is not finite."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    try:
+        return math.isfinite(value) and value > 0
+    except OverflowError:
+        return False
+
+
 LLM_KEY_ENV = "UPSTAGE_API_KEY"
 LLM_BUDGET_ENV = "DURE_LLM_BUDGET_USD"
 
@@ -371,6 +416,9 @@ class LlmSettings:
     def __post_init__(self) -> None:
         if problem := llm_api_key_problem(self.api_key):
             raise ValueError(f"the LLM API key {problem}: check {LLM_KEY_ENV}")
+        if not self.model:
+            raise ValueError("LlmSettings.model is empty")
+        check_endpoint("LlmSettings", self.base_url, self.timeout)
         if self.budget_usd is not None and not (math.isfinite(self.budget_usd) and self.budget_usd >= 0):
             raise ValueError(f"{LLM_BUDGET_ENV} must be a finite number >= 0, got {self.budget_usd!r}")
         for name, limit in (
@@ -389,3 +437,38 @@ class LlmSettings:
         except ValueError:
             raise ValueError(f"{LLM_BUDGET_ENV} must be a finite number >= 0, got {raw!r}") from None
         return cls(api_key=key, budget_usd=budget)
+
+
+# The provider takes at most this many inputs in one embeddings request.
+EMBED_MAX_BATCH = 100
+# The provider takes at most this many tokens, summed over the inputs, in one embeddings request.
+EMBED_MAX_REQUEST_TOKENS = 204_800
+# The two embedding models. They are not settings: the stored vectors belong to the passage model, so moving to
+# another model needs a migration.
+EMBED_PASSAGE_MODEL = "solar-embedding-2-passage"
+EMBED_QUERY_MODEL = "solar-embedding-2-query"
+
+
+@dataclass(frozen=True)
+class EmbedSettings:
+    """The Upstage API key, the endpoint, the inputs per request and the request timeout.
+
+    Only the key is read from the environment, the same one as LlmSettings. The embedder has no cost cap or
+    concurrency limits of its own: its caller passes it a BudgetGuard and CallSlots, which should be the LLM's.
+    """
+
+    api_key: str = field(repr=False)
+    base_url: str = "https://api.upstage.ai/v1"
+    batch_size: int = EMBED_MAX_BATCH
+    timeout: float = 30.0  # seconds per request
+
+    def __post_init__(self) -> None:
+        if problem := llm_api_key_problem(self.api_key):
+            raise ValueError(f"the embedding API key {problem}: check {LLM_KEY_ENV}")
+        if not 1 <= self.batch_size <= EMBED_MAX_BATCH:
+            raise ValueError(f"batch_size must be within 1..{EMBED_MAX_BATCH}, got {self.batch_size}")
+        check_endpoint("EmbedSettings", self.base_url, self.timeout)
+
+    @classmethod
+    def from_env(cls) -> EmbedSettings:
+        return cls(api_key=os.environ.get(LLM_KEY_ENV, "").strip())  # secret files often end with a newline
