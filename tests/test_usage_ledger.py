@@ -28,7 +28,7 @@ from dure_mem.infra.upstage.transport import HttpResponse
 from dure_mem.ports.ledger import LedgerPurpose, LedgerRow, LedgerSink, TokenUsage
 from dure_mem.ports.llm import ExistingKnowledgeBrief, ExtractedClaimDraft
 from tests.db import DbUnderTest
-from tests.solar_doubles import Script
+from tests.solar_doubles import Hang, Script, cancel_when_blocked
 from tests.store_db import (
     ONE_CONNECTION,
     TEST_SETTINGS,
@@ -520,3 +520,22 @@ async def test_a_solar_call_writes_its_row_through_the_sink(pool: AsyncPool, fre
     assert (row["input_tokens"], row["output_tokens"]) == (1000, 200)
     assert row["price_table_id"] == "solar-mini-4-5/list"
     assert row["prompt_hmac"] == hmac_sha256(key)(body)
+
+
+async def test_a_solar_call_cut_off_with_its_request_out_keeps_its_row(pool: AsyncPool, fresh_db: DbUnderTest) -> None:
+    """The request's limit cancels the call once its body is out. The call is charged its reservation, and its row is
+    written through the shielded sink with the cancel already pending; the cancel goes on once the row is in."""
+    settings = LlmSettings("test-key", budget_usd=1.0)
+    calls = PaidCalls.from_settings(
+        settings,
+        ledger=pg_ledger_sink(pool, TEST_SETTINGS),
+        transport=Hang(written=True),
+        clock=lambda: datetime(2026, 12, 20, tzinfo=UTC),
+    )
+    llm = SolarLlm(settings, calls=calls, prompt_hmac=hmac_sha256(b"test-hmac-key"))
+    claim = ExtractedClaimDraft("Deploys freeze on Fridays", "Deploys freeze on Fridays", ())
+
+    await cancel_when_blocked(lambda: llm.compare_claim(claim, [], scope=ScopeRef("acme-org", "team", "team-a")))
+
+    (row,) = stored(fresh_db)
+    assert (row["purpose"], row["usd_is_estimate"], row["owner_id"]) == ("judge", True, "team-a")
