@@ -172,19 +172,22 @@ async def pooled(pool: AsyncPool, mode: TxMode) -> AsyncGenerator[AsyncConnectio
 def write_bound_s(settings: PoolSettings, *, lock_waits: int) -> float:
     """The bound on a whole write that must finish once its attempt has happened (the ledger row of a paid call, the
     audit row of a refusal), on a pool with settings: its checkout, lock_waits statements that may each wait out
-    lock_timeout, and its commit (SETTLE_S). It is larger than everything inside it, so a pool or lock timeout inside
-    the write ends as itself, retryable as anywhere else, and only a write that stalls past all of them ends at the
-    bound."""
+    lock_timeout, and SETTLE_S of room for its COMMIT, which no lock_timeout bounds (a COMMIT nobody cancels is left
+    to statement_timeout, see Session.commit). It is larger than everything inside it, so a pool or lock timeout
+    inside the write ends as itself, retryable as anywhere else, and only a write that stalls past all of them ends
+    at the bound."""
     return settings.checkout_timeout_s + lock_waits * settings.lock_timeout_s + SETTLE_S
 
 
 async def finish_shielded(write: Callable[[], Awaitable[None]], *, bound_s: float, what: str) -> None:
     """Run write to its end although the caller is cancelled meanwhile, within bound_s; a cancel is delivered at the
     caller's next await afterwards. For a row that records an attempt that already happened, which a cancel must not
-    lose. A write that does not finish within bound_s is cancelled there: its connection is rolled back, or closed,
-    and given back to the pool by pooled, and it raises a StoreUnavailableError that is not retryable, since a COMMIT
-    already sent may have gone through. A cancel of the caller that is already pending then wins over that error.
-    The caller logs the failure: it knows what the row was for."""
+    lose. A write that does not finish within bound_s is cancelled there: a COMMIT under way through Session.commit
+    gets SETTLE_S more so its outcome is known, the connection is rolled back, or closed, and given back to the pool
+    by pooled, and it raises a StoreUnavailableError that is not retryable, since a COMMIT already sent may have gone
+    through. So a stalled database holds the caller for at most about bound_s + SETTLE_S, plus however long the
+    pool's own lock is held. A cancel of the caller that is already pending then wins over that error. The caller
+    logs the failure: it knows what the row was for."""
     with anyio.move_on_after(bound_s, shield=True):
         await write()
         return
