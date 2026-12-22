@@ -7,7 +7,8 @@ type here, which turns itself into the domain value. Field types, such as scope_
 runtime: they say what the query returns, and the store tests check each read.
 
 Admin review widens what a transaction reads and what a confirm indexes (_check_visible, _scope_filter). The records a
-request stores, and the suppressions it checks them against, stay in the caller's own scopes (_require_own_scope)."""
+request stores and changes, and the suppressions it checks them against, stay in the caller's own scopes, whether the
+method takes a scope (_require_own_scope) or a record id (_own_scope_filter)."""
 
 import json
 from collections.abc import Collection, Mapping, Sequence
@@ -47,9 +48,18 @@ _WHOLE_ORG = sql.SQL("org_id = %(scope_org)s")
 
 
 def _scope_filter(admission: Admission) -> tuple[sql.SQL, dict[str, str]]:
+    """The SQL form of admission.sees: the caller's scopes, or the whole org under admin review."""
+    return (_WHOLE_ORG if admission.admin_review else _CALLER_SCOPES), _scope_params_of(admission)
+
+
+def _own_scope_filter(admission: Admission) -> tuple[sql.SQL, dict[str, str]]:
+    """The SQL form of admission.sees_without_review: the caller's own scopes, whatever admin review allows."""
+    return _CALLER_SCOPES, _scope_params_of(admission)
+
+
+def _scope_params_of(admission: Admission) -> dict[str, str]:
     caller = admission.caller
-    params = {"scope_org": caller.org_id, "scope_team": caller.team_id, "scope_principal": caller.principal_id}
-    return (_WHOLE_ORG if admission.admin_review else _CALLER_SCOPES), params
+    return {"scope_org": caller.org_id, "scope_team": caller.team_id, "scope_principal": caller.principal_id}
 
 
 # Each method guards its whole body, not only rows and run (which guard themselves), so that a failure in its own
@@ -106,7 +116,7 @@ class _RevisionRow:
     claim_text: str
     quote_text: str
 
-    def revision(self) -> KnowledgeRevision:
+    def to_revision(self) -> KnowledgeRevision:
         return KnowledgeRevision(
             revision_id=self.revision_id,
             knowledge_id=self.knowledge_id,
@@ -131,7 +141,7 @@ class PgKnowledge:
                 + " ORDER BY revision_id LIMIT %(limit)s"
             ).format(columns=_REVISION_COLUMNS, scope=scope, live=_LIVE_AT)
             rows = self._session.rows(query, {**params, "release_id": release_id, "limit": limit}, _RevisionRow)
-            return [row.revision() for row in rows]
+            return [row.to_revision() for row in rows]
 
     def get(self, revision_id: int, release_id: int) -> KnowledgeRevision | None:
         with self._session.guarded():
@@ -143,7 +153,7 @@ class PgKnowledge:
             params = {**params, "release_id": release_id, "revision_id": revision_id}
             match self._session.rows(query, params, _RevisionRow):
                 case [row]:
-                    return row.revision()
+                    return row.to_revision()
                 case _:
                     return None
 
@@ -240,11 +250,6 @@ class _CachedVector:
     emb: str  # pgvector's text form, '[x,y,...]'
 
 
-@dataclass(frozen=True)
-class _Stored:
-    stored: int
-
-
 class PgEmbedCache:
     """embed_cache. Its rows hold no text: a vector is found by the HMAC of the text it was made from."""
 
@@ -282,14 +287,13 @@ class PgEmbedCache:
             params = _cache_params(scope, model, text_hmac)
             # One vector per key, the first stored: a judge that read it must find the same one at confirm, whatever
             # the provider would answer for the same text another time.
-            stored = self._session.rows(
+            stored = self._session.run(
                 sql.SQL(
                     "INSERT INTO embed_cache (org_id, scope_type, owner_id, model, text_hmac, emb)"
                     + " VALUES (%(org)s, %(scope_type)s, %(owner)s, %(model)s, %(text_hmac)s, %(emb)s::vector)"
-                    + " ON CONFLICT DO NOTHING RETURNING 1 AS stored"
+                    + " ON CONFLICT DO NOTHING"
                 ),
                 {**params, "emb": literal},
-                _Stored,
             )
             self._session.run(
                 sql.SQL(
@@ -306,7 +310,7 @@ class PgEmbedCache:
                     "ids": [item.input_id for item in lineage],
                 },
             )
-            return bool(stored)
+            return stored == 1
 
 
 def _check_terms(terms: Mapping[str, int]) -> None:
@@ -343,11 +347,6 @@ class _IndexTarget:
         return None
 
 
-@dataclass(frozen=True)
-class _RevisionId:
-    revision_id: int
-
-
 class PgRevisionIndex:
     """The index columns of knowledge_revisions (emb, emb_model, doc_len) and revision_terms, written at confirm."""
 
@@ -362,17 +361,15 @@ class PgRevisionIndex:
             _check_terms(terms)
             own = self._lock_revision(revision_id)
             # The vector comes from the revision's own scope: a cache row of another org or scope is never copied in.
-            updated = self._session.rows(
+            updated = self._session.run(
                 sql.SQL(
                     "UPDATE knowledge_revisions SET emb = cache.emb, emb_model = cache.model, doc_len = %(doc_len)s"
                     + " FROM embed_cache AS cache"
                     + " WHERE knowledge_revisions.revision_id = %(revision_id)s AND {key}"
-                    + " RETURNING knowledge_revisions.revision_id"
                 ).format(key=_cache_key("cache")),
                 {**_cache_params(own, model, text_hmac), "revision_id": revision_id, "doc_len": doc_len(terms)},
-                _RevisionId,
             )
-            if not updated:
+            if updated == 0:
                 raise IndexInputMissingError("embed_cache has no vector for this revision's passage under this model")
             # unnest of empty arrays inserts no rows, so a passage without terms needs no branch.
             self._session.run(
@@ -489,7 +486,7 @@ class _LiveRow:
     expired: bool
     no_change_reasons: object  # the decoded JSON of provenance -> 'no_change_reasons', or None
 
-    def live(self) -> LiveRecord:
+    def to_live_record(self) -> LiveRecord:
         return LiveRecord(
             self.record_id,
             self.ingest_status,
@@ -542,7 +539,7 @@ class PgRecords:
             ).format(scope=_SAME_CONTENT, lock=sql.SQL(" FOR NO KEY UPDATE" if locking else ""))
             match self._session.rows(query, {**_scope_params(scope), "content_hmac": content_hmac}, _LiveRow):
                 case [row]:
-                    return row.live()
+                    return row.to_live_record()
                 case _:
                     return None
 
@@ -579,7 +576,7 @@ class PgRecords:
 
     def take_over(self, record_id: int) -> Lease:
         with self._session.guarded():
-            scope, params = _scope_filter(self._admission)
+            scope, params = _own_scope_filter(self._admission)
             query = sql.SQL(
                 "UPDATE raw_records SET next_retry_at = {lease} WHERE record_id = %(record_id)s AND {scope}"
                 + " AND ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())"
@@ -617,7 +614,7 @@ class PgRecords:
         expired lease that nobody has taken over still matches: its request may finish, as long as no other request
         has started on the record."""
         with self._session.guarded():
-            scope, params = _scope_filter(self._admission)
+            scope, params = _own_scope_filter(self._admission)
             query = sql.SQL(
                 "UPDATE raw_records SET {assignments} WHERE record_id = %(record_id)s AND {scope}"
                 + " AND ingest_status = 'collected' AND next_retry_at = %(until)s RETURNING {columns}"

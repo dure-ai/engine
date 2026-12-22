@@ -12,7 +12,7 @@ from types import MappingProxyType
 
 from dure_mem.domain.models import CallerPrincipal, InternalCapability, ScopeRef, ScopeType
 from dure_mem.domain.principals import ORG_WIDE_OWNER
-from dure_mem.domain.tokens import Role, Scope
+from dure_mem.domain.tokens import Scope
 
 
 def can_see_scope(caller: CallerPrincipal, scope: ScopeRef, *, admin_review: bool = False) -> bool:
@@ -106,6 +106,6 @@ def own_scope(caller: CallerPrincipal, scope_type: ScopeType) -> ScopeRef:
             return ScopeRef(caller.org_id, "org", ORG_WIDE_OWNER)
 
 
-def role_may_write(role: Role, scope_type: ScopeType) -> bool:
-    """Whether a principal with this role may write to their own scope of this type. Only an admin writes org."""
-    return scope_type != "org" or role == "admin"
+def may_write(caller: CallerPrincipal, scope_type: ScopeType) -> bool:
+    """Whether caller's role lets them write to their own scope of this type. Only an admin writes org."""
+    return scope_type != "org" or caller.is_admin

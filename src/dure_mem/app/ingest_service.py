@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Literal, TypeIs, get_args
 
-from dure_mem.domain.access import WRITE_SCOPE, own_scope, role_may_write
+from dure_mem.domain.access import WRITE_SCOPE, may_write, own_scope
 from dure_mem.domain.gates import conditions_quoted, quote_span
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef, ScopeType
 from dure_mem.domain.text_norm import content_hmac, fold_whitespace, nfc, quote_norm_hmac
@@ -312,7 +312,7 @@ class IngestService:
         if WRITE_SCOPE[kind] not in caller.scopes:
             self._audit.record_entry_rejection(caller, TOOL, "rejected_scope", "INSUFFICIENT_SCOPE")
             raise DureError("INSUFFICIENT_SCOPE", f"writing to the {kind} scope needs {WRITE_SCOPE[kind]}")
-        if not role_may_write(caller.role, kind):
+        if not may_write(caller, kind):
             self._audit.record_entry_rejection(caller, TOOL, "rejected_role", "PERMISSION_DENIED")
             raise DureError("PERMISSION_DENIED", f"the {caller.role} role may not write to the {kind} scope")
         return own_scope(caller, kind)

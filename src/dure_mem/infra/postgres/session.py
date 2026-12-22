@@ -102,17 +102,19 @@ class Session:
             self._failure = failure
 
     def rows[R](self, query: Query, params: Mapping[str, object], row_type: type[R]) -> list[R]:
-        """Run one statement and return its rows as row_type values, built by column name: a column row_type does not
-        take fails here, guarded like a repository call. No statement starts after the deadline, so a block of short
-        statements cannot hold its locks without limit."""
+        """Run one statement that returns rows, and return them as row_type values, built by column name: a column
+        row_type does not take fails here, guarded like a repository call. A statement that returns no rows fails too;
+        use run for those. No statement starts after the deadline, so a block of short statements cannot hold its locks
+        without limit."""
         with self.guarded(), self._statement().cursor(row_factory=class_row(row_type)) as cur:
             _ = cur.execute(query, params)
             return cur.fetchall()
 
-    def run(self, query: Query, params: Mapping[str, object]) -> None:
-        """Run one statement whose rows, if any, are not read; guarded and bounded like rows."""
+    def run(self, query: Query, params: Mapping[str, object]) -> int:
+        """Run one statement whose rows, if any, are not read, and return how many rows it touched; guarded and bounded
+        like rows."""
         with self.guarded():
-            _ = self._statement().execute(query, params)
+            return self._statement().execute(query, params).rowcount
 
     def _statement(self) -> Connection:
         """The connection for the next statement, once the deadline allows one more."""
