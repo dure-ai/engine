@@ -861,7 +861,7 @@ def test_a_failing_ledger_keeps_a_paid_answer_and_logs_the_row_without_the_hmac(
     (record,) = [r for r in caplog.records if r.levelno == logging.ERROR]
     logged = logging.Formatter().format(record)  # what a handler writes, traceback included
     assert logged.startswith("LLM ledger write failed: LedgerRow(scope=ScopeRef(org_id='org-1'")
-    assert "prompt_hmac=b''" in logged
+    assert "prompt_hmac" not in logged
     assert logged.endswith("(ConnectionError)")
     assert "keyed-hash" not in logged
 

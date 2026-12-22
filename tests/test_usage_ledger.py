@@ -2,6 +2,7 @@
 finished although the request is cancelled meanwhile."""
 
 import json
+import logging
 import math
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import fields, is_dataclass, replace
@@ -19,7 +20,7 @@ from psycopg.rows import dict_row
 from dure_mem.config import LlmSettings, PoolSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import hmac_sha256
-from dure_mem.errors import StoreError, StoreUnavailableError
+from dure_mem.errors import LockTimeoutError, StoreError, StoreUnavailableError
 from dure_mem.infra.postgres import usage_ledger
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool
 from dure_mem.infra.postgres.usage_ledger import COLUMNS, ledger_params, pg_ledger_sink
@@ -192,8 +193,12 @@ async def test_a_cost_that_is_not_finite_is_refused_and_not_written(
     assert stored(fresh_db) == []
 
 
-async def test_a_row_whose_record_is_gone_is_kept_without_it(pool: AsyncPool, fresh_db: DbUnderTest) -> None:
-    """The record was deleted while the paid call ran: the cost row outlives it, as ON DELETE SET NULL means."""
+async def test_a_row_whose_record_is_gone_is_kept_without_it(
+    pool: AsyncPool, fresh_db: DbUnderTest, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The record was deleted while the paid call ran: the cost row outlives it, as ON DELETE SET NULL means, and a
+    warning says which call lost its record."""
+    caplog.set_level(logging.WARNING, logger="dure_mem.infra.postgres.usage_ledger")
     record_id = raw_record(fresh_db)
     delete_record(fresh_db, record_id)
 
@@ -202,6 +207,31 @@ async def test_a_row_whose_record_is_gone_is_kept_without_it(pool: AsyncPool, fr
     (row,) = stored(fresh_db)
     assert row["record_id"] is None
     assert row["input_tokens"] == 1000
+    [record] = caplog.records
+    assert record.getMessage() == (
+        f"ledger row written without its record: record_id={record_id} model=solar-mini-4-5-261203 purpose=judge"
+        " (ForeignKeyViolation, sqlstate 23503)"
+    )
+    assert HMAC_START not in record.getMessage()
+
+
+async def test_a_row_with_no_record_that_waits_out_lock_timeout_is_not_inserted_again(
+    pool: AsyncPool, fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a row that names a record has something to drop: one with none fails as the lock timeout it is."""
+    inserts: list[str] = []
+    execute = psycopg.AsyncConnection.execute
+
+    async def counting(self: psycopg.AsyncConnection[object], query: object, *args: object, **kwargs: object) -> object:
+        if "INSERT INTO" in str(query):
+            inserts.append(str(query))
+        return await execute(self, query, *args, **kwargs)  # pyright: ignore[reportCallIssue, reportArgumentType, reportUnknownVariableType]
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "execute", counting)
+    with table_locked(fresh_db, "llm_usage_ledger"), pytest.raises(LockTimeoutError):
+        await pg_ledger_sink(pool, TEST_SETTINGS)(ROW)
+
+    assert len(inserts) == 1
 
 
 async def write_while(db: DbUnderTest, sink: LedgerSink, row: LedgerRow, *, hold_s: float, commit: bool) -> None:

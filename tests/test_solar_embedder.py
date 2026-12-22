@@ -628,7 +628,7 @@ def test_a_failing_ledger_keeps_the_vectors_and_logs_the_row_without_the_hmac(ca
     (record,) = [r for r in caplog.records if r.levelno == logging.ERROR]
     logged = record.getMessage()
     assert logged.startswith("Embedding ledger write failed: LedgerRow(scope=ScopeRef(org_id='org-1'")
-    assert "prompt_hmac=b''" in logged
+    assert "prompt_hmac" not in logged
     assert logged.endswith("(ConnectionError)")
 
 

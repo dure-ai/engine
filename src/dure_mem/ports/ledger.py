@@ -2,7 +2,7 @@
 measurement of what the calls cost, not billing."""
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from dure_mem.domain.models import ScopeRef
@@ -30,7 +30,8 @@ class LedgerRow:
     """One llm_usage_ledger row: the scope the call was made for, its token counts and its cost. call_id and
     created_at are filled by Postgres.
 
-    The prompt itself is never stored, only its keyed hash, so the row can outlive the deleted source.
+    The prompt itself is never stored, only its keyed hash, so the row can outlive the deleted source. The hash stays
+    out of the row's repr, and so out of a log line that prints the row.
     """
 
     scope: ScopeRef
@@ -40,11 +41,12 @@ class LedgerRow:
     usage: TokenUsage
     estimated_usd: float
     price_table_id: str
-    prompt_hmac: bytes
+    prompt_hmac: bytes = field(repr=False)
 
 
-# Stores one row. A model adapter awaits it once per paid call, after the call. The implementation finishes the row
-# even when the request is cancelled meanwhile, within a bound of its own, so the adapter does not shield it again.
+# Stores one row. A model adapter is to await it once per paid call, after the call (the sync Upstage clients take
+# SyncLedgerSink until #119). The implementation finishes the row even when the request is cancelled meanwhile,
+# within a bound of its own, so the adapter does not shield it again.
 LedgerSink = Callable[[LedgerRow], Awaitable[None]]
 
 # Temporary: the sink of the sync Upstage clients, which call it in a worker thread. Removed by #119, which makes

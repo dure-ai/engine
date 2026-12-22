@@ -6,6 +6,7 @@ open and no caller in hand; the row names its own org and scope, which the adapt
 made for. It inserts and reads nothing back, so there is no scope filter to apply.
 """
 
+import logging
 import math
 from collections.abc import Mapping
 from functools import partial
@@ -18,6 +19,8 @@ from dure_mem.errors import StoreError
 from dure_mem.infra.postgres.pool import AsyncPool
 from dure_mem.infra.postgres.session import finish_shielded, pooled, write_bound_s
 from dure_mem.ports.ledger import LedgerRow, LedgerSink
+
+logger = logging.getLogger(__name__)
 
 # The columns the sink fills, written once: the INSERT is built from them, and _params must give each one.
 COLUMNS = (
@@ -73,9 +76,10 @@ def pg_ledger_sink(pool: AsyncPool, settings: PoolSettings) -> LedgerSink:
     numeric column, and the CHECK that the cost is not negative passes it. A database failure leaves as a
     StoreError that does not repeat the row. A failed write is not retried: a connection lost during the commit may
     have committed it, and a second insert would count the call twice. The one exception is a row whose raw record
-    is gone or being deleted: the INSERT itself refuses it, before anything can commit, and it is written once more
-    without the record, as ON DELETE SET NULL would have left it. A lock wait that times out is treated the same
-    way, so a row can lose its record_id although the record stays; its cost is kept either way.
+    is gone or being deleted: the INSERT itself refuses it on the record's foreign key, before anything can commit,
+    and it is written once more without the record, as ON DELETE SET NULL would have left it, with a warning naming
+    the record. A lock wait that times out is treated the same way, as the lock cannot be told apart, so a row can
+    lose its record_id although the record stays; its cost is kept either way.
     """
 
     bound_s = write_bound_s(settings, lock_waits=2)
@@ -85,32 +89,58 @@ def pg_ledger_sink(pool: AsyncPool, settings: PoolSettings) -> LedgerSink:
         # adapter's guard around the sink, and the answer the caller already paid for would be lost.
         if not math.isfinite(row.estimated_usd):
             raise ValueError(f"estimated_usd must be finite, got {row.estimated_usd!r}")
-        failure: StoreError | None = None
         try:
-            await finish_shielded(partial(_insert, pool, ledger_params(row)), bound_s=bound_s, what="the ledger row")
+            await finish_shielded(partial(_insert, pool, row), bound_s=bound_s, what="the ledger row")
         except StoreError as e:
-            failure = e
-        if failure is not None:
-            # The driver's message can repeat the row, HMAC included. The error is raised after the handler with its
-            # chain cut, so a handler that walks the chain, such as an error reporter, finds no driver error.
-            failure.__cause__ = failure.__context__ = None
-            raise failure
+            # The driver's message can repeat the row, HMAC included, so no driver error stays in the chain for a
+            # handler that walks it, such as an error reporter. The traceback's frames still hold the row as a local:
+            # a reporter that records frame locals would see it.
+            e.__cause__ = e.__context__ = None
+            raise
 
     return write
 
 
-async def _insert(pool: AsyncPool, params: Mapping[str, object]) -> None:
+# The foreign key from a ledger row to its raw record, the only refusal that the insert without the record answers.
+_RECORD_FKEY = "llm_usage_ledger_record_id_fkey"
+
+
+async def _insert(pool: AsyncPool, row: LedgerRow) -> None:
     # pooled turns a driver error into a StoreError whose message keeps only its class and sqlstate.
+    params = ledger_params(row)
     async with pooled(pool, "write") as conn:
         try:
             async with conn.transaction():
                 _ = await conn.execute(_INSERT, params)
-        except psycopg.errors.ForeignKeyViolation, psycopg.errors.LockNotAvailable:
-            # The raw record was deleted while the call ran (23503), or a delete of it still holds its row lock
-            # (55P03 after lock_timeout). 55P03 does not prove the record is gone: that delete may still roll back,
-            # and a table lock, such as a migration's on raw_records, gives it too. Neither error can come from
-            # the commit, so nothing was written: the row goes in without its record.
-            if params["record_id"] is None:
+        except (psycopg.errors.ForeignKeyViolation, psycopg.errors.LockNotAvailable) as e:
+            if not _record_may_be_gone(e, row):
                 raise
+            _log_without_record(row, e)
             async with conn.transaction():
                 _ = await conn.execute(_INSERT, {**params, "record_id": None})
+
+
+def _record_may_be_gone(error: psycopg.Error, row: LedgerRow) -> bool:
+    """Whether the insert refused row because its raw record is gone or being deleted, so it may go in without it.
+
+    23503 on the record's foreign key: the record was deleted while the call ran. 55P03 after lock_timeout: a delete
+    of it may still hold its row lock. 55P03 does not name the lock, so it may also be another table's lock, such as
+    a migration's on raw_records; a lock on llm_usage_ledger itself refuses the second insert too. Neither error can
+    come from the commit, so nothing was written. A row with no record has nothing to drop."""
+    if row.record_id is None:
+        return False
+    if isinstance(error, psycopg.errors.ForeignKeyViolation):
+        return error.diag.constraint_name == _RECORD_FKEY
+    return True
+
+
+def _log_without_record(row: LedgerRow, error: psycopg.Error) -> None:
+    # The cost is kept; the link to the record is not, so say which call lost it. Never the HMAC.
+    logger.warning(
+        "ledger row written without its record: record_id=%s model=%s purpose=%s (%s, sqlstate %s)",
+        row.record_id,
+        row.model,
+        row.purpose,
+        type(error).__name__,
+        error.sqlstate,
+    )
