@@ -10,7 +10,7 @@ import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import NoReturn, TypeIs, override
+from typing import TypeIs, override
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
@@ -30,8 +30,8 @@ from dure_mem.adapters.mcp.auth import caller_of
 from dure_mem.adapters.mcp.call_writes import CallWrites, tool_call
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import Scope
-from dure_mem.errors import STORE_FAILURE_MESSAGES, DureError, ErrorCode, StoreError, store_failure_code
-from dure_mem.ports.audit import AuditPort, EntryRejection
+from dure_mem.errors import STORE_FAILURE_MESSAGES, DureError, StoreError, store_failure_code
+from dure_mem.ports.audit import ROLE_REFUSAL, SCOPE_REFUSAL, AuditPort, EntryRefusal
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +46,14 @@ class EntryRule:
 
     any_of: frozenset[Scope]
     admin_only: bool = False
+
+    def refusal(self, caller: CallerPrincipal) -> EntryRefusal | None:
+        """Why caller may not make this call, or None when they may. A missing scope is reported before the role."""
+        if not (self.any_of & caller.scopes):
+            return SCOPE_REFUSAL
+        if self.admin_only and not caller.is_admin:
+            return ROLE_REFUSAL
+        return None
 
 
 READ = EntryRule(frozenset({"memory:read"}))
@@ -70,14 +78,6 @@ TOOL_RULES: Mapping[str, EntryRule] = MappingProxyType(
 # Rows that depend on the action argument. Only an exact match selects one; any other value, a missing action
 # or one of another type gets the tool's own row, which is the stricter one.
 ACTION_RULES: Mapping[tuple[str, str], EntryRule] = MappingProxyType({("memory_delete", "request_delete"): WRITE})
-
-REJECTIONS: Mapping[EntryRejection, tuple[ErrorCode, str]] = MappingProxyType(
-    {
-        "rejected_scope": ("INSUFFICIENT_SCOPE", "the token does not carry the scope this tool needs"),
-        "rejected_role": ("PERMISSION_DENIED", "this tool needs the admin role"),
-    }
-)
-
 
 def _is_http_request(value: object) -> TypeIs[Request]:
     # isinstance alone narrows to Request[Unknown]: the SDK types the request as Any, and Request is generic.
@@ -179,15 +179,10 @@ class DureMCPServer(MCPServer):
         action = arguments.get("action")
         if isinstance(action, str):
             rule = ACTION_RULES.get((tool.name, action), rule)
-        if not (rule.any_of & caller.scopes):
-            await self._reject(caller, tool.name, "rejected_scope")
-        if rule.admin_only and not caller.is_admin:
-            await self._reject(caller, tool.name, "rejected_role")
-
-    async def _reject(self, caller: CallerPrincipal, tool: str, result: EntryRejection) -> NoReturn:
-        code, message = REJECTIONS[result]
-        await self._audit.record_entry_rejection(caller, tool, result, code)
-        raise DureError(code, message)
+        refusal = rule.refusal(caller)
+        if refusal is not None:
+            await self._audit(caller, tool.name, refusal)
+            raise refusal.error()
 
 
 def _tool_error(tool: str, failure: BaseException | None, writes: CallWrites) -> DureError | None:

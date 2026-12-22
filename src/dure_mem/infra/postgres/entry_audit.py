@@ -2,17 +2,20 @@
 as the refused caller, so the row stays although the call itself changes nothing."""
 
 from dure_mem.domain.models import CallerPrincipal
-from dure_mem.errors import ErrorCode
+from dure_mem.infra.postgres.session import finish_shielded
 from dure_mem.infra.postgres.uow import PgStore
-from dure_mem.ports.audit import EntryRejection
+from dure_mem.ports.audit import AuditPort, EntryRefusal
 
 
-class PgEntryAudit:
-    def __init__(self, store: PgStore) -> None:
-        self._store: PgStore = store
+def pg_entry_audit(store: PgStore) -> AuditPort:
+    """An AuditPort that writes each row through store, shielded with its own bound (session.finish_shielded): the
+    refusal has happened, so a request cancelled while its row is written still leaves the row."""
 
-    async def record_entry_rejection(
-        self, caller: CallerPrincipal, tool: str, result: EntryRejection, error_code: ErrorCode
-    ) -> None:
-        async with self._store.write_tx(caller) as uow:
-            await uow.audit.add_entry_rejection(tool, result, error_code)
+    async def record(caller: CallerPrincipal, tool: str, refusal: EntryRefusal) -> None:
+        async def write() -> None:
+            async with store.write_tx(caller) as uow:
+                await uow.audit.add_entry_rejection(tool, refusal)
+
+        await finish_shielded(write, what="the entry audit row")
+
+    return record

@@ -24,7 +24,7 @@ from dure_mem.domain.gates import conditions_quoted, quote_span
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef, ScopeType
 from dure_mem.domain.text_norm import content_hmac, fold_whitespace, nfc, quote_norm_hmac
 from dure_mem.errors import DureError, LlmUnavailableError
-from dure_mem.ports.audit import AuditPort
+from dure_mem.ports.audit import ROLE_REFUSAL, SCOPE_REFUSAL, AuditPort
 from dure_mem.ports.llm import Condition, ExtractedClaimDraft, LlmPort, Verdict
 from dure_mem.ports.store import Lease, LiveRecord, NewRecord, StorePort
 
@@ -354,12 +354,13 @@ class IngestService:
         if not _is_scope_type(scope_type):
             raise DureError("INVALID_ARGUMENT", f"scope must be one of {get_args(ScopeType)}", field="scope")
         kind = scope_type
+        # The audit row records the refusal kind; the caller gets the same code with a message naming the scope.
         if WRITE_SCOPE[kind] not in caller.scopes:
-            await self._audit.record_entry_rejection(caller, TOOL, "rejected_scope", "INSUFFICIENT_SCOPE")
-            raise DureError("INSUFFICIENT_SCOPE", f"writing to the {kind} scope needs {WRITE_SCOPE[kind]}")
+            await self._audit(caller, TOOL, SCOPE_REFUSAL)
+            raise DureError(SCOPE_REFUSAL.error_code, f"writing to the {kind} scope needs {WRITE_SCOPE[kind]}")
         if not may_write(caller, kind):
-            await self._audit.record_entry_rejection(caller, TOOL, "rejected_role", "PERMISSION_DENIED")
-            raise DureError("PERMISSION_DENIED", f"the {caller.role} role may not write to the {kind} scope")
+            await self._audit(caller, TOOL, ROLE_REFUSAL)
+            raise DureError(ROLE_REFUSAL.error_code, f"the {caller.role} role may not write to the {kind} scope")
         return own_scope(caller, kind)
 
     async def _gate(

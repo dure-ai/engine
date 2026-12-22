@@ -6,7 +6,8 @@ At the limit the caller gets 504 at once, and the work is cancelled where it can
   transaction it has open rolls back, and a commit already under way finishes first, so what it committed stays
   committed. memory_record ends the lease on a record it has stored before the cancel goes on, so the same text sent
   again takes the record over at once. A call into a sync library that the tool hands to a worker thread (the LLM
-  call, until #119) runs on in that thread.
+  call, until #119) runs on in that thread. A refused call's audit row is still written: that write is shielded, with
+  a bound of its own.
 - The bearer check runs inside the request on the event loop, so a slow token lookup is cancelled at the limit like a
   tool: its connection is rolled back, or closed, and given back to the pool before the 504 is sent, which the
   store's cleanup bound (session.SETTLE_S) keeps short.

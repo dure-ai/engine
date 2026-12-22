@@ -22,7 +22,6 @@ from dure_mem.domain.models import KnowledgeRevision, ScopeRef, ScopeType
 from dure_mem.domain.terms import doc_len
 from dure_mem.domain.vectors import vector_problem
 from dure_mem.errors import (
-    ErrorCode,
     IndexInputMissingError,
     IndexReason,
     LlmFailureReason,
@@ -31,7 +30,7 @@ from dure_mem.errors import (
     StoreError,
 )
 from dure_mem.infra.postgres.session import Query, Session
-from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRejection
+from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRefusal
 from dure_mem.ports.embedder import EMBEDDING_DIM, Vector
 from dure_mem.ports.store import (
     Lease,
@@ -180,7 +179,7 @@ class PgAuditLog:
     _session: Session
     _admission: Admission
 
-    async def add_entry_rejection(self, tool: str, result: EntryRejection, error_code: ErrorCode) -> None:
+    async def add_entry_rejection(self, tool: str, refusal: EntryRefusal) -> None:
         with self._session.guarded():
             caller = self._admission.caller
             params = {
@@ -190,8 +189,8 @@ class PgAuditLog:
                 "tool": tool,
                 "target_kind": ENTRY_TARGET_KIND,
                 "target_id": ENTRY_TARGET_ID,
-                "result": result,
-                "error_code": error_code,
+                "result": refusal.result,
+                "error_code": refusal.error_code,
             }
             await self._session.run(_AUDIT_INSERT, params)
 

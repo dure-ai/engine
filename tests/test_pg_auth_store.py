@@ -1,6 +1,6 @@
 """The Postgres token lookup and audit writer, with the app role: one statement finds a token and its principal,
 nothing is cached, a lookup gives its connection back however it ends, and a refused tool call leaves one committed
-audit row."""
+audit row, also when the request is cancelled while it is written."""
 
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -16,9 +16,11 @@ from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import IssuedToken
 from dure_mem.errors import StoreUnavailableError
-from dure_mem.infra.postgres.entry_audit import PgEntryAudit
+from dure_mem.infra.postgres import session
+from dure_mem.infra.postgres.entry_audit import pg_entry_audit
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool
 from dure_mem.infra.postgres.token_store import pg_token_lookup
+from dure_mem.ports.audit import SCOPE_REFUSAL, AuditPort
 from dure_mem.ports.tokens import TokenLookup, TokenMatch, TokenRecord
 from tests.db import DbUnderTest
 from tests.store_db import (
@@ -34,6 +36,9 @@ from tests.store_db import (
 
 CREATED = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 REVOKED = datetime(2026, 12, 2, 9, 0, tzinfo=UTC)
+BOB = CallerPrincipal("acme", "bob", "core", "member", "human", frozenset({"memory:read"}))
+# Long enough that a write waiting on a table lock waits until the test releases it.
+PATIENT = replace(TEST_SETTINGS, lock_timeout_s=3.0)
 
 
 def migrator(db: DbUnderTest, statement: LiteralString, *params: object) -> list[tuple[object, ...]]:
@@ -192,6 +197,17 @@ async def test_the_token_and_its_principal_are_read_in_one_statement(
     assert "principals" in reads[0]
 
 
+def audit_rows(db: DbUnderTest) -> list[tuple[object, ...]]:
+    return migrator(
+        db,
+        "SELECT org_id, actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code"
+        " FROM decision_audit_log",
+    )
+
+
+BOB_REFUSED = [("acme", "bob", "member", "memory_policy", "query", "-", "rejected_scope", "INSUFFICIENT_SCOPE")]
+
+
 @pytest.mark.anyio
 async def test_a_pool_that_has_no_free_connection_in_time_is_a_retryable_unavailable_store(db: DbUnderTest) -> None:
     plaintext = add_token(db, "tok-1")
@@ -231,10 +247,48 @@ async def test_a_cancelled_lookup_gives_its_connection_back_to_the_pool(db: DbUn
 async def test_a_refused_call_leaves_one_committed_audit_row(db: DbUnderTest) -> None:
     bob = CallerPrincipal("acme", "bob", "core", "member", "human", frozenset({"memory:read"}))
     async with open_store(db.app_url) as (store, _):
-        await PgEntryAudit(store).record_entry_rejection(bob, "memory_policy", "rejected_scope", "INSUFFICIENT_SCOPE")
-    rows = migrator(
-        db,
-        "SELECT org_id, actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code"
-        " FROM decision_audit_log",
-    )
-    assert rows == [("acme", "bob", "member", "memory_policy", "query", "-", "rejected_scope", "INSUFFICIENT_SCOPE")]
+        audit: AuditPort = pg_entry_audit(store)
+        await audit(bob, "memory_policy", SCOPE_REFUSAL)
+    assert audit_rows(db) == BOB_REFUSED
+
+
+@pytest.mark.anyio
+async def test_a_cancel_while_the_audit_row_is_written_still_leaves_the_row(db: DbUnderTest) -> None:
+    """The request is cancelled while its audit row waits on a lock: the row is still written, and the cancel
+    reaches the request once it is."""
+    reached: list[str] = []
+    async with open_store(db.app_url, PATIENT) as (store, _):
+        audit = pg_entry_audit(store)
+        with table_locked(db, "decision_audit_log") as holder, anyio.CancelScope() as scope:
+
+            async def refused_call() -> None:
+                await audit(BOB, "memory_policy", SCOPE_REFUSAL)
+                reached.append("written")
+                await anyio.sleep(5)
+                reached.append("not cancelled")
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(refused_call)
+                await wait_for(lambda: app_backends_waiting_on_a_lock(db) == 1)
+                scope.cancel()
+                with anyio.CancelScope(shield=True):
+                    await anyio.sleep(0.1)  # the cancel has reached the waiting write
+                    holder.rollback()
+    assert scope.cancelled_caught
+    assert reached == ["written"]
+    assert audit_rows(db) == BOB_REFUSED
+
+
+@pytest.mark.anyio
+async def test_an_audit_row_that_runs_past_its_bound_fails_and_gives_its_connection_back(
+    db: DbUnderTest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session, "WRITE_S", 0.3)
+    async with open_store(db.app_url, replace(ONE_CONNECTION, lock_timeout_s=3.0)) as (store, _):
+        audit = pg_entry_audit(store)
+        with table_locked(db, "decision_audit_log"), pytest.raises(StoreUnavailableError) as caught:
+            await audit(BOB, "memory_policy", SCOPE_REFUSAL)
+        await audit(BOB, "memory_policy", SCOPE_REFUSAL)  # the one connection is back in the pool
+    assert caught.value.retryable is False
+    assert str(caught.value) == "the entry audit row did not finish within 0.3 s"
+    assert audit_rows(db) == BOB_REFUSED

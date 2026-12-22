@@ -34,7 +34,7 @@ from dure_mem.adapters.mcp.server import create_app
 from dure_mem.config import ServerSettings
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.principals import PrincipalRecord
-from dure_mem.domain.tokens import ALL_SCOPES, Scope
+from dure_mem.domain.tokens import ALL_SCOPES, Role, Scope
 from dure_mem.errors import (
     ConnectionLostError,
     DureError,
@@ -43,7 +43,7 @@ from dure_mem.errors import (
     StoreError,
     StoreUnavailableError,
 )
-from dure_mem.ports.audit import AuditPort, EntryRejection
+from dure_mem.ports.audit import AuditPort, EntryRefusal, EntryRejection
 from tests.auth_world import NOW, AuditRow, MemoryAudit, World
 from tests.db import SQL_DIR
 from tests.mcp_http_client import INITIALIZE, post, rpc
@@ -292,6 +292,26 @@ def test_a_store_failure_in_a_tool_gets_a_retryable_code_only_when_it_may_be_sen
         assert (envelope(result)["error_code"], envelope(result)["retryable"]) == (code, True)
 
 
+ADMIN_ONLY = EntryRule(frozenset({"memory:policy"}), admin_only=True)
+
+
+@pytest.mark.parametrize(
+    ("role", "scopes", "refusal"),
+    [
+        ("reviewer", frozenset({"memory:read"}), EntryRefusal("rejected_scope", "INSUFFICIENT_SCOPE", "the token does not carry the scope this tool needs")),
+        ("reviewer", frozenset({"memory:policy"}), EntryRefusal("rejected_role", "PERMISSION_DENIED", "this tool needs the admin role")),
+        ("admin", frozenset({"memory:read"}), EntryRefusal("rejected_scope", "INSUFFICIENT_SCOPE", "the token does not carry the scope this tool needs")),
+        ("admin", frozenset({"memory:policy"}), None),
+    ],
+    ids=["no-scope", "scope-without-role", "role-without-scope", "both"],
+)
+def test_an_entry_rule_decides_its_own_refusal(
+    role: Role, scopes: frozenset[Scope], refusal: EntryRefusal | None
+) -> None:
+    caller = CallerPrincipal("org-1", "alice", "team-a", role, "human", scopes)
+    assert ADMIN_ONLY.refusal(caller) == refusal
+
+
 def context_for(caller: CallerPrincipal) -> Context:
     """A tool context whose HTTP request carries caller, as the bearer middleware would leave it."""
     request = Request({"type": "http", "state": {"caller": caller}})
@@ -434,7 +454,7 @@ def test_an_mcp_app_with_middleware_of_its_own_is_refused(
 
 
 class SlowAudit(MemoryAudit):
-    """Waits in record_entry_rejection until released, like a database write that hangs."""
+    """Waits in its write until released, like a database write that hangs."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -442,15 +462,13 @@ class SlowAudit(MemoryAudit):
         self.release: threading.Event = threading.Event()
 
     @override
-    async def record_entry_rejection(
-        self, caller: CallerPrincipal, tool: str, result: EntryRejection, error_code: ErrorCode
-    ) -> None:
+    async def __call__(self, caller: CallerPrincipal, tool: str, refusal: EntryRefusal) -> None:
         self.entered.set()
         # Polled, so the wait yields to the event loop as an awaited database write does.
         with anyio.fail_after(3):
             while not self.release.is_set():
                 await anyio.sleep(0.01)
-        await super().record_entry_rejection(caller, tool, result, error_code)
+        await super().__call__(caller, tool, refusal)
 
 
 def test_a_slow_audit_write_does_not_hold_up_other_requests(world: World) -> None:
@@ -486,15 +504,12 @@ def test_every_entry_rejection_is_an_audit_log_result() -> None:
     assert set(get_args(EntryRejection)) <= sql_check_values("result")
 
 
-class FailingAudit:
-    async def record_entry_rejection(
-        self, caller: CallerPrincipal, tool: str, result: EntryRejection, error_code: ErrorCode
-    ) -> None:
-        raise RuntimeError('connection to server at "db.internal" (10.0.0.7) failed')
+async def failing_audit(caller: CallerPrincipal, tool: str, refusal: EntryRefusal) -> None:
+    raise RuntimeError('connection to server at "db.internal" (10.0.0.7) failed')
 
 
 def test_a_failing_audit_store_keeps_its_text_on_the_server(world: World) -> None:
-    with TestClient(create_app(world.verifier, build_mcp(FailingAudit())), base_url="http://127.0.0.1:8000") as c:
+    with TestClient(create_app(world.verifier, build_mcp(failing_audit)), base_url="http://127.0.0.1:8000") as c:
         result = call(c, world.issue(scopes=frozenset({"memory:read"})), "memory_policy", {})
     assert result["isError"] is True
     assert json_object(json_list(result["content"])[0])["text"] == "Error executing tool memory_policy"

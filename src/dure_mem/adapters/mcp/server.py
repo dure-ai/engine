@@ -24,7 +24,7 @@ from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.time_limit import RequestTimeLimitMiddleware
 from dure_mem.config import APP_URL_ENV, DbSettings, PoolSettings, ServerSettings
 from dure_mem.errors import DbConnectError, DbRoleError
-from dure_mem.infra.postgres.entry_audit import PgEntryAudit
+from dure_mem.infra.postgres.entry_audit import pg_entry_audit
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool, open_pool
 from dure_mem.infra.postgres.role_check import verify_pool_role
 from dure_mem.infra.postgres.sync_pool import open_sync_pool  # noqa: TID251 - Temporary: see main. Removed by #122.
@@ -203,9 +203,9 @@ async def _close_out_of_reach_of_ctrl_c(pool: AsyncPool) -> None:
 
 
 def build_app(pool: AsyncPool, pool_settings: PoolSettings, settings: ServerSettings) -> FastAPI:
-    """The app on the Postgres store, the token lookup and the audit log, all on pool."""
+    """The app on the Postgres store, the token lookup and the entry audit, all on pool."""
     # The store reports each committed write to the entry, which then does not invite the caller to resend.
     store = PgStore(
         pool, transaction_timeout_s=pool_settings.transaction_timeout_s, write_committed=note_write_committed
     )
-    return create_app(TokenVerifier(pg_token_lookup(pool)), DureMCPServer(PgEntryAudit(store)), settings)
+    return create_app(TokenVerifier(pg_token_lookup(pool)), DureMCPServer(pg_entry_audit(store)), settings)
