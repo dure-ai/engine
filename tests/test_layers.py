@@ -28,6 +28,8 @@ ALLOWED: Mapping[str, frozenset[str]] = {
 # The entry points wire infra into the rest, so they may import every layer.
 ENTRY_POINTS = frozenset({f"{PACKAGE}.adapters.mcp.server", f"{PACKAGE}.adapters.cli"})
 NO_THIRD_PARTY = frozenset({"domain", "ports", "app"})
+# The third-party packages such a layer may import all the same.
+THIRD_PARTY_EXCEPTIONS: Mapping[str, frozenset[str]] = {"app": frozenset({"anyio"})}
 
 
 def _module_name(root: Path, path: Path) -> str:
@@ -74,8 +76,10 @@ def layer_violations(root: Path) -> list[str]:
             where = f"{path.relative_to(root.parent)}:{line} imports {name}"
             top = name.split(".")[0]
             if top != PACKAGE:
-                if layer in NO_THIRD_PARTY and top not in sys.stdlib_module_names:
-                    violations.append(f"{where}: {layer} may import only the standard library outside {PACKAGE}")
+                allowed = THIRD_PARTY_EXCEPTIONS.get(layer, frozenset())
+                if layer in NO_THIRD_PARTY and top not in sys.stdlib_module_names and top not in allowed:
+                    also = "".join(f" and {name}" for name in sorted(allowed))
+                    violations.append(f"{where}: {layer} may import only the standard library{also} outside {PACKAGE}")
                 continue
             target = _layer_of(name)
             if target not in ALLOWED.get(layer, frozenset()):
@@ -100,7 +104,7 @@ def _plant(tmp_path: Path, files: Mapping[str, str]) -> Path:
 ALLOWED_IMPORTS = {
     "domain/ok.py": "from __future__ import annotations\nimport dataclasses\nfrom . import other\nfrom dure_mem import errors\n",
     "ports/ok.py": "from dure_mem.domain import d\nfrom dure_mem.errors import E\n",
-    "app/ok.py": "from dure_mem.ports import y\nfrom dure_mem.domain import z\n",
+    "app/ok.py": "import anyio\nfrom anyio import to_thread\nfrom dure_mem.ports import y\nfrom dure_mem.domain import z\n",
     "infra/ok.py": "import psycopg\nfrom dure_mem.config import redact_url\nfrom dure_mem.ports import p\n",
     "adapters/ok.py": "import starlette\nfrom dure_mem.app import a\n",
     "adapters/cli.py": "from dure_mem.infra.postgres import connection\nfrom dure_mem import config\n",
@@ -129,7 +133,17 @@ def test_allowed_imports_and_entry_points_pass(tmp_path: Path) -> None:
         (
             "app/x.py",
             "import httpx\n",
-            "dure_mem/app/x.py:1 imports httpx: app may import only the standard library outside dure_mem",
+            "dure_mem/app/x.py:1 imports httpx: app may import only the standard library and anyio outside dure_mem",
+        ),
+        (
+            "ports/x.py",
+            "import anyio\n",
+            "dure_mem/ports/x.py:1 imports anyio: ports may import only the standard library outside dure_mem",
+        ),
+        (
+            "domain/x.py",
+            "from anyio import to_thread\n",
+            "dure_mem/domain/x.py:1 imports anyio: domain may import only the standard library outside dure_mem",
         ),
         ("app/x.py", "from ..adapters import mcp\n", "dure_mem/app/x.py:1 imports dure_mem.adapters: app may not import adapters"),
         (
@@ -163,6 +177,8 @@ def test_allowed_imports_and_entry_points_pass(tmp_path: Path) -> None:
         "domain-ports",
         "ports-infra",
         "app-third-party",
+        "ports-anyio",
+        "domain-anyio",
         "app-adapters",
         "infra-adapters",
         "adapters-infra",
