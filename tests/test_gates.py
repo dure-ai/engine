@@ -1,8 +1,10 @@
-"""The quote gate: a candidate's quote and its condition quotes must be in the recorded text, character for character."""
+"""The gates that decide without an LLM: a candidate's quote and its condition quotes must be in the recorded text,
+character for character, and a claim that changes a revision must keep its numbers, dates, negations and exception
+markers."""
 
 import pytest
 
-from dure_mem.domain.gates import conditions_quoted, quote_span
+from dure_mem.domain.gates import conditions_quoted, quote_span, values_preserved
 
 TEXT = "회의 결과: 금요일에는 배포하지 않는다. 단, 장애 대응 핫픽스는 예외로 한다."
 
@@ -116,3 +118,144 @@ def test_the_opposite_quote_fails_as_a_quote() -> None:
 def test_one_string_in_place_of_the_quotes_is_refused(quotes: str) -> None:
     with pytest.raises(TypeError, match="not one string"):
         _ = conditions_quoted(PERMIT_TEXT, quotes)
+
+
+# The value-preservation gate
+
+
+def test_the_same_words_preserve_their_values() -> None:
+    assert values_preserved([TEXT], [TEXT]) is True
+
+
+def test_other_words_around_the_same_values_preserve_them() -> None:
+    assert values_preserved(["Deploys stop for 3 days"], ["We halt every deploy for 3 days"]) is True
+
+
+@pytest.mark.parametrize(
+    ("new", "target"),
+    [
+        ("배포는 5일간 멈춘다", "배포는 3일간 멈춘다"),
+        ("배포는 3일간 멈춘다", "배포는 멈춘다"),
+        ("3일 뒤, 다시 3일 뒤", "3일 뒤"),
+        ("the limit is 5.1 GB", "the limit is 1.5 GB"),
+        ("the limit is 1.5 GB", "the limit is 15 GB"),
+        ("배포는 ５일간 멈춘다", "배포는 ３일간 멈춘다"),
+    ],
+    ids=["other-number", "number-added", "number-repeated", "digits-swapped", "decimal-point", "fullwidth-digits"],
+)
+def test_a_changed_number_is_not_preserved(new: str, target: str) -> None:
+    assert values_preserved([new], [target]) is False
+
+
+@pytest.mark.parametrize(
+    ("new", "target"),
+    [
+        ("배포는 금요일에 멈춘다", "배포는 목요일에 멈춘다"),
+        ("Deploys stop on Fridays", "Deploys stop on Thursdays"),
+        ("내일 배포한다", "오늘 배포한다"),
+        ("모레 배포한다", "어제 배포했다"),
+        ("이번 주에 배포한다", "다음 주에 배포한다"),
+        ("지난 달에 배포했다", "지난 주에 배포했다"),
+        ("It ships tomorrow", "It ships today"),
+        ("It shipped yesterday", "It ships today"),
+        ("It ships last week", "It ships next week"),
+        ("It ships next month", "It ships next week"),
+    ],
+    ids=[
+        "weekday-ko",
+        "weekday-en",
+        "tomorrow-ko",
+        "day-after-ko",
+        "this-week-ko",
+        "last-month-ko",
+        "tomorrow-en",
+        "yesterday-en",
+        "last-week-en",
+        "next-month-en",
+    ],
+)
+def test_a_changed_date_is_not_preserved(new: str, target: str) -> None:
+    assert values_preserved([new], [target]) is False
+
+
+@pytest.mark.parametrize(
+    ("new", "target"),
+    [
+        ("금요일에 배포하지 않는다", "금요일에 배포한다"),
+        ("안내 메일을 안 보낸다", "안내 메일을 보낸다"),
+        ("금요일에 배포 못 한다", "금요일에 배포한다"),
+        ("예비 서버가 없다", "예비 서버가 있다"),
+        ("금요일 배포 금지", "금요일 배포 허용"),
+        ("금요일 배포 불가", "금요일 배포 가능"),
+        ("Deploys do not run on Friday", "Deploys run on Friday"),
+        ("Deploys don't run on Friday", "Deploys run on Friday"),
+        ("Deploys don\u2019t run on Friday", "Deploys run on Friday"),
+        ("Deploys cannot run on Friday", "Deploys can run on Friday"),
+        ("No deploys run on Friday", "Deploys run on Friday"),
+        ("Deploys never run on Friday", "Deploys run on Friday"),
+    ],
+    ids=[
+        "ko-anh",
+        "ko-an-next-to-a-word-holding-it",
+        "ko-mot",
+        "ko-eop",
+        "ko-forbidden",
+        "ko-impossible",
+        "en-not",
+        "en-contraction",
+        "en-typographic-contraction",
+        "en-cannot",
+        "en-no",
+        "en-never",
+    ],
+)
+def test_a_changed_negation_is_not_preserved(new: str, target: str) -> None:
+    assert values_preserved([new], [target]) is False
+
+
+@pytest.mark.parametrize(
+    ("new", "target"),
+    [
+        ("배포를 멈춘다. 단, 핫픽스는 한다", "배포를 멈춘다. 핫픽스는 한다"),
+        ("배포를 멈춘다. 다만 핫픽스는 한다", "배포를 멈춘다. 핫픽스는 한다"),
+        ("핫픽스를 제외하고 배포를 멈춘다", "배포를 멈춘다"),
+        ("배포를 멈춘다. 핫픽스는 예외다", "배포를 멈춘다"),
+        ("장애가 난 경우 배포한다", "배포한다"),
+        ("Deploys stop, except hotfixes", "Deploys stop"),
+        ("Deploys stop unless a hotfix is due", "Deploys stop"),
+    ],
+    ids=["ko-dan", "ko-daman", "ko-excluding", "ko-exception", "ko-in-case", "en-except", "en-unless"],
+)
+def test_a_changed_exception_marker_is_not_preserved(new: str, target: str) -> None:
+    assert values_preserved([new], [target]) is False
+
+
+@pytest.mark.parametrize(
+    ("new", "target"),
+    [
+        ("deploys stop on thursday", "Deploys stop on THURSDAY"),
+        ("Deploys stop on Thursdays", "Deploys stop on Thursday"),
+        ("다음주에 배포한다", "다음 주에 배포한다"),
+        ("Deploys don't run", "Deploys do not run"),
+        (FRIDAY_DECOMPOSED + "에 멈춘다", FRIDAY_COMPOSED + "에 멈춘다"),
+    ],
+    ids=["case", "plural-weekday", "spacing-in-a-relative-date", "contraction-of-not", "decomposed-hangul"],
+)
+def test_another_spelling_of_the_same_value_preserves_it(new: str, target: str) -> None:
+    assert values_preserved([new], [target]) is True
+
+
+def test_the_values_of_every_part_count_together() -> None:
+    # A value that the claim states and the quote repeats is one value on each side, wherever each side puts it.
+    assert values_preserved(["배포를 멈춘다", "3일 동안"], ["3일 동안 배포를 멈춘다"]) is True
+
+
+def test_digits_in_two_parts_are_two_numbers() -> None:
+    assert values_preserved(["1", "5"], ["15"]) is False
+
+
+@pytest.mark.parametrize("side", ["new", "target"])
+def test_one_string_in_place_of_the_parts_is_refused(side: str) -> None:
+    parts = {"new": ["3일"], "target": ["3일"]} | {side: "3일"}
+    with pytest.raises(TypeError, match="not one string"):
+        _ = values_preserved(parts["new"], parts["target"])

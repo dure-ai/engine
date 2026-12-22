@@ -1,8 +1,11 @@
-"""Gates that decide without an LLM. A candidate either quotes the recorded text character for character or it does not.
+"""Gates that decide without an LLM. A candidate either quotes the recorded text character for character or it does not,
+and a claim that changes a revision either keeps the values the revision states or it does not.
 
 Standard library only.
 """
 
+import re
+from collections import Counter
 from collections.abc import Iterable
 
 from dure_mem.domain.text_norm import fold_whitespace, nfc
@@ -32,3 +35,50 @@ def conditions_quoted(text: str, condition_quotes: Iterable[str]) -> bool:
         # A str is an iterable of its characters, and single characters are nearly always somewhere in the text.
         raise TypeError("condition_quotes must be a collection of quotes, not one string")
     return all(quote_span(text, quote) is not None for quote in condition_quotes)
+
+
+# What the value-preservation gate counts, in text that is in NFC and case-folded. Each kind is found by its
+# characters, not by its meaning, so it finds too much: the "안" of "안내" counts as a negation. That is why
+# occurrences are counted and not only noted. Were a marker only present or absent, the "안" of "안내" would hide the
+# one that "안내 메일을 안 보낸다" adds.
+_VALUE_MARKS: tuple[re.Pattern[str], ...] = (
+    # Numbers. A point or comma between digits stays in the number, so 1.5 and 5.1 differ.
+    re.compile(r"\d+(?:[.,]\d+)*"),
+    # Dates: weekdays and relative days, weeks and months. Dates written in digits are numbers.
+    re.compile(
+        r"[월화수목금토일]요일|오늘|내일|모레|어제|(?:이번|다음|지난)\s*[주달]"
+        + r"|(?:mon|tues|wednes|thurs|fri|satur|sun)day|today|tomorrow|yesterday|(?:next|last)\s+(?:week|month)"
+    ),
+    # Negations. "not" is found inside a word too, which takes in "cannot"; "no" only as a word, since most English
+    # text holds the letters. A contraction is spelled with either apostrophe, U+0027 or U+2019.
+    re.compile(r"않|안|못|없|금지|불가|not|n['\u2019]t|\bno\b|never"),
+    # Exception markers.
+    re.compile(r"단|다만|제외|예외|경우|except|unless"),
+)
+_CONTRACTED_NOT = re.compile(r"n['\u2019]t")
+
+
+def values_preserved(new: Iterable[str], target: Iterable[str]) -> bool:
+    """Whether the texts of a new claim carry the same numbers, dates, negations and exception markers, each as many
+    times, as the texts of the revision it would change. new and target are each side's claim, quote and condition
+    quotes.
+
+    A claim that changes one of them changes what the knowledge says in the way that is easiest to miss, so it goes
+    to a person. The comparison errs to that side only: a difference in spelling that it cannot see through, such
+    as "1,000" for "1000", reads as a change.
+    """
+    return _value_marks(new) == _value_marks(target)
+
+
+def _value_marks(parts: Iterable[str]) -> tuple[Counter[str], ...]:
+    if isinstance(parts, str):
+        # A str is an iterable of its characters, and digits read one at a time are other numbers.
+        raise TypeError("the texts must be a collection of texts, not one string")
+    # A line break between the parts, so the end of one and the start of the next never read as one number.
+    text = "\n".join(nfc(part) for part in parts).casefold()
+    return tuple(Counter(_spelled_once(found) for found in marks.findall(text)) for marks in _VALUE_MARKS)
+
+
+def _spelled_once(mark: str) -> str:
+    """One spelling for a mark that has several: no spacing inside it, and "not" for its contraction."""
+    return _CONTRACTED_NOT.sub("not", "".join(mark.split()))
