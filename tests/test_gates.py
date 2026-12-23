@@ -184,8 +184,27 @@ def test_other_words_around_the_same_values_preserve_them() -> None:
         ("the limit is 5.1 GB", "the limit is 1.5 GB"),
         ("the limit is 1.5 GB", "the limit is 15 GB"),
         ("배포는 ５일간 멈춘다", "배포는 ３일간 멈춘다"),
+        ("배포는 2027-04-03에 한다", "배포는 2027-03-04에 한다"),
+        ("회의는 02:10에 한다", "회의는 10:02에 한다"),
+        ("위원의 4/3이 찬성했다", "위원의 3/4이 찬성했다"),
+        ("5-3일 걸린다", "3-5일 걸린다"),
+        ("보관 온도는 -5°C다", "보관 온도는 5°C다"),
+        ("보관 온도는 \u22125°C다", "보관 온도는 5°C다"),
     ],
-    ids=["other-number", "number-added", "number-repeated", "digits-swapped", "decimal-point", "fullwidth-digits"],
+    ids=[
+        "other-number",
+        "number-added",
+        "number-repeated",
+        "digits-swapped",
+        "decimal-point",
+        "fullwidth-digits",
+        "date-parts-swapped",
+        "time-parts-swapped",
+        "fraction-parts-swapped",
+        "range-ends-swapped",
+        "sign-added",
+        "minus-sign-added",
+    ],
 )
 def test_a_changed_number_is_not_preserved(new: str, target: str) -> None:
     assert values_preserved([new], [target]) is False
@@ -282,8 +301,20 @@ def test_a_changed_exception_marker_is_not_preserved(new: str, target: str) -> N
         ("다음주에 배포한다", "다음 주에 배포한다"),
         ("Deploys don't run", "Deploys do not run"),
         (FRIDAY_DECOMPOSED + "에 멈춘다", FRIDAY_COMPOSED + "에 멈춘다"),
+        ("보관 온도는 \u22125°C다", "보관 온도는 -5°C다"),
+        ("모델 X-5를 쓴다", "모델 X5를 쓴다"),
+        ("목록:\n- 5대를 둔다", "5대를 둔다"),
     ],
-    ids=["case", "plural-weekday", "spacing-in-a-relative-date", "contraction-of-not", "decomposed-hangul"],
+    ids=[
+        "case",
+        "plural-weekday",
+        "spacing-in-a-relative-date",
+        "contraction-of-not",
+        "decomposed-hangul",
+        "minus-sign-for-a-hyphen",
+        "hyphen-after-a-letter",
+        "hyphen-of-a-list-item",
+    ],
 )
 def test_another_spelling_of_the_same_value_preserves_it(new: str, target: str) -> None:
     assert values_preserved([new], [target]) is True

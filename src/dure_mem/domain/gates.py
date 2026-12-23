@@ -53,8 +53,10 @@ def same_quote(quote: str, other: str) -> bool:
 # occurrences are counted and not only noted. Were a marker only present or absent, the "안" of "안내" would hide the
 # one that "안내 메일을 안 보낸다" adds.
 _VALUE_MARKS: tuple[re.Pattern[str], ...] = (
-    # Numbers. A point or comma between digits stays in the number, so 1.5 and 5.1 differ.
-    re.compile(r"\d+(?:[.,]\d+)*"),
+    # Numbers. What is written between the digits (a point, a comma, a colon, a slash, a hyphen) stays in the number,
+    # and so does a minus sign before it: 1.5 is not 5.1, 2027-03-04 is not 2027-04-03, and -5 is not 5. A hyphen
+    # right after a letter or a digit joins two words and is no sign.
+    re.compile(r"(?:(?<!\w)[-\u2212])?\d+(?:[.,:/-]\d+)*"),
     # Dates: weekdays and relative days, weeks and months. Dates written in digits are numbers.
     re.compile(
         r"[월화수목금토일]요일|오늘|내일|모레|어제|(?:이번|다음|지난)\s*[주달]"
@@ -67,6 +69,7 @@ _VALUE_MARKS: tuple[re.Pattern[str], ...] = (
     re.compile(r"단|다만|제외|예외|경우|except|unless"),
 )
 _CONTRACTED_NOT = re.compile(r"n['\u2019]t")
+_MINUS_SIGN = "\u2212"
 
 
 def values_preserved(new: Iterable[str], target: Iterable[str]) -> bool:
@@ -76,7 +79,8 @@ def values_preserved(new: Iterable[str], target: Iterable[str]) -> bool:
 
     A claim that changes one of them changes what the knowledge says in the way that is easiest to miss, so it goes
     to a person. The comparison errs to that side only: a difference in spelling that it cannot see through, such
-    as "1,000" for "1000", reads as a change.
+    as "1,000" for "1000" or "2027/03/04" for "2027-03-04", reads as a change. The order of the values is not
+    compared, so "3 of 5" and "5 of 3" carry the same numbers.
     """
     return _value_marks(new) == _value_marks(target)
 
@@ -91,5 +95,6 @@ def _value_marks(parts: Iterable[str]) -> tuple[Counter[str], ...]:
 
 
 def _spelled_once(mark: str) -> str:
-    """One spelling for a mark that has several: no spacing inside it, and "not" for its contraction."""
-    return _CONTRACTED_NOT.sub("not", "".join(mark.split()))
+    """One spelling for a mark that has several: no spacing inside it, "not" for its contraction, and a hyphen for
+    the minus sign."""
+    return _CONTRACTED_NOT.sub("not", "".join(mark.split())).replace(_MINUS_SIGN, "-")
