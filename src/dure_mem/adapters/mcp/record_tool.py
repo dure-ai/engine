@@ -34,10 +34,10 @@ def add_record_tool(mcp: DureMCPServer, ingest: IngestService, propose: Propose)
         admitted = await ingest.record(caller, text, scope_type=scope, external_doc_id=external_doc_id)
         if isinstance(admitted, RecordOutcome):
             return admitted.to_json()
-        async with ingest.holding(caller, admitted.lease):
-            judged = await ingest.judge(caller, admitted)
-        if isinstance(judged, RecordOutcome):
-            return judged.to_json()
-        # Judging renewed the lease, so the hold that ends with a cancelled request is on the new one from here.
-        async with ingest.holding(caller, judged.lease):
+        # One hold for both steps: judging notes the lease it renews there, so a request cancelled while it judges,
+        # commits the renewal or proposes ends whichever lease the record holds.
+        async with ingest.holding(caller, admitted.lease) as hold:
+            judged = await ingest.judge(caller, admitted, hold)
+            if isinstance(judged, RecordOutcome):
+                return judged.to_json()
             return (await propose(caller, judged)).to_json()

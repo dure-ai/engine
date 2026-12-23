@@ -344,9 +344,9 @@ class IngestService:
                 return claimed
             return await self._extract_and_gate(caller, claimed, scope, stored, hold)
 
-    async def judge(self, caller: CallerPrincipal, admitted: Admitted) -> RecordOutcome | Judged:
+    async def judge(self, caller: CallerPrincipal, admitted: Admitted, hold: LeaseHold) -> RecordOutcome | Judged:
         """Judge admitted's candidates against the knowledge of its scope, and end the record where that alone
-        decides it.
+        decides it. Call it inside holding, with the LeaseHold that yields.
 
         Each candidate is compared with the NEIGHBOURS nearest active revisions of the record's own scope, at the
         release pinned here. A candidate the judge calls the same as a revision that quotes the same words joins
@@ -357,7 +357,9 @@ class IngestService:
         Every model call is made before anything is written. When one fails, the record waits in judging_pending
         and the answer is queued_for_judging: nothing is kept of a judging that did not end, and no candidate goes
         on with a guessed answer. Every write goes through the lease, so a request that another took the record
-        over from writes nothing.
+        over from writes nothing. The renewed lease is noted in hold before its COMMIT, so a cancel during that
+        COMMIT still ends it. A model call refused for too little time is not caught here: holding ends the lease
+        and answers NOT_ENOUGH_TIME.
         """
         scope, record_id = admitted.scope, admitted.record_id
         passages = [_passage(candidate.draft) for candidate in admitted.candidates]
@@ -371,7 +373,8 @@ class IngestService:
             ]
         except LlmUnavailableError as e:
             return await self._wait(caller, admitted.lease, e.reason)
-        return await self._attach_or_hand_on(caller, admitted, release_id, list(zip(judged, vectors, strict=True)))
+        pairs = list(zip(judged, vectors, strict=True))
+        return await self._attach_or_hand_on(caller, admitted, release_id, pairs, hold)
 
     async def _neighbours(
         self, caller: CallerPrincipal, scope: ScopeRef, queries: Sequence[Vector]
@@ -407,6 +410,7 @@ class IngestService:
         admitted: Admitted,
         release_id: int,
         judged: Sequence[tuple[JudgedCandidate, Vector]],
+        hold: LeaseHold,
     ) -> RecordOutcome | Judged:
         """One transaction: add the record to the sources of the revisions its candidates repeat, then end the
         record as attached, or renew its lease and cache the passage vector of each candidate left. judged pairs
@@ -426,6 +430,7 @@ class IngestService:
             renewed = await uow.records.renew(lease)
             if renewed is None:
                 return _taken_over(lease.record_id)
+            hold.note(renewed)
             for one, vector in left:
                 _ = await uow.embed_cache.put(
                     scope,

@@ -34,7 +34,7 @@ from tests.async_barrier import Barrier
 from tests.auth_world import MemoryAudit
 from tests.db import DbUnderTest
 from tests.solar_doubles import API_KEY, PROMPT_HMAC, Script, rig
-from tests.store_db import Seeded, caller, open_store
+from tests.store_db import Seeded, caller, open_store, slow_commits_of
 
 KEY = HmacKey("test-key-1", b"k" * 32)
 TEXT = "Deploys stop on Thursdays. Hotfixes are the exception."
@@ -1317,23 +1317,6 @@ async def test_a_cancel_right_after_the_claim_commits_still_ends_the_lease(
 
 # A cancel that arrives during the COMMIT of a write that sets the lease (the claim's, the renewal's): the reviewer's
 # case from #134, a deferred trigger slower than the cancel.
-
-
-def slow_commits_of(seeded: Seeded, event: Literal["INSERT", "UPDATE"], *, then_fail: bool = False) -> None:
-    """Make the COMMIT of a transaction that ran event on raw_records and set a lease take half a second, through a
-    deferred trigger that runs at COMMIT; with then_fail, the COMMIT then fails, so the transaction does not go
-    through. A write that ends a lease (next_retry_at = now()) is left alone, so the release itself is not slowed."""
-    end = "RAISE EXCEPTION 'refused at commit'" if then_fail else "RETURN NULL"
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        _ = conn.execute(
-            "CREATE FUNCTION slow_lease_commit() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS"
-            f" $$ BEGIN PERFORM pg_sleep(0.5); {end}; END $$"
-        )
-        _ = conn.execute(
-            f"CREATE CONSTRAINT TRIGGER slow_lease_commit AFTER {event} ON raw_records"
-            " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW"
-            " WHEN (NEW.next_retry_at > now() + interval '1 minute') EXECUTE FUNCTION slow_lease_commit()"
-        )
 
 
 async def cancel_during_the_commit_after(

@@ -6,6 +6,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
 from typing import Literal, override
 
+import anyio
 import psycopg
 import pytest
 
@@ -14,8 +15,9 @@ from dure_mem.domain.access import may_write, own_scope
 from dure_mem.domain.models import CallerPrincipal, HmacKey, InternalCapability, ScopeRef, ScopeType
 from dure_mem.domain.text_norm import embed_text_hmac
 from dure_mem.domain.tokens import Scope
-from dure_mem.errors import LlmFailureReason, LlmUnavailableError
+from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError, NoTimeForCallError
 from dure_mem.infra.hash_embedder import HASH_MODEL, HashEmbedder
+from dure_mem.infra.postgres.repos import PgRecords
 from dure_mem.infra.postgres.uow import PgStore, PgUnitOfWork
 from dure_mem.infra.upstage.fake import FakeLlm
 from dure_mem.ports.embedder import EmbeddedPassages, EmbeddedQuery
@@ -30,9 +32,10 @@ from dure_mem.ports.llm import (
     LlmComparisonResult,
     Verdict,
 )
+from dure_mem.ports.store import Lease
 from tests.auth_world import MemoryAudit
 from tests.knowledge_db import add_knowledge, index_seeded, passage_of
-from tests.store_db import Seeded, caller, callers, current_release
+from tests.store_db import Seeded, caller, callers, current_release, slow_commits_of
 
 pytestmark = pytest.mark.anyio
 
@@ -61,6 +64,14 @@ QUEUED: dict[LlmFailureReason, str] = {
     "invalid_response": "llm_unavailable",
 }
 FAILURES = list(QUEUED)
+
+# How a double's call fails: as the provider failing, or refused as a call the request has too little time left for.
+type Failure = LlmFailureReason | Literal["no_time"]
+
+
+def failure(how: Failure, purpose: str) -> Exception:
+    return NoTimeForCallError(purpose, "fake") if how == "no_time" else LlmUnavailableError(how, "fake")
+
 
 type Answer = Callable[[ExtractedClaimDraft, Sequence[ExistingKnowledgeBrief]], LlmComparisonResult]
 
@@ -94,12 +105,12 @@ class Judge(FakeLlm):
         answer: Answer = NEW,
         *,
         unclaimed: Sequence[str] = (),
-        failing: LlmFailureReason | None = None,
+        failing: Failure | None = None,
         before_answer: Callable[[], None] = lambda: None,
     ) -> None:
         super().__init__(claims=claims, unclaimed=unclaimed)
         self._answer: Answer = answer
-        self._failing: LlmFailureReason | None = failing
+        self._failing: Failure | None = failing
         self._before_answer: Callable[[], None] = before_answer
         self.shown: list[tuple[ExtractedClaimDraft, tuple[ExistingKnowledgeBrief, ...], ScopeRef, int | None]] = []
 
@@ -115,7 +126,7 @@ class Judge(FakeLlm):
         self.shown.append((candidate, tuple(existing), scope, record_id))
         self._before_answer()
         if self._failing is not None:
-            raise LlmUnavailableError(self._failing, "fake")
+            raise failure(self._failing, "judge")
         return Comparison(self._answer(candidate, existing), LlmCallMeta("fake", TokenUsage(0, 0), 0.0))
 
     def shown_ids(self) -> list[list[int]]:
@@ -126,15 +137,15 @@ class Embedder(HashEmbedder):
     """The hash embedder, keeping the texts it was given. failing makes one of its two calls fail like the real
     port."""
 
-    def __init__(self, *, failing: tuple[Literal["passages", "query"], LlmFailureReason] | None = None) -> None:
+    def __init__(self, *, failing: tuple[Literal["passages", "query"], Failure] | None = None) -> None:
         super().__init__()
-        self._failing: tuple[str, LlmFailureReason] | None = failing
+        self._failing: tuple[str, Failure] | None = failing
         self.passages: list[list[str]] = []
         self.queries: list[str] = []
 
     def _fail(self, method: str) -> None:
         if self._failing is not None and self._failing[0] == method:
-            raise LlmUnavailableError(self._failing[1], "fake")
+            raise failure(self._failing[1], "embed")
 
     @override
     async def embed_passages(
@@ -170,7 +181,16 @@ async def admit(service: IngestService, by: CallerPrincipal | None = None, scope
 
 
 async def judge(service: IngestService, by: CallerPrincipal | None = None) -> RecordOutcome | Judged:
-    return await service.judge(by or writer(), await admit(service, by))
+    return await judge_admitted(service, await admit(service, by), by)
+
+
+async def judge_admitted(
+    service: IngestService, admitted: Admitted, by: CallerPrincipal | None = None
+) -> RecordOutcome | Judged:
+    """Judge as the tool does: while holding the record's lease."""
+    by = by or writer()
+    async with service.holding(by, admitted.lease) as hold:
+        return await service.judge(by, admitted, hold)
 
 
 def proposal(result: RecordOutcome | Judged) -> Judged:
@@ -284,7 +304,7 @@ async def test_the_judge_is_told_the_scope_and_the_record(store: PgStore, seeded
     service = ingest(store, llm)
     admitted = await admit(service)
 
-    _ = await service.judge(writer(), admitted)
+    _ = await judge_admitted(service, admitted)
 
     assert [(scope, record_id) for _, _, scope, record_id in llm.shown] == [(TEAM_A, admitted.record_id)]
 
@@ -339,7 +359,7 @@ async def test_a_judged_candidate_keeps_what_the_gate_found(store: PgStore, seed
     service = ingest(store, Judge([claim(conditions=[Condition("except", "hotfix", "Not in the text.")])]))
     admitted = await admit(service)
 
-    result = only(await service.judge(writer(), admitted))
+    result = only(await judge_admitted(service, admitted))
 
     assert (result.candidate, result.candidate.conditions_quoted) == (admitted.candidates[0], False)
 
@@ -363,7 +383,7 @@ async def test_a_judged_record_is_handed_on_with_a_fresh_lease(store: PgStore, s
     service = ingest(store, Judge([claim()]))
     admitted = await admit(service)
 
-    result = proposal(await service.judge(writer(), admitted))
+    result = proposal(await judge_admitted(service, admitted))
 
     held = rows(seeded, "SELECT record_id, next_retry_at, ingest_status FROM raw_records")
     assert result.lease != admitted.lease
@@ -375,7 +395,7 @@ async def test_the_passage_of_a_proposed_candidate_is_cached_for_the_confirm(sto
     service = ingest(store, Judge([claim(conditions=conditions)]))
     admitted = await admit(service)
 
-    _ = await service.judge(writer(), admitted)
+    _ = await judge_admitted(service, admitted)
 
     digest = embed_text_hmac(KEY.secret, passage_of(FREEZE_CLAIM, conditions))
     edges = rows(seeded, "SELECT artifact_type, input_type, input_id FROM lineage_edges")
@@ -420,7 +440,7 @@ async def judged_with_spy(store: PgStore, answer: Answer) -> list[InternalCapabi
     service = IngestService(spy, Judge([claim()], answer), HashEmbedder(), MemoryAudit(), KEY)
     admitted = await admit(service)
     spy.capabilities.clear()
-    _ = await service.judge(writer(), admitted)
+    _ = await judge_admitted(service, admitted)
     return spy.capabilities
 
 
@@ -523,7 +543,7 @@ async def test_a_same_candidate_with_the_same_quote_joins_the_sources_of_the_rev
     service = ingest(store, Judge([claim()], says("same")))
     admitted = await admit(service)
 
-    result = await service.judge(writer(), admitted)
+    result = await judge_admitted(service, admitted)
 
     assert result == RecordOutcome("dedup_attached", admitted.record_id)
     assert sources(seeded, revision) == [admitted.record_id]
@@ -612,7 +632,7 @@ async def test_a_record_with_one_candidate_left_keeps_only_that_one_for_the_prop
     service = ingest(store, Judge([claim(), claim(LUNCH, LUNCH_CLAIM)], by_claim))
     admitted = await admit(service)
 
-    result = only(await service.judge(writer(), admitted))
+    result = only(await judge_admitted(service, admitted))
 
     assert (result.candidate.draft.claim_text, sources(seeded, revision)) == (LUNCH_CLAIM, [admitted.record_id])
     assert [state for state, _, _ in record_states(seeded)] == ["collected"]
@@ -626,7 +646,7 @@ async def test_two_candidates_that_repeat_two_revisions_attach_to_both(store: Pg
     service = ingest(store, Judge([claim(), claim(LUNCH, LUNCH_CLAIM)], says("same")))
     admitted = await admit(service)
 
-    result = await service.judge(writer(), admitted)
+    result = await judge_admitted(service, admitted)
 
     assert answer_of(result).outcome == "dedup_attached"
     assert (sources(seeded, freeze), sources(seeded, lunch)) == ([admitted.record_id], [admitted.record_id])
@@ -669,11 +689,65 @@ async def test_a_request_whose_record_was_taken_over_writes_nothing(
     service = ingest(store, Judge([claim()], answer, before_answer=take_over(seeded)))
     admitted = await admit(service)
 
-    result = await service.judge(writer(), admitted)
+    result = await judge_admitted(service, admitted)
 
     assert result == RecordOutcome("queued_for_judging", admitted.record_id)
     assert nothing_written(seeded, revision)
     assert record_states(seeded) == [("collected", None, {})]
+
+
+# A request cancelled while judging
+
+
+async def cancel_during_the_renewal(
+    service: IngestService, admitted: Admitted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Judge admitted and cancel the request 0.2 s after its lease was renewed, while the COMMIT of that transaction
+    waits on the slow trigger."""
+    real = PgRecords.renew
+    committing = anyio.Event()
+
+    async def then_commit(self: PgRecords, lease: Lease) -> Lease | None:
+        renewed = await real(self, lease)
+        committing.set()
+        return renewed
+
+    monkeypatch.setattr(PgRecords, "renew", then_commit)
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(judge_admitted, service, admitted)
+            await committing.wait()
+            await anyio.sleep(0.2)
+            tasks.cancel_scope.cancel()
+    monkeypatch.setattr(PgRecords, "renew", real)
+
+
+LEASE_STATE = "SELECT ingest_status, next_retry_at <= now() FROM raw_records"  # (status, whether the lease has ended)
+
+
+async def test_a_cancel_during_the_commit_that_renews_the_lease_still_ends_it(
+    store: PgStore, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = ingest(store, Judge([claim()]))
+    admitted = await admit(service)
+    slow_commits_of(seeded, "UPDATE")
+
+    await cancel_during_the_renewal(service, admitted, monkeypatch)
+
+    assert rows(seeded, LEASE_STATE) == [("collected", True)]
+
+
+async def test_a_cancel_during_a_renewal_commit_that_fails_ends_the_lease_held_before(
+    store: PgStore, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = ingest(store, Judge([claim()]))
+    admitted = await admit(service)
+    slow_commits_of(seeded, "UPDATE", then_fail=True)
+
+    await cancel_during_the_renewal(service, admitted, monkeypatch)
+
+    assert rows(seeded, LEASE_STATE) == [("collected", True)]
+    assert nothing_written(seeded)
 
 
 # A model call that fails
@@ -689,7 +763,7 @@ async def test_a_failed_embedding_leaves_the_record_waiting_for_judging(
     service = ingest(store, llm, Embedder(failing=(call, reason)))
     admitted = await admit(service)
 
-    result = await service.judge(writer(), admitted)
+    result = await judge_admitted(service, admitted)
 
     assert result == RecordOutcome("queued_for_judging", admitted.record_id, reason=QUEUED[reason])  # pyright: ignore[reportArgumentType]
     assert (record_states(seeded), llm.shown) == ([("judging_pending", reason, {})], [])
@@ -704,7 +778,7 @@ async def test_a_failed_judgement_leaves_the_record_waiting_for_judging(
     service = ingest(store, Judge([claim()], says("same"), failing=reason))
     admitted = await admit(service)
 
-    result = await service.judge(writer(), admitted)
+    result = await judge_admitted(service, admitted)
 
     assert result == RecordOutcome("queued_for_judging", admitted.record_id, reason=QUEUED[reason])  # pyright: ignore[reportArgumentType]
     assert record_states(seeded) == [("judging_pending", reason, {})]
@@ -737,10 +811,31 @@ async def test_a_failure_in_a_request_whose_record_was_taken_over_changes_nothin
     service = ingest(store, Judge([claim()], failing="llm_error", before_answer=take_over(seeded)))
     admitted = await admit(service)
 
-    result = await service.judge(writer(), admitted)
+    result = await judge_admitted(service, admitted)
 
     assert result == RecordOutcome("queued_for_judging", admitted.record_id)
     assert record_states(seeded) == [("collected", None, {})]
+
+
+# A model call the request has too little time left for
+
+
+@pytest.mark.parametrize("refused", ["passages", "query", "judge"])
+async def test_a_call_refused_for_too_little_time_ends_the_lease_and_queues_nothing(
+    store: PgStore, seeded: Seeded, refused: Literal["passages", "query", "judge"]
+) -> None:
+    revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
+    llm = Judge([claim()], says("same"), failing="no_time" if refused == "judge" else None)
+    service = ingest(store, llm, Embedder(failing=None if refused == "judge" else (refused, "no_time")))
+    admitted = await admit(service)
+
+    with pytest.raises(DureError) as e:
+        _ = await judge_admitted(service, admitted)
+
+    # Not queued: the provider did not fail, so the same text sent again takes the record over at once.
+    assert e.value.error_code == "NOT_ENOUGH_TIME"
+    assert rows(seeded, LEASE_STATE) == [("collected", True)]
+    assert (record_states(seeded), nothing_written(seeded, revision)) == ([("collected", None, {})], True)
 
 
 # Every bucket
@@ -769,7 +864,7 @@ async def test_the_judge_is_shown_only_the_bucket_the_record_goes_to(
     admitted = await service.record(by, TEXT, scope_type=kind)
     assert isinstance(admitted, Admitted)
 
-    result = only(await service.judge(by, admitted))
+    result = only(await judge_admitted(service, admitted, by))
 
     said = f"{bucket.org_id}/{bucket.scope_type}/{bucket.owner_id}"
     own = ExistingKnowledgeBrief(seeded.revisions[bucket], said, said, ())
