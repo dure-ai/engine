@@ -746,6 +746,7 @@ async def test_a_failing_ledger_does_not_replace_llm_unavailable_error(response:
         {"verdict": "maybe"},
         {"rationale_code": "because"},
         {"conditions_preserved": "yes"},
+        {"conditions_preserved": 1},
         {"target_revision_id": True},
     ],
 )
@@ -755,6 +756,13 @@ async def test_judge_values_outside_the_contract_fail_instead_of_being_clamped(b
         await llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     assert e.value.reason == "invalid_response"
     assert len(r.rows) == 1  # the call was paid for, so it is still in the ledger
+
+
+@pytest.mark.parametrize("confidence", [0, 1, 0.0, 1.0], ids=["int-0", "int-1", "float-0", "float-1"])
+async def test_a_confidence_at_either_end_of_the_range_is_accepted(confidence: float):
+    llm, _ = client(Script(ok(judge(confidence=confidence))))
+    answer = await llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert answer.result.verbalized_confidence == confidence
 
 
 async def test_a_judge_value_outside_the_contract_is_named_with_what_was_given():

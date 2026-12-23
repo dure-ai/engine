@@ -18,6 +18,7 @@ from collections import Counter
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Literal, TypeIs, get_args
 
 import anyio
@@ -36,6 +37,7 @@ from dure_mem.domain.text_norm import content_hmac, embed_text_hmac, fold_whites
 from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError, NoTimeForCallError
 from dure_mem.ports.audit import ROLE_REFUSAL, SCOPE_REFUSAL, AuditPort, EntryRefusal
 from dure_mem.ports.embedder import EmbedderPort, Vector
+from dure_mem.ports.ledger import LedgerPurpose
 from dure_mem.ports.llm import (
     Condition,
     ExistingKnowledgeBrief,
@@ -690,13 +692,24 @@ def _as_stored(draft: ExtractedClaimDraft, quote: str) -> ExtractedClaimDraft:
 
 
 # The model call a NOT_ENOUGH_TIME answer names, by the purpose of the call that was refused.
-_CALL_NAMES: dict[str, str] = {"extract": "extraction", "judge": "judging", "embed": "embedding"}
+_CALL_NAMES: Mapping[LedgerPurpose, str] = MappingProxyType(
+    {"extract": "extraction", "judge": "judging", "embed": "embedding"}
+)
+
+
+def _is_ledger_purpose(value: str) -> TypeIs[LedgerPurpose]:
+    return value in get_args(LedgerPurpose)
 
 
 def _not_enough_time(purpose: str) -> str:
     """The NOT_ENOUGH_TIME message. It names the call that was not made, and claims nothing of the calls before it: an
-    extraction already made is charged when the judging call is the one refused."""
-    call = _CALL_NAMES.get(purpose, "model")
+    extraction already made is charged when the judging call is the one refused.
+
+    A purpose that is not a ledger purpose is a bug in the adapter that raised it, so it fails here instead of being
+    answered with a call nobody can name."""
+    if not _is_ledger_purpose(purpose):
+        raise ValueError(f"not a ledger purpose: {purpose!r}")
+    call = _CALL_NAMES[purpose]
     return (
         f"the request had too little time left for the {call} call, so that call was not made; the text is stored, "
         "and the same call may be sent again"

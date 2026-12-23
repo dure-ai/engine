@@ -93,19 +93,26 @@ def _is_flag(value: object) -> TypeIs[bool]:
     return isinstance(value, bool)
 
 
-# The next two are TypeGuard, not TypeIs: each refuses some values of the type it narrows to (a number outside
-# 0..1, a bool), so a False answer does not mean the value is of another type.
 def _is_confidence(value: object) -> TypeGuard[int | float]:
-    """A JSON number within 0..1. A bool is an int to isinstance and is not a number here."""
+    """A JSON number within 0..1, both ends included. A bool is an int to isinstance and is not a number here.
+
+    A TypeGuard, not a TypeIs: it refuses numbers outside the range, so False does not mean "not a number".
+    """
     return not isinstance(value, bool) and isinstance(value, int | float) and 0.0 <= value <= 1.0
 
 
 def _is_target(value: object) -> TypeGuard[int | None]:
-    """A revision id or null. A bool is an int to isinstance and is not an id."""
+    """A revision id or null. A bool is an int to isinstance and is not an id.
+
+    A TypeGuard, not a TypeIs: it refuses a bool, which is an int, so False does not mean "not an int".
+    """
     return value is None or (isinstance(value, int) and not isinstance(value, bool))
 
 
-# The judge schema's fields and what each must be, in the order a failure names them.
+# The judge schema's fields and what each must be, in the order a failure names them. judge_result reads the same
+# five keys by name, because the type checker narrows only a local. A key misspelt there reads None, which the tests
+# of valid judge answers report; one misspelt here names the wrong field, which the test that a judge answer lists
+# every value outside the contract reports.
 _JUDGE_FIELDS: Mapping[str, Callable[[object], bool]] = MappingProxyType({
     "verdict": _is_verdict,
     "rationale_code": _is_rationale_code,

@@ -53,10 +53,10 @@ class ScopeRef:
 
     def __post_init__(self) -> None:
         problems = _id_problems((ORG_ID, self.org_id))
-        unknown_type = _literal_problems(("scope_type", self.scope_type, get_args(ScopeType)))
+        type_problems = _literal_problems(("scope_type", self.scope_type, get_args(ScopeType)))
         # The owner's rule depends on the scope type, so the owner is checked only under a known one.
-        if unknown_type:
-            problems += unknown_type
+        if type_problems:
+            problems += type_problems
         elif self.scope_type == "org":
             if self.owner_id != ORG_WIDE_OWNER:
                 problems.append(f"owner_id of an org scope must be {ORG_WIDE_OWNER!r}, got {self.owner_id!r}")

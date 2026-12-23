@@ -7,7 +7,8 @@ from typing import Literal
 
 from dure_mem.domain.models import ScopeRef
 
-# What a chat call is made for. A prompt names one of these.
+# What a chat call is made for. A prompt names one of these. It is declared here and not in ports/llm.py, which
+# imports this module for TokenUsage: the ledger purposes below are built from it, and the other way would be a cycle.
 ChatPurpose = Literal["extract", "judge"]
 # What any paid call is made for: the same values as the purpose CHECK on llm_usage_ledger. A Literal that holds
 # another flattens, so get_args gives the three values; a union of the two Literals would give the two Literals.
