@@ -8,9 +8,13 @@ or a stored term and a query term for the same word would never meet.
 
 Text is taken in NFC and case-folded, then cut into runs of letters and digits. A run of Hangul syllables is cut
 into overlapping two-syllable pieces, because Korean attaches particles and endings to the word: "검색을" and
-"검색은" share the piece "검색", where the whole runs would share nothing. A single syllable stays as it is. Other
-runs, such as Latin words and numbers, are kept whole. A run that mixes Hangul with other letters, such as "API를",
-is split where the script changes.
+"검색은" share the piece "검색", where the whole runs would share nothing. Such a run also gives its first syllable,
+since that is where a one-syllable word sits when a particle follows it: "집에" gives "집" as well, so the query "집"
+finds it. A single syllable stays as it is. Other runs, such as Latin words and numbers, are kept whole.
+
+A run that mixes Hangul with other letters, such as "API를", is split where the script changes. Hangul written right
+after a Latin word or a number starts with a particle more often than with a word, so a lone syllable there ("를" in
+"API를") is not a term, and a longer run there gives its pieces but not its first syllable.
 
 Standard library only.
 """
@@ -47,15 +51,25 @@ def _condition_line(key: str, value: str) -> str:
     return _escape(key).replace(": ", ":\\ ") + ": " + _escape(value)
 
 
-def _pieces(run: str) -> list[str]:
-    if len(run) == 1 or _HANGUL_RUN.fullmatch(run) is None:
+def _pieces(run: str, *, after_other_script: bool) -> list[str]:
+    """The terms of one run. after_other_script: the run starts right where a run of another script ends."""
+    if _HANGUL_RUN.fullmatch(run) is None:
         return [run]
-    return [run[i : i + 2] for i in range(len(run) - 1)]
+    first = [] if after_other_script else [run[0]]
+    if len(run) == 1:
+        return first
+    return [*(run[i : i + 2] for i in range(len(run) - 1)), *first]
 
 
 def index_terms(text: str) -> Counter[str]:
     """Each term of text with the number of times it occurs. Empty when text has no letter or digit."""
-    return Counter(piece for run in _RUN.findall(nfc(text).casefold()) for piece in _pieces(run))
+    terms: Counter[str] = Counter()
+    previous_end = -1
+    # Two runs with nothing between them are of different scripts: one script's letters would have made one run.
+    for match in _RUN.finditer(nfc(text).casefold()):
+        terms.update(_pieces(match.group(), after_other_script=match.start() == previous_end))
+        previous_end = match.end()
+    return terms
 
 
 def doc_len(terms: Mapping[str, int]) -> int:

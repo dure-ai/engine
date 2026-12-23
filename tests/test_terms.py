@@ -24,13 +24,22 @@ def test_case_folding_goes_beyond_lowercase():
     assert index_terms("STRASSE Straße") == Counter({"strasse": 2})
 
 
-def test_hangul_runs_become_overlapping_two_syllable_pieces():
-    assert index_terms("배포는 금요일") == Counter({"배포": 1, "포는": 1, "금요": 1, "요일": 1})
+def test_hangul_runs_become_overlapping_two_syllable_pieces_and_their_first_syllable():
+    assert index_terms("배포는 금요일") == Counter({"배포": 1, "포는": 1, "배": 1, "금요": 1, "요일": 1, "금": 1})
+
+
+@pytest.mark.parametrize(
+    ("passage", "query"),
+    [("집에 책상", "집"), ("API 키를 회전한다", "키"), ("값이 바뀐다", "값"), ("팀은 둘이다", "팀")],
+    ids=["jip", "ki", "gap", "tim"],
+)
+def test_a_one_syllable_word_is_found_with_a_particle_after_it(passage: str, query: str):
+    assert set(index_terms(query)) <= set(index_terms(passage))
 
 
 def test_a_word_with_different_particles_shares_its_stem_piece():
     shared = set(index_terms("검색을")) & set(index_terms("검색은"))
-    assert shared == {"검색"}
+    assert shared == {"검색", "검"}
 
 
 def test_a_single_hangul_syllable_stays_whole():
@@ -38,7 +47,20 @@ def test_a_single_hangul_syllable_stays_whole():
 
 
 def test_a_run_mixing_scripts_is_split_where_the_script_changes():
-    assert index_terms("API를 v2로") == Counter({"api": 1, "를": 1, "v2": 1, "로": 1})
+    assert index_terms("API계정 v2서버") == Counter({"api": 1, "계정": 1, "v2": 1, "서버": 1})
+
+
+def test_a_lone_syllable_right_after_a_latin_word_is_a_particle_and_not_a_term():
+    assert index_terms("API를 v2로") == Counter({"api": 1, "v2": 1})
+
+
+def test_a_lone_syllable_after_a_space_is_still_a_term():
+    assert index_terms("API 키") == Counter({"api": 1, "키": 1})
+
+
+def test_a_hangul_run_after_a_latin_word_does_not_add_its_first_syllable():
+    # "에서" right after "API" starts with a particle, not with a one-syllable word.
+    assert index_terms("API에서") == Counter({"api": 1, "에서": 1})
 
 
 def test_composed_and_decomposed_hangul_give_the_same_terms():
