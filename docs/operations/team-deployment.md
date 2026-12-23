@@ -74,9 +74,12 @@ that `DURE_DB_URL` connects as the restricted `dure_app` role. It stops before s
 
 - exit status 2 when a setting is missing or invalid, the role is not `dure_app`, or the role check fails with an
   error that starting again cannot fix (SQLSTATE class 42, such as a missing privilege or object, or class 28);
-- exit status 3 when the database cannot be reached, or the role check cannot run for another reason. A login the
+- exit status 5 when the database cannot be reached, or the role check cannot run for another reason. A login the
   server refuses (a wrong password, an unknown role or database) fails while connecting, where the driver reports no
   SQLSTATE, so it ends here too.
+
+The `dure` operator commands use the same numbers for the same failures; `dure --help` lists the others they can
+end with.
 
 Ctrl-C (SIGINT) stops it with exit status 0, after it has closed its database connections.
 
@@ -97,9 +100,9 @@ It runs a single process on purpose, with no worker option. The LLM cost budget 
 are kept in process memory, so a second process would double both, and each process would open its own database
 pool. Restarting it is the host's job, for example with systemd. Exit status 2 means a setting or the database
 role is wrong, which a restart cannot fix: the unit does not restart on it, and an operator has to look at the
-journal. Exit status 3 is a database that is not reachable yet, as after a reboot where Postgres starts later than
+journal. Exit status 5 is a database that is not reachable yet, as after a reboot where Postgres starts later than
 the engine, or during a short outage: the unit restarts on it, every 5 seconds. A wrong password or database name in
-`DURE_DB_URL` also ends in exit status 3, because the engine cannot tell it apart from a server that is still
+`DURE_DB_URL` also ends in exit status 5, because the engine cannot tell it apart from a server that is still
 starting. If the unit keeps restarting, read the journal (`journalctl -u dure-mem`) for the reason.
 
 ```ini
@@ -114,7 +117,7 @@ EnvironmentFile=/etc/dure-mem/env
 ExecStart=/opt/dure-mem/.venv/bin/dure-serve
 Restart=on-failure
 RestartSec=5
-# Exit 2 is a setting or role error, which a restart cannot fix. Exit 3, a database not reachable yet, restarts.
+# Exit 2 is a setting or role error, which a restart cannot fix. Exit 5, a database not reachable yet, restarts.
 RestartPreventExitStatus=2
 NoNewPrivileges=yes
 ProtectSystem=strict
