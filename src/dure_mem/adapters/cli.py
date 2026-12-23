@@ -4,6 +4,7 @@ HTTP server: in 0.1 they are the only way to change principals and tokens."""
 import argparse
 import sys
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 
 import psycopg
@@ -24,6 +25,7 @@ from dure_mem.domain.tokens import (
     ROLES,
     TOKEN_KINDS,
     Role,
+    Scope,
     ScopeError,
     TokenKind,
     parse_scopes,
@@ -45,7 +47,51 @@ _EXIT_STATUS = f"""exit status:
   {EXIT_BUSY}  another session held a lock the command needs for too long; nothing was written, run it again
 """
 
-Handler = Callable[[argparse.Namespace, operator_registry.OrgOperator], None]
+
+# One value per command: what its command line asked for, already checked. argparse's untyped Namespace stays in
+# parse_command and the _read_* functions, each of which sits next to the arguments that fill its command.
+@dataclass(frozen=True)
+class SeedOrg:
+    org_id: str
+    admin_id: str
+    admin_team: str
+    members: tuple[PrincipalRecord, ...]
+
+
+@dataclass(frozen=True)
+class IssueToken:
+    org_id: str
+    principal_id: str
+    kind: TokenKind
+    scopes: frozenset[Scope] | None  # None: no --scope was given, so the token gets its default scopes
+
+
+@dataclass(frozen=True)
+class ListTokens:
+    org_id: str
+    principal_id: str | None  # None: every principal's tokens
+
+
+@dataclass(frozen=True)
+class RevokeToken:
+    org_id: str
+    token_id: str
+
+
+@dataclass(frozen=True)
+class AddPrincipal:
+    org_id: str
+    principal: PrincipalRecord
+
+
+@dataclass(frozen=True)
+class SetRole:
+    org_id: str
+    principal_id: str
+    role: Role
+
+
+type Command = SeedOrg | IssueToken | ListTokens | RevokeToken | AddPrincipal | SetRole
 
 
 def _checked(rule: NameRule) -> Callable[[str], str]:
@@ -94,8 +140,8 @@ def _member(text: str) -> PrincipalRecord:
             raise argparse.ArgumentTypeError(f"expected ID:TEAM:ROLE, got {text!r}")
 
 
-def _seed_org(args: argparse.Namespace, op: operator_registry.OrgOperator) -> None:
-    token = op.seed(OrgSeed(args.admin, args.team, tuple(args.member)))
+def _seed_org(command: SeedOrg, op: operator_registry.OrgOperator) -> None:
+    token = op.seed(OrgSeed(command.admin_id, command.admin_team, command.members))
     if token is None:
         print(f"org {op.org_id} is already seeded with these principals; nothing changed and no token was issued.")
         print("Use `dure token issue` if a token is needed.")
@@ -104,8 +150,8 @@ def _seed_org(args: argparse.Namespace, op: operator_registry.OrgOperator) -> No
     print(token)
 
 
-def _issue_token(args: argparse.Namespace, op: operator_registry.OrgOperator) -> None:
-    token = op.issue_token(args.principal, args.kind, args.scope)
+def _issue_token(command: IssueToken, op: operator_registry.OrgOperator) -> None:
+    token = op.issue_token(command.principal_id, command.kind, command.scopes)
     print("token (shown once, store it now):")
     print(token)
 
@@ -114,8 +160,8 @@ def _when(moment: datetime | None) -> str:
     return "-" if moment is None else moment.isoformat()
 
 
-def _list_tokens(args: argparse.Namespace, op: operator_registry.OrgOperator) -> None:
-    for token in op.list_tokens(args.principal):
+def _list_tokens(command: ListTokens, op: operator_registry.OrgOperator) -> None:
+    for token in op.list_tokens(command.principal_id):
         row = token.record
         print(
             f"{row.token_id}\t{row.principal_id}\t{row.kind}\t{','.join(sorted(row.scopes))}\t{token.state}"
@@ -123,25 +169,46 @@ def _list_tokens(args: argparse.Namespace, op: operator_registry.OrgOperator) ->
         )
 
 
-def _revoke_token(args: argparse.Namespace, op: operator_registry.OrgOperator) -> None:
-    op.revoke_token(args.token_id)
-    print(f"revoked {args.token_id}")
+def _revoke_token(command: RevokeToken, op: operator_registry.OrgOperator) -> None:
+    op.revoke_token(command.token_id)
+    print(f"revoked {command.token_id}")
 
 
-def _add_principal(args: argparse.Namespace, op: operator_registry.OrgOperator) -> None:
-    op.add_principal(PrincipalRecord(args.principal, args.team, args.role))
-    print(f"added {args.principal} to org {op.org_id} on team {args.team} as {args.role}; no token was issued.")
-    print(f"Use `dure token issue` to give {args.principal} a token.")
+def _add_principal(command: AddPrincipal, op: operator_registry.OrgOperator) -> None:
+    added = command.principal
+    op.add_principal(added)
+    print(
+        f"added {added.principal_id} to org {op.org_id} on team {added.team_id} as {added.role};"
+        " no token was issued."
+    )
+    print(f"Use `dure token issue` to give {added.principal_id} a token.")
 
 
-def _set_role(args: argparse.Namespace, op: operator_registry.OrgOperator) -> None:
-    over_cap = op.set_role(args.principal, args.role)
-    print(f"{args.principal} is now {args.role}")
+def _set_role(command: SetRole, op: operator_registry.OrgOperator) -> None:
+    over_cap = op.set_role(command.principal_id, command.role)
+    print(f"{command.principal_id} is now {command.role}")
     if not over_cap:
         return
-    print(f"these active tokens carry scopes above the {args.role} cap; revoke them with `dure token revoke`:")
+    print(f"these active tokens carry scopes above the {command.role} cap; revoke them with `dure token revoke`:")
     for row in over_cap:
-        print(f"{row.token_id}\t{','.join(sorted(row.scopes_over_cap(args.role)))}")
+        print(f"{row.token_id}\t{','.join(sorted(row.scopes_over_cap(command.role)))}")
+
+
+def _run(command: Command, op: operator_registry.OrgOperator) -> None:
+    # No catch-all case: the type checker reports this match as not exhaustive when a command has no case.
+    match command:
+        case SeedOrg():
+            _seed_org(command, op)
+        case IssueToken():
+            _issue_token(command, op)
+        case ListTokens():
+            _list_tokens(command, op)
+        case RevokeToken():
+            _revoke_token(command, op)
+        case AddPrincipal():
+            _add_principal(command, op)
+        case SetRole():
+            _set_role(command, op)
 
 
 type Commands = argparse._SubParsersAction[argparse.ArgumentParser]  # pyright: ignore[reportPrivateUsage]
@@ -152,7 +219,11 @@ def _seed_org_parser(commands: Commands, org: argparse.ArgumentParser) -> None:
     seed.add_argument("--admin", required=True, type=_principal_id, help="principal id of the first admin")
     seed.add_argument("--team", required=True, type=_team_id, help="team of the first admin")
     seed.add_argument("--member", type=_member, action="append", default=[], metavar="ID:TEAM:ROLE")
-    seed.set_defaults(handler=_seed_org)
+    seed.set_defaults(read=_read_seed_org)
+
+
+def _read_seed_org(args: argparse.Namespace) -> SeedOrg:
+    return SeedOrg(args.org, args.admin, args.team, tuple(args.member))
 
 
 def _token_parsers(commands: Commands, org: argparse.ArgumentParser) -> None:
@@ -161,13 +232,29 @@ def _token_parsers(commands: Commands, org: argparse.ArgumentParser) -> None:
     issue.add_argument("--principal", required=True, type=_name)
     issue.add_argument("--kind", required=True, type=_kind, metavar="|".join(TOKEN_KINDS))
     issue.add_argument("--scope", action="append", help="repeat for each scope; default: the cap without write:org")
-    issue.set_defaults(handler=_issue_token)
+    issue.set_defaults(read=_read_issue_token)
     listing = token.add_parser("list", parents=[org], help="list tokens without secrets")
     listing.add_argument("--principal", type=_name)
-    listing.set_defaults(handler=_list_tokens)
+    listing.set_defaults(read=_read_list_tokens)
     revoke = token.add_parser("revoke", parents=[org], help="set revoked_at on a token")
     revoke.add_argument("--token-id", required=True, type=_name)
-    revoke.set_defaults(handler=_revoke_token)
+    revoke.set_defaults(read=_read_revoke_token)
+
+
+def _read_issue_token(args: argparse.Namespace) -> IssueToken:
+    """Raises ScopeError naming every unknown --scope value at once: they are checked together here, not one
+    by one as argparse converts them."""
+    requested: list[str] | None = args.scope
+    scopes = None if requested is None else parse_scopes(requested)
+    return IssueToken(args.org, args.principal, args.kind, scopes)
+
+
+def _read_list_tokens(args: argparse.Namespace) -> ListTokens:
+    return ListTokens(args.org, args.principal)
+
+
+def _read_revoke_token(args: argparse.Namespace) -> RevokeToken:
+    return RevokeToken(args.org, args.token_id)
 
 
 _PRINCIPAL_ADD_HELP = (
@@ -189,13 +276,21 @@ def _principal_parsers(commands: Commands, org: argparse.ArgumentParser) -> None
     add.add_argument("--principal", required=True, type=_principal_id)
     add.add_argument("--team", required=True, type=_team_id)
     add.add_argument("--role", required=True, type=_role, metavar="|".join(ROLES))
-    add.set_defaults(handler=_add_principal)
+    add.set_defaults(read=_read_add_principal)
     set_role = principal.add_parser(
         "set-role", parents=[org], help="change a principal's role and list its tokens above the new cap"
     )
     set_role.add_argument("--principal", required=True, type=_name)
     set_role.add_argument("--role", required=True, type=_role, metavar="|".join(ROLES))
-    set_role.set_defaults(handler=_set_role)
+    set_role.set_defaults(read=_read_set_role)
+
+
+def _read_add_principal(args: argparse.Namespace) -> AddPrincipal:
+    return AddPrincipal(args.org, PrincipalRecord(args.principal, args.team, args.role))
+
+
+def _read_set_role(args: argparse.Namespace) -> SetRole:
+    return SetRole(args.org, args.principal, args.role)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -208,7 +303,6 @@ def _parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         suggest_on_error=True,
     )
-    parser.set_defaults(scope=None)  # only `token issue` takes --scope; _parse_args reads it for every command
     commands = parser.add_subparsers(dest="command", required=True)
     org = argparse.ArgumentParser(add_help=False)
     org.add_argument("--org", required=True, type=_org_id)
@@ -218,24 +312,21 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
-    """Parse and check every argument before any connection. --scope values are checked together rather than
-    one by one, so the usage error names every unknown scope at once."""
+def parse_command(argv: Sequence[str] | None) -> Command:
+    """The command a command line names, with every argument checked, before any connection. A command line
+    that is not usable ends the program with a usage error."""
     parser = _parser()
     args = parser.parse_args(argv)
-    requested: list[str] | None = args.scope
-    if requested is None:
-        return args
+    read: Callable[[argparse.Namespace], Command] = args.read
     try:
-        return argparse.Namespace(**{**vars(args), "scope": parse_scopes(requested)})
+        return read(args)
     except ScopeError as e:
         parser.error(str(e))
 
 
 # One return per exit code the operator can act on (EXIT_*), each after its own message.
 def main(argv: Sequence[str] | None = None) -> int:  # noqa: PLR0911
-    args = _parse_args(argv)
-    handler: Handler = args.handler
+    command = parse_command(argv)
     try:
         settings = OperatorSettings.from_env()
     except ValueError as e:
@@ -243,7 +334,7 @@ def main(argv: Sequence[str] | None = None) -> int:  # noqa: PLR0911
         return EXIT_SETUP
     try:
         with connect(settings.migrator_url, autocommit=True) as conn:
-            handler(args, operator_registry.OrgOperator(conn, args.org))
+            _run(command, operator_registry.OrgOperator(conn, command.org_id))
     except (OperatorError, ScopeError) as e:
         print(f"dure: {e}", file=sys.stderr)
         return EXIT_REFUSED
