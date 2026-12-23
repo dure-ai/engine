@@ -56,7 +56,8 @@ loopback address the MCP SDK accepts only loopback `Host` headers, to protect ag
   while it waits for a slot, connects or between 429 retries, is not charged.
 - A model call is not started when less than 5 seconds (chat) or 2 seconds (embedding) are left before the limit,
   and a 429 is not retried when the wait would leave less than that, so the call is not sent with seconds left only
-  to be cut off and charged for no answer. Nothing is sent or charged, and each such refusal is logged.
+  to be cut off and charged for no answer. That call is not charged, and each such refusal is logged; a call made
+  earlier in the same request, such as the extraction before judging, keeps its charge.
   `memory_record` then answers `NOT_ENOUGH_TIME`, which the client may send again: the text is stored, and the same
   call sent again takes its record over at once.
 - A slow token lookup is cancelled at the limit too. The 504 is sent once its database connection is rolled back,

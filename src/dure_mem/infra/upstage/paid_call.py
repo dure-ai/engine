@@ -12,7 +12,7 @@ PaidCalls.run takes a request that a client has built and returns what the provi
 5. the reservation is charged with that cost, or released when nothing was billed;
 6. the slots are released, then the call's ledger row is written, so a slow ledger holds no slot;
 7. every outcome but an answer raises LlmUnavailableError, except running short of time, which raises
-   NoTimeForCallError: the provider did not fail, and nothing billable was sent.
+   NoTimeForCallError: the provider did not fail, and that call is not charged.
 
 A cancel (the request's time limit, a client that went away) follows the same rule, and so does an error nobody
 foresaw: while the call waits for a slot, sleeps between 429s, connects or writes its request, nothing can have been
@@ -214,7 +214,7 @@ class PaidCalls:
         """Sends request and returns its answer, read by read, with its ledger row. Raises LlmUnavailableError for
         every other outcome, and NoTimeForCallError when the request's time limit leaves the call too little time,
         before it is sent or before a 429 retry."""
-        _refuse_if_short(request.endpoint)
+        _refuse_if_short(request)
         row: LedgerRow | None = None  # written once the slots are free, whatever ends the call
         try:
             async with self._held(request) as (band, reservation):
@@ -237,7 +237,7 @@ class PaidCalls:
         """The org and key slots, then the band in force and the request's estimate reserved at it, held until the
         block exits. A call that has too little time left once it holds the slots goes no further."""
         async with self._slots.hold(request.scope.org_id):
-            _refuse_if_short(request.endpoint)
+            _refuse_if_short(request)
             band = self._band_now(request.endpoint.prices)
             with self._budget.reserve(cost_usd(band, request.estimate)) as reservation:
                 yield band, reservation
@@ -295,8 +295,9 @@ def _seconds_left() -> float:
     return min(REQUEST_DEADLINE.get(), anyio.current_effective_deadline()) - anyio.current_time()
 
 
-def _refuse_if_short(endpoint: Endpoint) -> None:
-    """Raises NoTimeForCallError when less time is left than the endpoint needs."""
+def _refuse_if_short(request: PaidRequest) -> None:
+    """Raises NoTimeForCallError when less time is left than the request's endpoint needs."""
+    endpoint = request.endpoint
     left = max(_seconds_left(), 0.0)
     if left >= endpoint.min_seconds_left:
         return
@@ -307,7 +308,7 @@ def _refuse_if_short(endpoint: Endpoint) -> None:
         left,
         endpoint.min_seconds_left,
     )
-    raise NoTimeForCallError(f"{left:.1f} s left before the request's time limit")
+    raise NoTimeForCallError(request.purpose, f"{left:.1f} s left before the request's time limit")
 
 
 def _leaves_time_after(endpoint: Endpoint, wait_s: float) -> bool:
@@ -349,7 +350,8 @@ def _settled[A: Answer](request: PaidRequest, outcome: Outcome[A]) -> _Answered[
             return _Failed(_llm_error("llm_rate_limited", f"429 after {MAX_RETRIES} retries"), billed=None)
         case OutOfTime():
             log.warning("%s call not retried after a 429: the wait would leave too little time; not charged", name)
-            return _Failed(NoTimeForCallError("a 429 retry would leave too little time before the limit"), billed=None)
+            refusal = NoTimeForCallError(request.purpose, "a 429 retry would leave too little time before the limit")
+            return _Failed(refusal, billed=None)
         case ErrorStatus(status, body):
             log.warning("%s HTTP %d (%d-byte body); not charged", name, status, len(body))
             return _Failed(_llm_error("llm_error", f"HTTP {status}"), billed=None)

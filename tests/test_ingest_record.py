@@ -20,7 +20,7 @@ from dure_mem.config import LlmSettings, PoolSettings
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac
 from dure_mem.domain.tokens import Scope
-from dure_mem.errors import DureError, LlmFailureReason, StoreAccessError, StoreError
+from dure_mem.errors import DureError, LlmFailureReason, NoTimeForCallError, StoreAccessError, StoreError
 from dure_mem.infra.postgres.repos import PgRecords
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.upstage.fake import FakeLlm
@@ -566,7 +566,7 @@ async def record_with_seconds_left(store: PgStore, llm: SolarLlm, seconds: float
 async def test_too_little_time_for_the_extraction_ends_the_lease_and_tells_the_caller_to_send_again(
     seeded: Seeded, store: PgStore
 ) -> None:
-    """Nothing was sent, so the record is not queued for judging (nothing picks that up before #19). Its lease ends as
+    """The extraction call was not made, so the record is not queued for judging (nothing picks that up before #19). Its lease ends as
     on a cancel, and the caller is told NOT_ENOUGH_TIME, which it may send again."""
     script = Script()
 
@@ -574,10 +574,31 @@ async def test_too_little_time_for_the_extraction_ends_the_lease_and_tells_the_c
         await record_with_seconds_left(store, solar_on(script), 4)  # under the 5 s a chat call needs
 
     assert (e.value.error_code, e.value.envelope()["retryable"]) == ("NOT_ENOUGH_TIME", True)
+    assert e.value.message == (
+        "the request had too little time left for the extraction call, so that call was not made; the text is stored, "
+        "and the same call may be sent again"
+    )
     assert script.sent == []
     assert rows(seeded, "SELECT ingest_status, last_error_code, next_retry_at <= now() FROM raw_records") == [
         ("collected", None, True)
     ]
+
+
+@pytest.mark.parametrize(
+    ("purpose", "call"), [("judge", "judging"), ("embed", "embedding")], ids=["judging", "embedding"]
+)
+async def test_a_refused_later_call_is_named_without_claiming_the_earlier_ones_were_free(
+    store: PgStore, purpose: str, call: str
+) -> None:
+    """When the judging call is refused, the extraction before it was made and charged; the answer names the call that
+    was not made, and says nothing of the others."""
+    with pytest.raises(DureError) as e:
+        async with service(store).holding(writer()):
+            raise NoTimeForCallError(purpose, "2.0 s left before the request's time limit")
+
+    assert e.value.error_code == "NOT_ENOUGH_TIME"
+    assert e.value.message.startswith(f"the request had too little time left for the {call} call, so that call was not")
+    assert "nothing" not in e.value.message
 
 
 async def test_a_resend_with_enough_time_takes_the_record_over_and_extracts(seeded: Seeded, store: PgStore) -> None:

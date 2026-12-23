@@ -287,8 +287,9 @@ class IngestService:
         stays collected: the next request for the same text takes it over at once, rather than once a lease nobody
         holds has run out. No LLM call is shielded; only that one write is.
 
-        A model call refused for too little time before the request's limit ends the lease the same way: nothing was
-        sent, so the record is not queued for judging, and the caller gets NOT_ENOUGH_TIME, which it may send again.
+        A model call refused for too little time before the request's limit ends the lease the same way: that call was
+        not made, so the record is not queued for judging, and the caller gets NOT_ENOUGH_TIME, which it may send
+        again. A call made before it in the request, such as the extraction before judging, keeps its charge.
         Any other failure leaves the record collected until its lease runs out, and its id is logged."""
         hold = LeaseHold(() if lease is None else (lease,))
         try:
@@ -296,13 +297,9 @@ class IngestService:
         except anyio.get_cancelled_exc_class():
             await self._release(caller, hold.leases)
             raise
-        except NoTimeForCallError:
+        except NoTimeForCallError as e:
             await self._release(caller, hold.leases)
-            raise DureError(
-                "NOT_ENOUGH_TIME",
-                "the request had too little time left for the model call, so nothing was sent; the text is stored, "
-                "and the same call may be sent again",
-            ) from None
+            raise DureError("NOT_ENOUGH_TIME", _not_enough_time(e.purpose)) from None
         except Exception as e:
             if hold.leases:
                 # Only the class: the message, or that of an error it was raised from, can repeat the recorded text.
@@ -425,6 +422,20 @@ def _as_stored(draft: ExtractedClaimDraft, quote: str) -> ExtractedClaimDraft:
     form, whose length would not match the quote's offsets."""
     conditions = tuple(Condition(nfc(c.key), nfc(c.value), nfc(c.quote_text)) for c in draft.conditions)
     return ExtractedClaimDraft(nfc(draft.claim_text), quote, conditions)
+
+
+# The model call a NOT_ENOUGH_TIME answer names, by the purpose of the call that was refused.
+_CALL_NAMES: dict[str, str] = {"extract": "extraction", "judge": "judging", "embed": "embedding"}
+
+
+def _not_enough_time(purpose: str) -> str:
+    """The NOT_ENOUGH_TIME message. It names the call that was not made, and claims nothing of the calls before it: an
+    extraction already made is charged when the judging call is the one refused."""
+    call = _CALL_NAMES.get(purpose, "model")
+    return (
+        f"the request had too little time left for the {call} call, so that call was not made; the text is stored, "
+        "and the same call may be sent again"
+    )
 
 
 def _is_scope_type(value: str) -> TypeIs[ScopeType]:
