@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Annotated, Any, cast, get_args, override
 
 import anyio
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from mcp.server.mcpserver import Context, Resolve
@@ -47,7 +48,7 @@ from dure_mem.errors import (
 )
 from dure_mem.ports.audit import AuditPort, EntryRefusal, EntryRejection
 from tests.auth_world import NOW, AuditRow, MemoryAudit, World
-from tests.db import SQL_DIR
+from tests.db import SQL_DIR, DbUnderTest
 from tests.mcp_http_client import INITIALIZE, post, rpc
 from tests.untyped import JsonObject, json_list, json_object
 
@@ -344,6 +345,7 @@ EXPECTED_RULES: dict[str, tuple[frozenset[Scope], bool]] = {
     "memory_retract": (frozenset({"memory:retract"}), False),
     "memory_delete": (frozenset({"memory:delete"}), True),
     "memory_policy": (frozenset({"memory:policy"}), True),
+    "memory_admin": (frozenset({"memory:admin"}), True),
 }
 
 
@@ -498,8 +500,14 @@ def sql_check_values(column: str) -> set[str]:
     return set(re.findall(r"'([^']+)'", match.group(1)))
 
 
-def test_the_tool_table_matches_the_audit_log_tool_check() -> None:
-    assert set(TOOL_RULES) == sql_check_values("tool")
+def test_the_tool_table_matches_the_audit_log_tool_check(fresh_db: DbUnderTest) -> None:
+    # Read from a migrated database, not from 001: a later migration replaces the constraint.
+    with psycopg.connect(fresh_db.migrator_url) as conn:
+        [(definition,)] = conn.execute(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint"
+            " WHERE conrelid = 'decision_audit_log'::regclass AND conname = 'decision_audit_log_tool_check'"
+        ).fetchall()
+    assert set(TOOL_RULES) == set(re.findall(r"'([^']+)'", str(definition)))
 
 
 def test_every_entry_rejection_is_an_audit_log_result() -> None:

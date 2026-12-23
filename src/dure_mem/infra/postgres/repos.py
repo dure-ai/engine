@@ -13,6 +13,7 @@ method takes a scope (_require_own_scope) or a record id (_own_scope_filter)."""
 import json
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import get_args
 
 from psycopg import sql
@@ -34,6 +35,7 @@ from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRefusa
 from dure_mem.ports.embedder import EMBEDDING_DIM, Vector
 from dure_mem.ports.llm import Condition, ExistingKnowledgeBrief
 from dure_mem.ports.store import (
+    DiscardReason,
     Lease,
     LineageInput,
     LineageInputType,
@@ -41,6 +43,7 @@ from dure_mem.ports.store import (
     LiveStatus,
     Neighbour,
     NewRecord,
+    WaitingRecord,
 )
 
 # The SQL form of domain.access.can_see_scope. It is written apart from that function on purpose:
@@ -795,3 +798,77 @@ class PgSuppressions:
             ).format(_SAME_SCOPE)
             rows = await self._session.rows(query, {**_scope_params(scope), "hmacs": wanted}, _QuoteHmac)
             return frozenset(row.quote_norm_hmac for row in rows)
+
+
+# The rows WaitingRecords reaches: memory_record records that wait for judging. A record a request or the retry job
+# holds is collected, so an admin's write never races a lease.
+_WAITING = sql.SQL("source_kind = 'mcp_record' AND ingest_status = 'judging_pending'")
+
+
+@dataclass(frozen=True)
+class _WaitingRow:
+    record_id: int
+    scope_type: ScopeType
+    owner_id: str
+    org_id: str
+    code: str | None
+    retry_count: int
+    due_at: datetime | None
+
+    def to_waiting_record(self) -> WaitingRecord:
+        scope = ScopeRef(self.org_id, self.scope_type, self.owner_id)
+        return WaitingRecord(self.record_id, scope, self.code or "", self.retry_count, self.due_at)
+
+
+@dataclass(frozen=True)
+class _RecordId:
+    record_id: int
+
+
+@dataclass(frozen=True)
+class PgWaitingRecords:
+    """raw_records in judging_pending, for an admin under admin review: the whole org, never another one."""
+
+    _session: Session
+    _admission: Admission
+
+    def _visible(self) -> tuple[sql.SQL, dict[str, str]]:
+        if not self._admission.admin_review:
+            raise StoreAccessError("records that wait for judging are reviewed under admin review only")
+        return _scope_filter(self._admission)
+
+    async def waiting(self, *, limit: int) -> list[WaitingRecord]:
+        with self._session.guarded():
+            scope, params = self._visible()
+            query = sql.SQL(
+                "SELECT record_id, scope_type, owner_id, org_id, last_error_code AS code, retry_count,"
+                + " next_retry_at AS due_at FROM raw_records WHERE {scope} AND {waiting}"
+                + " ORDER BY next_retry_at IS NOT NULL, next_retry_at, record_id LIMIT %(limit)s"
+            ).format(scope=scope, waiting=_WAITING)
+            rows = await self._session.rows(query, {**params, "limit": limit}, _WaitingRow)
+            return [row.to_waiting_record() for row in rows]
+
+    async def retry_now(self, record_id: int) -> bool:
+        return await self._update(
+            record_id,
+            sql.SQL("next_retry_at = now(), retry_count = 0, provenance = provenance - 'admin_notified_at'"),
+            {},
+        )
+
+    async def discard(self, record_id: int, reason: DiscardReason) -> bool:
+        assignments = sql.SQL(
+            "ingest_status = 'discarded', next_retry_at = NULL, provenance = provenance || jsonb_build_object("
+            + "'discard_reason', %(reason)s::text, 'discarded_by', %(admin)s::text, 'discarded_at', now())"
+        )
+        return await self._update(
+            record_id, assignments, {"reason": reason, "admin": self._admission.caller.principal_id}
+        )
+
+    async def _update(self, record_id: int, assignments: Query, extra: dict[str, object]) -> bool:
+        with self._session.guarded():
+            scope, params = self._visible()
+            query = sql.SQL(
+                "UPDATE raw_records SET {assignments} WHERE record_id = %(record_id)s AND {scope} AND {waiting}"
+                + " RETURNING record_id"
+            ).format(assignments=assignments, scope=scope, waiting=_WAITING)
+            return bool(await self._session.rows(query, {**params, **extra, "record_id": record_id}, _RecordId))

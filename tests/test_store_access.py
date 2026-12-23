@@ -202,6 +202,7 @@ async def test_a_unit_of_work_offers_no_way_to_end_its_transaction(store: PgStor
         "revision_sources",
         "set_local",
         "suppressions",
+        "waiting_records",
     ]
 
 

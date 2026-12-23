@@ -166,6 +166,45 @@ class RecordWriter(Protocol):
         ...
 
 
+# Why an admin discards a record that waits for judging. not_knowledge: the text holds nothing to keep. duplicate: the
+# same knowledge came in another record. unprocessable: the model cannot answer for this text, as when it gives an
+# invalid response every time. other: none of these; the admin keeps the details elsewhere.
+DiscardReason = Literal["not_knowledge", "duplicate", "unprocessable", "other"]
+
+
+@dataclass(frozen=True)
+class WaitingRecord:
+    """A memory_record record in judging_pending, as an admin reviews it: never its text. code is its last_error_code,
+    retry_count the timed retries it has had, and due_at when the judging retry job takes it next, or None when it
+    waits for an admin."""
+
+    record_id: int
+    scope: ScopeRef
+    code: str
+    retry_count: int
+    due_at: datetime | None
+
+
+class WaitingRecords(Protocol):
+    """The memory_record records that wait for judging, for an admin under admin review: only rows the transaction may
+    see, and only in judging_pending. A record a request or the retry job is working on is collected, so none of these
+    methods reaches it. Each method refuses a transaction without admin review with StoreAccessError."""
+
+    async def waiting(self, *, limit: int) -> list[WaitingRecord]:
+        """Those waiting for an admin first, then the rest by when they are due, each group by record id."""
+        ...
+
+    async def retry_now(self, record_id: int) -> bool:
+        """Make the record due now with its timed retries reset, so the judging retry job takes it at its next visit
+        and an admin is told again if it comes back. False, changing nothing, when no such record waits."""
+        ...
+
+    async def discard(self, record_id: int, reason: DiscardReason) -> bool:
+        """Set the record discarded and keep reason, the admin and the time in its provenance. The text is kept, and
+        the same text sent again makes a new record. False, changing nothing, when no such record waits."""
+        ...
+
+
 class SuppressionReader(Protocol):
     async def suppressed_quotes(self, scope: ScopeRef, quote_hmacs: Collection[bytes]) -> frozenset[bytes]:
         """Those of quote_hmacs that suppressed_hmacs holds for this scope. Refuses a scope the caller may not see
@@ -285,6 +324,9 @@ class UnitOfWork(Protocol):
 
     @property
     def suppressions(self) -> SuppressionReader: ...
+
+    @property
+    def waiting_records(self) -> WaitingRecords: ...
 
     @property
     def embed_cache(self) -> EmbedCache: ...
