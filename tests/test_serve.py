@@ -310,6 +310,21 @@ def test_serve_stops_with_exit_2_when_its_port_is_in_use(
     assert capsys.readouterr().err.endswith("dure-serve: the server could not start; the log line above says why\n")
 
 
+@pytest.mark.parametrize("code", [0, 1, 7, "stopped by a library"], ids=["zero", "one", "seven", "text"])
+def test_serve_passes_on_an_exit_that_is_not_the_servers_startup_failure(
+    fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str], code: int | str
+) -> None:
+    async def leave(_app: FastAPI) -> None:
+        raise SystemExit(code)
+
+    fake_uvicorn.exercise = leave
+    env.setenv("DURE_DB_URL", fresh_db.app_url)
+    with pytest.raises(SystemExit) as exited:
+        _ = server.main([])
+    assert exited.value.code == code
+    assert "the server could not start" not in capsys.readouterr().err
+
+
 def test_serve_stops_with_exit_2_on_a_role_that_is_not_dure_app(
     fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager
 
 import anyio
 import uvicorn
+import uvicorn.config
 from fastapi import FastAPI, Response
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -172,10 +173,12 @@ async def _serve(url: str, pool_settings: PoolSettings, settings: ServerSettings
             workers=1,
         )
         await uvicorn.Server(config).serve()
-    except SystemExit:
-        # uvicorn ends the process itself, with its own status 3, when it cannot start: the port is in use, or the
-        # app's startup failed. It has logged the reason. Starting again does not fix either, and 3 is another
-        # failure in the engine's table.
+    except SystemExit as e:
+        # uvicorn ends the process itself, with its own status, when it cannot start: the port is in use, or the
+        # app's startup failed. It has logged the reason. Starting again does not fix either, and that number is
+        # another failure in the engine's table. Any other exit is not uvicorn's startup failure and goes on.
+        if e.code != uvicorn.config.STARTUP_FAILURE:
+            raise
         return _stop(SETUP, "the server could not start; the log line above says why")
     finally:
         await _close_out_of_reach_of_ctrl_c(pool)
