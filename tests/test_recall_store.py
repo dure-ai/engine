@@ -2,7 +2,7 @@
 read the answer is built from. Each applies the caller's scopes and the pinned release before it ranks or limits."""
 
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 
 import psycopg
 import pytest
@@ -25,12 +25,10 @@ from tests.recall_db import (
     GLOBEX_ORG,
     TEAM_A,
     TEAM_B,
-    add_passage,
+    RecallSeed,
     confirm,
-    confirmed,
     delete,
     hold,
-    in_every_bucket,
     publish,
     retract,
 )
@@ -83,14 +81,13 @@ def scores(hits: list[KeywordHit]) -> dict[int, float]:
 
 
 @pytest.fixture
-def corpus(seeded: Seeded) -> dict[str, int]:
+async def corpus(recall_seed: RecallSeed) -> dict[str, int]:
     """Three passages in bob's scopes; the seed's own revisions have no index and are not searched."""
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        return {
-            "a": confirmed(conn, TEAM_A, "deploy freeze friday"),
-            "b": confirmed(conn, BOB_PERSONAL, "deploy window"),
-            "c": confirmed(conn, ACME, "lunch menu friday friday"),
-        }
+    return {
+        "a": await recall_seed.confirmed(TEAM_A, "deploy freeze friday"),
+        "b": await recall_seed.confirmed(BOB_PERSONAL, "deploy window"),
+        "c": await recall_seed.confirmed(ACME, "lunch menu friday friday"),
+    }
 
 
 async def test_keyword_scores_match_hand_computed_bm25(store: PgStore, corpus: dict[str, int]) -> None:
@@ -113,47 +110,59 @@ async def test_a_term_found_nowhere_has_no_keyword_candidates(store: PgStore, co
     assert await keyword(store, BOB, "kubernetes") == []
 
 
-def _other_team(conn: Connection) -> None:
-    _ = confirmed(conn, TEAM_B, "deploy deploy friday and a much longer passage than any of bob's")
+async def test_a_one_syllable_word_scores_the_passage_it_starts(store: PgStore, recall_seed: RecallSeed) -> None:
+    """Confirm stores passage_terms, so "집" of "집에" is a term of the passage as well as a query term."""
+    revision = await recall_seed.confirmed(TEAM_A, "집에 책상이 있다")
+
+    hits = await keyword(store, BOB, "집")
+
+    assert [hit.revision_id for hit in hits] == [revision]
+    assert hits[0].score > 0
 
 
-def _other_org(conn: Connection) -> None:
-    _ = confirmed(conn, GLOBEX_ORG, "deploy friday")
+async def _other_team(seed: RecallSeed) -> None:
+    _ = await seed.confirmed(TEAM_B, "deploy deploy friday and a much longer passage than any of bob's")
+
+
+async def _other_org(seed: RecallSeed) -> None:
+    _ = await seed.confirmed(GLOBEX_ORG, "deploy friday")
     # Release ids are global: acme's pointer moves past the other org's release, so only the org condition keeps the
     # row out.
-    publish(conn, "acme-org", add_release(conn, "acme-org", "hold"))
+    publish(seed.conn, "acme-org", add_release(seed.conn, "acme-org", "hold"))
 
 
-def _other_personal(conn: Connection) -> None:
-    _ = confirmed(conn, CAROL_PERSONAL, "friday friday friday")
+async def _other_personal(seed: RecallSeed) -> None:
+    _ = await seed.confirmed(CAROL_PERSONAL, "friday friday friday")
 
 
-def _newer_release(conn: Connection) -> None:
+async def _newer_release(seed: RecallSeed) -> None:
     """Visible scope, but added by a release the pointer has not reached."""
-    _ = add_passage(conn, TEAM_A, "deploy deploy deploy friday", release=confirm(conn, TEAM_A))
+    _ = await seed.add_passage(TEAM_A, "deploy deploy deploy friday", release=confirm(seed.conn, TEAM_A))
 
 
-def _superseded(conn: Connection) -> None:
+async def _superseded(seed: RecallSeed) -> None:
     """Visible scope, but closed by a release the pointer has reached."""
-    revision = confirmed(conn, TEAM_A, "deploy deploy friday")
-    release = confirm(conn, TEAM_A)
-    _ = conn.execute("UPDATE knowledge_revisions SET to_release_id = %s WHERE revision_id = %s", (release, revision))
-    publish(conn, "acme-org", release)
+    revision = await seed.confirmed(TEAM_A, "deploy deploy friday")
+    release = confirm(seed.conn, TEAM_A)
+    _ = seed.conn.execute(
+        "UPDATE knowledge_revisions SET to_release_id = %s WHERE revision_id = %s", (release, revision)
+    )
+    publish(seed.conn, "acme-org", release)
 
 
-def _retracted(conn: Connection) -> None:
-    retract(conn, confirmed(conn, TEAM_A, "deploy friday tuesday"))
+async def _retracted(seed: RecallSeed) -> None:
+    retract(seed.conn, await seed.confirmed(TEAM_A, "deploy friday tuesday"))
 
 
-def _held(conn: Connection) -> None:
-    hold(conn, confirmed(conn, ACME, "deploy freeze"))
+async def _held(seed: RecallSeed) -> None:
+    hold(seed.conn, await seed.confirmed(ACME, "deploy freeze"))
 
 
-def _deleted(conn: Connection) -> None:
-    delete(conn, confirmed(conn, BOB_PERSONAL, "deploy friday"))
+async def _deleted(seed: RecallSeed) -> None:
+    delete(seed.conn, await seed.confirmed(BOB_PERSONAL, "deploy friday"))
 
 
-INVISIBLE: list[Callable[[Connection], None]] = [
+INVISIBLE: list[Callable[[RecallSeed], Awaitable[None]]] = [
     _other_team,
     _other_org,
     _other_personal,
@@ -167,21 +176,21 @@ INVISIBLE: list[Callable[[Connection], None]] = [
 
 @pytest.mark.parametrize("add", INVISIBLE, ids=[f.__name__.lstrip("_") for f in INVISIBLE])
 async def test_invisible_rows_do_not_change_visible_scores(
-    store: PgStore, seeded: Seeded, corpus: dict[str, int], add: Callable[[Connection], None]
+    store: PgStore, recall_seed: RecallSeed, corpus: dict[str, int], add: Callable[[RecallSeed], Awaitable[None]]
 ) -> None:
     before = await keyword(store, BOB, "deploy friday")
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        add(conn)
+    await add(recall_seed)
     after = await keyword(store, BOB, "deploy friday")
 
     assert after == before
 
 
-async def test_a_visible_row_does_change_the_scores(store: PgStore, seeded: Seeded, corpus: dict[str, int]) -> None:
+async def test_a_visible_row_does_change_the_scores(
+    store: PgStore, recall_seed: RecallSeed, corpus: dict[str, int]
+) -> None:
     """So the test above would see a change if the statistics took in more rows than the caller's."""
     before = await keyword(store, BOB, "deploy friday")
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        _ = confirmed(conn, TEAM_A, "something else entirely")
+    _ = await recall_seed.confirmed(TEAM_A, "something else entirely")
     after = await keyword(store, BOB, "deploy friday")
 
     assert scores(after)[corpus["a"]] != scores(before)[corpus["a"]]
@@ -199,9 +208,9 @@ async def test_k_keeps_the_best_keyword_hits(store: PgStore, corpus: dict[str, i
     assert [hit.revision_id for hit in await keyword(store, BOB, "deploy friday", k=2)] == [corpus["a"], corpus["c"]]
 
 
-async def test_equal_keyword_scores_are_ordered_by_revision_id(store: PgStore, seeded: Seeded) -> None:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        first, second = (confirmed(conn, TEAM_A, "deploy freeze") for _ in range(2))
+async def test_equal_keyword_scores_are_ordered_by_revision_id(store: PgStore, recall_seed: RecallSeed) -> None:
+    first = await recall_seed.confirmed(TEAM_A, "deploy freeze")
+    second = await recall_seed.confirmed(TEAM_A, "deploy freeze")
     hits = await keyword(store, BOB, "deploy")
 
     assert hits[0].score == hits[1].score
@@ -236,30 +245,30 @@ def _cosine(a: Vector, b: Vector) -> float:
     return 1 - sum(x * y for x, y in zip(a, b, strict=True)) / (math.hypot(*a) * math.hypot(*b))
 
 
-async def test_vector_candidates_match_brute_force_cosine(store: PgStore, seeded: Seeded) -> None:
+async def test_vector_candidates_match_brute_force_cosine(store: PgStore, recall_seed: RecallSeed) -> None:
     texts = ["deploy freeze friday", "deploy window", "lunch menu", "friday release train", "on call rota"]
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        ids = {confirmed(conn, TEAM_A, text): text for text in texts}
+    ids = {await recall_seed.confirmed(TEAM_A, text): text for text in texts}
     query = hash_vector("deploy on friday")
     expected = sorted(ids, key=lambda i: (_cosine(query, hash_vector(ids[i])), i))
 
     assert await nearest(store, BOB, "deploy on friday") == expected
 
 
-async def test_vector_candidates_with_a_scope_type_come_from_that_scope_only(store: PgStore, seeded: Seeded) -> None:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        mine = confirmed(conn, BOB_PERSONAL, "deploy window")
-        _ = [confirmed(conn, scope, "deploy window") for scope in (TEAM_A, ACME)]
+async def test_vector_candidates_with_a_scope_type_come_from_that_scope_only(
+    store: PgStore, recall_seed: RecallSeed
+) -> None:
+    mine = await recall_seed.confirmed(BOB_PERSONAL, "deploy window")
+    _ = [await recall_seed.confirmed(scope, "deploy window") for scope in (TEAM_A, ACME)]
 
     assert await nearest(store, BOB, "deploy window", scope_type="personal") == [mine]
 
 
 async def test_the_vector_query_does_not_use_the_optional_hnsw_index(
-    store: PgStore, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+    store: PgStore, seeded: Seeded, recall_seed: RecallSeed, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The index sql/001 offers for later is on a halfvec expression; the exact search orders by the column."""
+    _ = await recall_seed.confirmed(TEAM_A, "deploy freeze friday")
     with psycopg.connect(seeded.db.migrator_url) as conn:
-        _ = confirmed(conn, TEAM_A, "deploy freeze friday")
         _ = conn.execute(
             "CREATE INDEX knowledge_revisions_emb_hnsw_idx ON knowledge_revisions"
             " USING hnsw ((emb::halfvec(1024)) halfvec_cosine_ops)"
@@ -291,9 +300,8 @@ SHARED = "shared rollout checklist"
 
 
 @pytest.fixture
-def everywhere(seeded: Seeded) -> dict[int, ScopeRef]:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        return in_every_bucket(conn, SHARED)
+async def everywhere(recall_seed: RecallSeed) -> dict[int, ScopeRef]:
+    return await recall_seed.in_every_bucket(SHARED)
 
 
 CALLERS = callers()
@@ -328,14 +336,13 @@ async def test_the_final_read_of_every_caller_matches_the_oracle(
 
 
 @pytest.fixture
-def crowded(seeded: Seeded) -> list[int]:
+async def crowded(recall_seed: RecallSeed) -> list[int]:
     """Bob's three passages, and more closer and better-scoring passages in another team than either list holds."""
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        release = confirm(conn, TEAM_B)
-        for _ in range(DEPTH + 10):
-            _ = add_passage(conn, TEAM_B, "deploy deploy friday", release=release)
-        publish(conn, "acme-org", release)
-        return [confirmed(conn, scope, "deploy on a friday afternoon") for scope in (TEAM_A, BOB_PERSONAL, ACME)]
+    release = confirm(recall_seed.conn, TEAM_B)
+    for _ in range(DEPTH + 10):
+        _ = await recall_seed.add_passage(TEAM_B, "deploy deploy friday", release=release)
+    publish(recall_seed.conn, "acme-org", release)
+    return [await recall_seed.confirmed(scope, "deploy on a friday afternoon") for scope in (TEAM_A, BOB_PERSONAL, ACME)]
 
 
 async def test_out_of_scope_rows_take_no_keyword_slot(store: PgStore, crowded: list[int]) -> None:
@@ -359,13 +366,11 @@ async def test_admin_review_does_not_widen_the_recall_reads(store: PgStore, ever
 # Release and status at the final read
 
 
-async def test_a_revision_appears_only_from_its_confirm_release(store: PgStore, seeded: Seeded) -> None:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        release = confirm(conn, TEAM_A)
-        revision = add_passage(conn, TEAM_A, "deploy freeze friday", release=release)
+async def test_a_revision_appears_only_from_its_confirm_release(store: PgStore, recall_seed: RecallSeed) -> None:
+    release = confirm(recall_seed.conn, TEAM_A)
+    revision = await recall_seed.add_passage(TEAM_A, "deploy freeze friday", release=release)
     before = (await keyword(store, BOB, "deploy"), await nearest(store, BOB, "deploy"), await recalled(store, BOB, [revision]))
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        publish(conn, "acme-org", release)
+    publish(recall_seed.conn, "acme-org", release)
     after = [row.revision_id for row in await recalled(store, BOB, [revision])]
 
     assert before == ([], [], [])
@@ -374,28 +379,25 @@ async def test_a_revision_appears_only_from_its_confirm_release(store: PgStore, 
 
 @pytest.mark.parametrize("drop", [retract, hold, delete], ids=["retracted", "held", "deleted"])
 async def test_the_final_read_drops_a_revision_taken_out_after_the_pin(
-    store: PgStore, seeded: Seeded, drop: Callable[[Connection, int], None]
+    store: PgStore, recall_seed: RecallSeed, drop: Callable[[Connection, int], None]
 ) -> None:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        kept = confirmed(conn, TEAM_A, "deploy freeze friday")
-        gone = confirmed(conn, TEAM_A, "deploy window friday")
+    kept = await recall_seed.confirmed(TEAM_A, "deploy freeze friday")
+    gone = await recall_seed.confirmed(TEAM_A, "deploy window friday")
     async with store.read_tx(BOB) as uow:
         release = await uow.releases.current_id()
-        with psycopg.connect(seeded.db.migrator_url) as conn:
-            drop(conn, gone)
+        drop(recall_seed.conn, gone)
         rows = await uow.knowledge.recalled([kept, gone], release)
 
     assert [row.revision_id for row in rows] == [kept]
 
 
-async def test_the_final_read_returns_every_field_of_the_answer(store: PgStore, seeded: Seeded) -> None:
+async def test_the_final_read_returns_every_field_of_the_answer(store: PgStore, recall_seed: RecallSeed) -> None:
     conditions = (Condition("env", "prod", "in prod"),)
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        release = confirm(conn, TEAM_A, mode="auto")
-        revision = add_passage(
-            conn, TEAM_A, "deploy freeze", release=release, conditions=conditions, records=[7, 9], external=["doc-1"]
-        )
-        publish(conn, "acme-org", release)
+    release = confirm(recall_seed.conn, TEAM_A, mode="auto")
+    revision = await recall_seed.add_passage(
+        TEAM_A, "deploy freeze", release=release, conditions=conditions, records=[7, 9], external=["doc-1"]
+    )
+    publish(recall_seed.conn, "acme-org", release)
     [row] = await recalled(store, BOB, [revision])
 
     assert row == RecalledRevision(
@@ -411,9 +413,8 @@ async def test_the_final_read_returns_every_field_of_the_answer(store: PgStore, 
     )
 
 
-async def test_a_human_decision_is_read_as_human(store: PgStore, seeded: Seeded) -> None:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        revision = confirmed(conn, TEAM_A, "deploy freeze", mode="human")
+async def test_a_human_decision_is_read_as_human(store: PgStore, recall_seed: RecallSeed) -> None:
+    revision = await recall_seed.confirmed(TEAM_A, "deploy freeze", mode="human")
 
     assert [row.decision_mode for row in await recalled(store, BOB, [revision])] == ["human"]
 
@@ -434,9 +435,8 @@ async def test_the_final_read_of_no_ids_is_empty(store: PgStore) -> None:
 # Per-request settings
 
 
-async def test_a_recall_leaves_no_session_setting_on_the_connection(seeded: Seeded) -> None:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        revision = confirmed(conn, TEAM_A, "deploy freeze friday")
+async def test_a_recall_leaves_no_session_setting_on_the_connection(seeded: Seeded, recall_seed: RecallSeed) -> None:
+    revision = await recall_seed.confirmed(TEAM_A, "deploy freeze friday")
     # transaction_* settings belong to one transaction, which sets them each time it starts (SET TRANSACTION READ ONLY).
     query = (
         "SELECT name, setting FROM pg_settings WHERE source = 'session' AND name NOT LIKE 'transaction\\_%' ORDER BY name"

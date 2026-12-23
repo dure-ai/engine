@@ -24,7 +24,7 @@ from tests.auth_world import MemoryAudit, World
 from tests.db import DbUnderTest
 from tests.handoffs import Handoffs, counting_handoffs
 from tests.mcp_http_client import serving
-from tests.recall_db import add_passage, confirm, publish
+from tests.recall_db import confirm, open_seed, publish
 from tests.served_engine import SolarStub, issued_tokens, recall, record, served_engine
 
 pytestmark = pytest.mark.anyio
@@ -136,10 +136,10 @@ async def test_a_recall_end_to_end_hands_nothing_to_a_thread(
     event loop."""
     _, reader = issued_tokens(fresh_db, monkeypatch, capsys)
     team = ScopeRef("acme", "team", "core")
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        release = confirm(conn, team)
-        revision = add_passage(conn, team, "No deploys on Thursday", release=release, model=EMBED_PASSAGE_MODEL)
-        publish(conn, "acme", release)
+    async with open_seed(fresh_db) as seed:
+        release = confirm(seed.conn, team)
+        revision = await seed.add_passage(team, "No deploys on Thursday", release=release, model=EMBED_PASSAGE_MODEL)
+        publish(seed.conn, "acme", release)
     stub = SolarStub()
     async with served_engine(fresh_db, ServerSettings(), stub) as client:
         with counting_handoffs(monkeypatch) as handoffs:

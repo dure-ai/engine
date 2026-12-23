@@ -12,7 +12,7 @@ from dure_mem.domain.access import can_see_scope
 from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.uow import PgStore
-from tests.recall_db import in_every_bucket
+from tests.recall_db import RecallSeed
 from tests.store_db import Seeded, buckets, caller, caller_id, callers
 
 pytestmark = pytest.mark.anyio
@@ -84,9 +84,8 @@ RECALL_CALLERS = callers()
 
 
 @pytest.fixture
-def indexed(seeded: Seeded) -> dict[int, ScopeRef]:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        return in_every_bucket(conn, "shared rollout plan")
+async def indexed(recall_seed: RecallSeed) -> dict[int, ScopeRef]:
+    return await recall_seed.in_every_bucket("shared rollout plan")
 
 
 @pytest.mark.parametrize("who", RECALL_CALLERS, ids=[caller_id(c) for c in RECALL_CALLERS])

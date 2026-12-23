@@ -3,7 +3,6 @@
 from collections.abc import AsyncIterator
 from functools import partial
 
-import psycopg
 import pytest
 from httpx2 import AsyncClient
 
@@ -17,7 +16,7 @@ from dure_mem.infra.postgres.uow import PgStore
 from tests.auth_world import MemoryAudit, World
 from tests.db import DbUnderTest
 from tests.mcp_http_client import answer, apost, call_tool, rpc, serving, tool_error
-from tests.recall_db import add_passage, confirm, confirmed, publish, start_org
+from tests.recall_db import RecallSeed, confirm, open_seed, publish, start_org
 from tests.store_db import open_store
 from tests.untyped import json_list, json_object
 
@@ -48,29 +47,33 @@ ITEM_KEYS = {
 
 
 @pytest.fixture
-def visible(fresh_db: DbUnderTest) -> dict[str, int]:
+async def seed(fresh_db: DbUnderTest) -> AsyncIterator[RecallSeed]:
+    async with open_seed(fresh_db) as seed_on_db:
+        yield seed_on_db
+
+
+@pytest.fixture
+async def visible(seed: RecallSeed) -> dict[str, int]:
     """A matching passage in each of alice's scopes and in four scopes she may not see."""
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        for org in (ORG, "org-2"):
-            _ = start_org(conn, org)
-        for scope in HIDDEN:
-            _ = confirmed(conn, scope, "deploy freeze friday")
-        release = confirm(conn, TEAM_A, mode="auto")
-        team = add_passage(
-            conn,
-            TEAM_A,
-            "deploy freeze friday",
-            release=release,
-            conditions=(Condition("env", "prod", "in prod"),),
-            records=[11],
-            external=["doc-1"],
-        )
-        publish(conn, ORG, release)
-        return {
-            "team": team,
-            "personal": confirmed(conn, ALICE, "deploy freeze on friday"),
-            "org": confirmed(conn, WHOLE_ORG, "deploy window"),
-        }
+    for org in (ORG, "org-2"):
+        _ = start_org(seed.conn, org)
+    for scope in HIDDEN:
+        _ = await seed.confirmed(scope, "deploy freeze friday")
+    release = confirm(seed.conn, TEAM_A, mode="auto")
+    team = await seed.add_passage(
+        TEAM_A,
+        "deploy freeze friday",
+        release=release,
+        conditions=(Condition("env", "prod", "in prod"),),
+        records=[11],
+        external=["doc-1"],
+    )
+    publish(seed.conn, ORG, release)
+    return {
+        "team": team,
+        "personal": await seed.confirmed(ALICE, "deploy freeze on friday"),
+        "org": await seed.confirmed(WHOLE_ORG, "deploy window"),
+    }
 
 
 @pytest.fixture
@@ -125,6 +128,18 @@ async def test_a_member_gets_only_their_visible_scopes_with_every_field(
     assert (result["abstained"], type(result["release_id"])) == (False, int)
 
 
+async def test_a_one_syllable_query_finds_the_passage_whose_word_it_starts(
+    client: AsyncClient, world: World, seed: RecallSeed, visible: dict[str, int]
+) -> None:
+    """Confirm indexes "집" of "집에" as a term. The query vector shares no word with any passage, so without the
+    term the older passages alice sees would come first."""
+    revision = await seed.confirmed(TEAM_A, "집에 책상이 있다")
+
+    result = answer(await call(client, world.issue(), {"query": "집"}))
+
+    assert json_object(json_list(result["items"])[0])["revision_id"] == revision
+
+
 @pytest.mark.parametrize("scope", ["personal", "team", "org"])
 async def test_scope_narrows_the_search_to_the_callers_scope_of_that_type(
     client: AsyncClient, world: World, visible: dict[str, int], scope: str
@@ -134,19 +149,17 @@ async def test_scope_narrows_the_search_to_the_callers_scope_of_that_type(
     assert [json_object(item)["revision_id"] for item in json_list(result["items"])] == [visible[scope]]
 
 
-async def test_k_defaults_to_six(client: AsyncClient, world: World, fresh_db: DbUnderTest) -> None:
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        _ = start_org(conn, ORG)
-        for n in range(8):
-            _ = confirmed(conn, TEAM_A, f"deploy note {n}")
+async def test_k_defaults_to_six(client: AsyncClient, world: World, seed: RecallSeed) -> None:
+    _ = start_org(seed.conn, ORG)
+    for n in range(8):
+        _ = await seed.confirmed(TEAM_A, f"deploy note {n}")
     result = answer(await call(client, world.issue(), {"query": "deploy"}))
 
     assert len(json_list(result["items"])) == 6
 
 
-async def test_nothing_to_find_abstains(client: AsyncClient, world: World, fresh_db: DbUnderTest) -> None:
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        _ = start_org(conn, ORG)
+async def test_nothing_to_find_abstains(client: AsyncClient, world: World, seed: RecallSeed) -> None:
+    _ = start_org(seed.conn, ORG)
     result = answer(await call(client, world.issue(), {"query": "deploy"}))
 
     assert (result["abstained"], result["items"]) == (True, [])

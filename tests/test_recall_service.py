@@ -26,7 +26,7 @@ from dure_mem.infra.postgres.search_repo import PgRevisionSearch
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.embedder import EmbeddedPassages, EmbeddedQuery
 from dure_mem.ports.store import KeywordHit, RecalledRevision
-from tests.recall_db import ACME, BOB_PERSONAL, TEAM_A, confirmed, retract, supersede
+from tests.recall_db import ACME, BOB_PERSONAL, TEAM_A, RecallSeed, retract
 from tests.store_db import Seeded, caller, current_release, terminate_app_connections
 
 pytestmark = pytest.mark.anyio
@@ -44,13 +44,12 @@ def ids(recall: Recall) -> list[int]:
 
 
 @pytest.fixture
-def passages(seeded: Seeded) -> dict[str, int]:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        return {
-            "freeze": confirmed(conn, TEAM_A, "deploy freeze on friday"),
-            "window": confirmed(conn, BOB_PERSONAL, "deploy window is tuesday"),
-            "lunch": confirmed(conn, ACME, "lunch menu"),
-        }
+async def passages(recall_seed: RecallSeed) -> dict[str, int]:
+    return {
+        "freeze": await recall_seed.confirmed(TEAM_A, "deploy freeze on friday"),
+        "window": await recall_seed.confirmed(BOB_PERSONAL, "deploy window is tuesday"),
+        "lunch": await recall_seed.confirmed(ACME, "lunch menu"),
+    }
 
 
 @pytest.fixture
@@ -98,10 +97,9 @@ async def test_a_query_without_terms_is_answered_from_the_vector_list(
 
 
 async def test_an_nfd_query_is_searched_by_its_nfc_terms(
-    service: RecallService, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+    service: RecallService, recall_seed: RecallSeed, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        revision = confirmed(conn, TEAM_A, "배포 일정")
+    revision = await recall_seed.confirmed(TEAM_A, "배포 일정")
     seen: list[Sequence[str]] = []
     original = PgRevisionSearch.by_terms
 
@@ -116,11 +114,28 @@ async def test_an_nfd_query_is_searched_by_its_nfc_terms(
     assert ids(recall) == [revision]
 
 
+async def test_a_one_syllable_query_finds_the_passage_whose_word_it_starts(
+    service: RecallService, recall_seed: RecallSeed
+) -> None:
+    """"집" is not a word of "집에 책상이 있다", but confirm indexes the first syllable of "집에" as a term. The query
+    vector shares no word with either passage, so the vector list alone puts the older one first."""
+    _ = await recall_seed.confirmed(TEAM_A, "회의실에 의자가 있다")
+    revision = await recall_seed.confirmed(TEAM_A, "집에 책상이 있다")
+
+    recall = await service.recall(BOB, "집", k=6)
+
+    assert ids(recall)[0] == revision
+
+
 # A release published or a revision retracted while the request runs
 
 
 async def test_a_release_published_between_the_searches_is_not_seen(
-    service: RecallService, seeded: Seeded, passages: dict[str, int], monkeypatch: pytest.MonkeyPatch
+    service: RecallService,
+    seeded: Seeded,
+    recall_seed: RecallSeed,
+    passages: dict[str, int],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pinned = acme_release(seeded)
     published: dict[str, int] = {}
@@ -128,10 +143,9 @@ async def test_a_release_published_between_the_searches_is_not_seen(
 
     async def publish_first(self: PgRevisionSearch, *args: object, **kw: object) -> object:
         # Between the keyword and the vector statement: a confirm replaces "freeze" with a closer passage.
-        with psycopg.connect(seeded.db.migrator_url) as conn:
-            published["release"], published["revision"] = supersede(
-                conn, passages["freeze"], TEAM_A, "deploy freeze on friday afternoons"
-            )
+        published["release"], published["revision"] = await recall_seed.supersede(
+            passages["freeze"], TEAM_A, "deploy freeze on friday afternoons"
+        )
         return await original(self, *args, **kw)  # pyright: ignore[reportArgumentType]
 
     monkeypatch.setattr(PgRevisionSearch, "nearest", publish_first)
@@ -144,14 +158,13 @@ async def test_a_release_published_between_the_searches_is_not_seen(
 
 @pytest.fixture
 def freeze_retracted_before_the_final_read(
-    seeded: Seeded, passages: dict[str, int], monkeypatch: pytest.MonkeyPatch
+    recall_seed: RecallSeed, passages: dict[str, int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Retract "freeze" after both searches have run, just before the final read."""
     original = PgKnowledge.recalled
 
     async def retract_first(self: PgKnowledge, *args: object, **kw: object) -> object:
-        with psycopg.connect(seeded.db.migrator_url) as conn:
-            retract(conn, passages["freeze"])
+        retract(recall_seed.conn, passages["freeze"])
         return await original(self, *args, **kw)  # pyright: ignore[reportArgumentType]
 
     monkeypatch.setattr(PgKnowledge, "recalled", retract_first)
@@ -369,7 +382,11 @@ async def test_the_release_is_read_once_by_the_first_statement_of_the_only_read(
 
 
 async def test_a_lost_read_runs_again_at_the_release_current_then_without_a_second_embedding(
-    store: PgStore, seeded: Seeded, passages: dict[str, int], monkeypatch: pytest.MonkeyPatch
+    store: PgStore,
+    seeded: Seeded,
+    recall_seed: RecallSeed,
+    passages: dict[str, int],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     embedder = HashEmbedder()
     published: dict[str, int] = {}
@@ -377,10 +394,9 @@ async def test_a_lost_read_runs_again_at_the_release_current_then_without_a_seco
 
     async def lose_first(self: PgRevisionSearch, *args: object, **kw: object) -> object:
         if not published:
-            with psycopg.connect(seeded.db.migrator_url) as conn:
-                published["release"], published["revision"] = supersede(
-                    conn, passages["freeze"], TEAM_A, "deploy freeze on friday afternoons"
-                )
+            published["release"], published["revision"] = await recall_seed.supersede(
+                passages["freeze"], TEAM_A, "deploy freeze on friday afternoons"
+            )
             terminate_app_connections(seeded.db.migrator_url, seeded.db.name)
         return await original(self, *args, **kw)  # pyright: ignore[reportArgumentType]
 
