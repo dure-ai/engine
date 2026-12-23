@@ -46,7 +46,8 @@ class LoopHooks:
             self.to_thread_calls += 1
             return await original(*args, **kwargs)
 
-        AsyncIOBackend.run_sync_in_worker_thread = classmethod[type, ..., Awaitable[object]](counted_run_sync)  # pyright: ignore[reportAttributeAccessIssue]
+        counted = classmethod[type, ..., Awaitable[object]](counted_run_sync)
+        AsyncIOBackend.run_sync_in_worker_thread = counted  # pyright: ignore[reportAttributeAccessIssue]
 
     def _wrap_executor(self) -> None:
         original = cast(Callable[..., object], asyncio.base_events.BaseEventLoop.run_in_executor)
@@ -55,7 +56,8 @@ class LoopHooks:
             self.executor_calls += 1
             return original(loop, *args)
 
-        asyncio.base_events.BaseEventLoop.run_in_executor = counted_run_in_executor  # pyright: ignore[reportAttributeAccessIssue]
+        loop_class = asyncio.base_events.BaseEventLoop
+        loop_class.run_in_executor = counted_run_in_executor  # pyright: ignore[reportAttributeAccessIssue]
 
     def _wrap_handle(self) -> None:
         original: Callable[[asyncio.events.Handle], None] = asyncio.events.Handle._run

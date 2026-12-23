@@ -16,7 +16,7 @@ Four processes on one machine, plus Postgres:
 
 | process | module | what it is |
 |---|---|---|
-| bench server | `server.py` | the engine app as `dure-serve` builds it, in one uvicorn process, with two bench-only tools |
+| bench server | `server.py` | the engine app as `dure-serve` builds it, in one uvicorn process, plus two bench tools |
 | fake model | `stub_llm.py` | a Solar-shaped chat completions server with a latency drawn per request |
 | load generator | `loadgen.py` | N clients in a closed loop, each sending `tools/call` with a bearer token |
 | runner | `run.py` | starts the other three for one combination, waits for the work to drain, stops them |
@@ -42,8 +42,10 @@ a client should.
 
 The engine's own, unchanged: `create_app` (the request cap, the time limit, the bearer check, the MCP route),
 `DureMCPServer` and its entry checks, `TokenVerifier` on `pg_token_lookup`, `pg_entry_audit`, `open_pool`, `PgStore`,
-and `SolarLlm` on `PaidCalls` with `HttpTransport`, `BudgetGuard` and `pg_ledger_sink`. uvicorn runs with
-`dure-serve`'s options (the app object, one worker, no access log, no proxy headers).
+and `SolarLlm` on `PaidCalls` with `HttpTransport`, `BudgetGuard` and `pg_ledger_sink`. The transport is built from
+the run's model settings (`HttpTransport.from_settings`), so it holds as many connections as the key slots, as a
+deployment's does. uvicorn runs with `dure-serve`'s options (the app object, one worker, no access log, no proxy
+headers).
 
 Instrumentation, in the server process only (`probes.py`, `loop_hooks.py`):
 
@@ -102,42 +104,67 @@ COMPOSE_PROJECT_NAME=dure-bench DURE_PG_PORT=55530 docker compose down -v
 ```
 
 `run matrix` runs stage 1, then the time-limit run, then stage 2, each repeat-major (every combination once, then
-again). A run with a `run.json` is skipped, so the matrix continues where it stopped.
+again). A run with a `run.json` is not run again, so the matrix continues where it stopped.
+
+**When a run is recorded.** The runner writes `run.json` only when the run is complete:
+
+- the load generator, the server and the stub all exited 0;
+- the wall clock and the monotonic clock did not drift apart by more than 2 s.
+
+A run that is not complete is set aside beside its place and run again, up to three times. A failed process gives
+`r<n>.failed-<k>` and a sleep gives `r<n>.slept-<k>`, each taking the first free `k`. The report reads only `r<n>`
+directories that have a `run.json`, so a set-aside attempt never counts.
 
 **Laptops.** Keep the lid open and the power connected. `caffeinate` does not stop the sleep that closing the lid on
 battery starts. A sleep stops the monotonic clock, which the time limit uses, but not the wall clock, which the logs
-use, so every timing of that run is wrong. The runner compares the two clocks over each run. When they drift apart by
-more than 2 s, it renames the run to `r<n>.slept-<k>` and runs it again.
+use, so every timing of that run is wrong; that is why the runner compares the two clocks.
 
 **Shorter runs.** `run one --combo NAME` runs a single combination, and `--warmup` and `--measure` shorten the window
 for a smoke test.
+
+- **Use another bench dir for smoke runs.** A recorded run is kept only when it was made with the window and the 429
+  rate asked for now, so a short run cannot stand in for a measured one.
+- **Otherwise the measured run stops.** With a short run recorded in the same bench dir, `run one` and `run matrix`
+  stop with a `RuntimeError` naming the run instead of skipping it. Move the run aside to measure it again.
 
 **Timing of a run.** Each run has a 30 s warm-up, then 180 s measured:
 
 - The clients stop sending at the end of the window. A call already sent runs to its answer.
 - The report keeps the calls that started inside the window.
 - The runner then waits until no tool is running, no slot is held and no pooled connection is in use, and records
-  when.
+  when. A run that is not idle within 180 s is recorded without a drain time.
 
 **Files of one run** (`runs/<combination>/r<repeat>/`):
 
 - from the load generator: `requests.csv`, `loadgen.json` (the window), `loadgen_cpu.csv`;
 - from the stub: `stub.csv`, `stub_cpu.csv`, `stub.log`;
 - from the server: `events.csv`, `samples.csv`, `loop_lag.csv`, `server.log`;
-- from the runner: `run.json` (the combination, the org layout, the read share, clock drift, drain time, exit
-  codes, the machine);
+- from the runner: `run.json` (the combination, the org layout, the read share, the window, the 429 rate, clock
+  drift, drain time, exit codes, the machine);
 - from the report: `calls.csv`, one row per measured call, joined across the three logs by request id.
+
+The report also writes `runs.csv` in the bench dir, one row per run, named as its directory (`r1`, `r2`, ...), with
+every metric before the median.
 
 ## The report
 
-`report.py` joins each call's rows from the load generator, the server and the stub by request id, and takes the
-median over the repeats.
+`report.py` joins each call's rows from the load generator, the server and the stub by request id. The tables show
+the median over the repeats, as #69 reports them.
 
-**Model calls** (`bench_call`). Each answered call's total latency (client side) is split into three parts:
+**Model calls** (`bench_call`). Each admitted call's total latency (client side) is split into three parts:
 
 - **slot wait**: the time it waited in `CallSlots`;
 - **stub time**: the time in the stub call, from send to answer as the engine sees it, summed over attempts;
 - **stack adds**: the rest, total − slot wait − stub time.
+
+Two more columns go with the split:
+
+- **calls/s** counts only the model calls the model answered. It leaves out reads, 503 refusals, calls refused unsent
+  for too little time before the time limit, and model failures.
+- **connection wait** is the stub time as the engine sees it, less the stub's own time for the same call. That is the
+  engine's wait for a connection to the provider, at p50 and p95. It stays inside the stub time, and so outside the
+  "stack adds" criterion, so that "stack adds" keeps #69's definition and its numbers still compare. It is reported so
+  a client with too few connections shows: with httpx2's default of 100, per-key 128 at 200 clients waited about 4 s.
 
 **Reads** (`bench_read`). A read has no slot wait and no stub time, so its whole latency is the stack's. The report
 gives p50, p95 and p99 of the answered reads, the reads refused with 503, and how fast a 503 came back.
@@ -156,23 +183,37 @@ a 504.
 
 ### Pass criteria
 
+**On the median, and on every repeat.**
+
+- The latency criteria (stack adds, reads) are judged on the median of the repeats.
+- The hard limits are judged on every repeat, so one bad repeat fails its combination. They are no failed answer, no
+  504, memory, and for the time-limit run, work after a 504 and the drain.
+- When a repeat fails, the pass table names it and the limit it broke (for example `r3: 40 500s, ...`). Its own
+  numbers are in `runs.csv`, since the median tables hide one repeat.
+
 **Stages 1 and 2**, from #69:
 
-- **stack adds:** p95 ≤ 1 s;
-- **errors:** no 500 and no 503, which also covers other failed answers (JSON-RPC or tool errors, broken
+- **stack adds:** p95 ≤ 1 s, on the median;
+- **errors:** no 500 and no 503 in any repeat, which also covers other failed answers (JSON-RPC or tool errors, broken
   connections, client timeouts);
-- **no 504;**
-- **memory:** peak RSS ≤ 1 GB;
+- **no 504** in any repeat;
+- **memory:** peak RSS ≤ 1 GB in every repeat;
 
 and from #120:
 
-- **reads:** p95 ≤ 1 s.
+- **reads:** p95 ≤ 1 s, on the median.
 
-Slot wait, stub time and a model call's end-to-end latency are reported, not judged. A model failure is an answer,
-not an error. Where a combination has more clients than the request cap, its 503s are the cap at work: they are
-reported and not judged.
+Slot wait, stub time, the connection wait and a model call's end-to-end latency are reported, not judged. A model
+failure is an answer, not an error. Where a combination has more clients than the request cap, its 503s are the cap at
+work: they are reported and not judged.
 
-**The time-limit run.** Every call answered 504 has its last work event (the token check, the reads, the slot
-release, the tool end, the ledger commit) within 10 s of its 504. A call cut off with its request out is charged and
-its ledger row is written right after the 504, as the engine's rule for a paid call. That write counts as work under
-this criterion, and the report also gives the number of such rows.
+**The time-limit run.** In every repeat:
+
+- **No work runs on after a 504.** Every call answered 504 has its last work event (the token check, the reads, the
+  slot release, the tool end, the ledger commit) within 10 s of its 504.
+  - A cut call that took a model slot and never gave it back counts as still running, so it fails this.
+  - A call cut off with its request out is charged, and its ledger row is written right after the 504, as the
+    engine's rule for a paid call. That write counts as work under this criterion, and the report gives the number
+    of such rows.
+- **The server comes back to idle once the load stops.** A run with no drain time fails, even when the other repeats
+  drained.

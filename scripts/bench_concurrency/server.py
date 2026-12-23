@@ -3,7 +3,8 @@
 The engine's own code, unchanged: create_app (the request cap, the time limit, the bearer check and the MCP route),
 DureMCPServer and its entry checks, TokenVerifier on pg_token_lookup, the entry audit, the store's pool, PgStore, and
 SolarLlm on PaidCalls with the httpx2 transport, the budget, the 429 retries and pg_ledger_sink. The model's base_url
-points at the stub.
+points at the stub, and the transport is built from the run's model settings, so it holds as many connections as the
+key slots, as a deployment's does.
 
 What the bench adds:
 - bench_call: 3 reads in one read transaction, then one extract_claims call through SolarLlm (its ledger row
@@ -220,7 +221,9 @@ def llm_settings(options: BenchOptions) -> LlmSettings:
 def build_app(pool: AsyncPool, pool_settings: PoolSettings, transport: HttpTransport, options: BenchOptions,
               probes: Probes) -> FastAPI:  # fmt: skip
     """The app as server.build_app makes it, with the bench tools and the instrumented model client."""
-    store = PgStore(pool, transaction_timeout_s=pool_settings.transaction_timeout_s, write_committed=note_write_committed)
+    store = PgStore(
+        pool, transaction_timeout_s=pool_settings.transaction_timeout_s, write_committed=note_write_committed
+    )
     settings = llm_settings(options)
     calls = PaidCalls(
         api_key=settings.api_key,
