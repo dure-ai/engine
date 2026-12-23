@@ -313,7 +313,14 @@ def test_llm_settings_refuse_a_key_concurrency_limit_below_one(limit: int) -> No
         _ = LlmSettings(api_key="test-key", budget_usd=None, max_concurrent_per_key=limit)
 
 
-SERVER_ENV = ("DURE_PORT", "DURE_ALLOWED_HOSTS", "DURE_ALLOWED_ORIGINS", "DURE_MAX_REQUEST_BODY_BYTES", "DURE_REQUEST_TIME_LIMIT_S")
+SERVER_ENV = (
+    "DURE_PORT",
+    "DURE_ALLOWED_HOSTS",
+    "DURE_ALLOWED_ORIGINS",
+    "DURE_MAX_REQUEST_BODY_BYTES",
+    "DURE_REQUEST_TIME_LIMIT_S",
+    "DURE_MAX_CONCURRENT_REQUESTS",
+)
 
 
 @pytest.fixture
@@ -329,14 +336,16 @@ def deployed_env(server_env: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     server_env.setenv("DURE_ALLOWED_ORIGINS", "https://mem.example.com")
     server_env.setenv("DURE_MAX_REQUEST_BODY_BYTES", "1048576")
     server_env.setenv("DURE_REQUEST_TIME_LIMIT_S", "30")
+    server_env.setenv("DURE_MAX_CONCURRENT_REQUESTS", "64")
     server_env.setenv("DURE_PORT", "8100")
     return server_env
 
 
-def test_server_settings_default_to_loopback_no_deployment_host_4_mib_and_120_seconds() -> None:
+def test_server_settings_default_to_loopback_no_deployment_host_4_mib_120_seconds_and_128_requests() -> None:
     settings = ServerSettings()
     assert (settings.host, settings.port, settings.allowed_hosts, settings.allowed_origins) == ("127.0.0.1", 8000, (), ())
     assert (settings.max_request_body_bytes, settings.request_time_limit_s) == (4_194_304, 120.0)
+    assert settings.max_concurrent_requests == 128
 
 
 @pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
@@ -360,6 +369,10 @@ def test_server_from_env_reads_the_deployment_origins(deployed_env: pytest.Monke
 def test_server_from_env_reads_the_request_limits(deployed_env: pytest.MonkeyPatch) -> None:
     settings = ServerSettings.from_env()
     assert (settings.max_request_body_bytes, settings.request_time_limit_s) == (1_048_576, 30.0)
+
+
+def test_server_from_env_reads_the_request_cap(deployed_env: pytest.MonkeyPatch) -> None:
+    assert ServerSettings.from_env().max_concurrent_requests == 64
 
 
 def test_server_from_env_reads_the_port(deployed_env: pytest.MonkeyPatch) -> None:
@@ -390,6 +403,25 @@ def test_server_from_env_names_a_time_limit_that_is_not_a_number(server_env: pyt
     server_env.setenv("DURE_REQUEST_TIME_LIMIT_S", value)
     with pytest.raises(ValueError, match="DURE_REQUEST_TIME_LIMIT_S"):
         ServerSettings.from_env()
+
+
+@pytest.mark.parametrize("value", ["many", "1.5", "64 requests"])
+def test_server_from_env_names_a_request_cap_that_is_not_a_whole_number(
+    server_env: pytest.MonkeyPatch, value: str
+) -> None:
+    server_env.setenv("DURE_MAX_CONCURRENT_REQUESTS", value)
+    with pytest.raises(ValueError, match="DURE_MAX_CONCURRENT_REQUESTS"):
+        ServerSettings.from_env()
+
+
+@pytest.mark.parametrize("cap", [0, -1])
+def test_server_settings_refuse_a_request_cap_below_one(cap: int) -> None:
+    with pytest.raises(ValueError, match="DURE_MAX_CONCURRENT_REQUESTS"):
+        _ = ServerSettings(max_concurrent_requests=cap)
+
+
+def test_server_settings_accept_a_request_cap_of_one() -> None:
+    assert ServerSettings(max_concurrent_requests=1).max_concurrent_requests == 1
 
 
 @pytest.mark.parametrize("size", [0, -1])

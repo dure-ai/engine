@@ -1,6 +1,10 @@
 """Checks every tool call passes before its handler runs: unknown arguments, then the token's scopes, then the
 role the tool needs. The transport has already checked the token itself.
 
+The server registers only what runs on the event loop: an async tool whose resolvers are async too. The SDK would run
+a sync tool, a sync resolver, a resource or a prompt in a worker thread, and the engine serves no resources or
+prompts, so registration refuses each of those.
+
 Row visibility and owner rules (a forged scope or owner_id) need the storage layer's scope rule and are checked
 inside each tool, not here.
 """
@@ -10,12 +14,16 @@ import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TypeIs, override
+from typing import Never, TypeIs, override
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.server.mcpserver.prompts import Prompt
+from mcp.server.mcpserver.resources import Resource, ResourceSecurity
+from mcp.server.mcpserver.tools import Tool as RegisteredTool
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
+    Annotations,
     CallToolResult,
     Icon,
     InputRequiredResult,
@@ -113,10 +121,13 @@ class DureMCPServer(MCPServer):
         structured_output: bool | None = None,
     ) -> None:
         """The @tool() decorator registers through here, so a tool without an entry rule fails at registration
-        and can never be called."""
+        and can never be called. So does a tool the SDK would run in a worker thread: one that is not async, or one
+        with a parameter filled by a sync resolver. Whether each is async is read from the SDK's own tool, built the
+        way the SDK builds it, so the check cannot disagree with how the SDK decides to await it."""
         tool_name = name or fn.__name__
         if tool_name not in self._rules:
             raise RuntimeError(f"tool {tool_name} has no entry rule")
+        _refuse_thread_hand_offs(RegisteredTool.from_function(fn, name=tool_name))
         super().add_tool(
             fn,
             name=tool_name,
@@ -127,6 +138,40 @@ class DureMCPServer(MCPServer):
             meta=meta,
             structured_output=structured_output,
         )
+
+    @override
+    def add_resource(self, resource: Resource) -> Never:
+        _refuse_resources_and_prompts()
+
+    @override
+    def resource(
+        self,
+        uri: str,
+        *,
+        name: str | None = None,
+        title: str | None = None,
+        description: str | None = None,
+        mime_type: str | None = None,
+        icons: list[Icon] | None = None,
+        annotations: Annotations | None = None,
+        meta: dict[str, object] | None = None,
+        security: ResourceSecurity | None = None,
+    ) -> Never:
+        _refuse_resources_and_prompts()
+
+    @override
+    def add_prompt(self, prompt: Prompt) -> Never:
+        _refuse_resources_and_prompts()
+
+    @override
+    def prompt(
+        self,
+        name: str | None = None,
+        title: str | None = None,
+        description: str | None = None,
+        icons: list[Icon] | None = None,
+    ) -> Never:
+        _refuse_resources_and_prompts()
 
     @override
     async def call_tool(
@@ -192,6 +237,23 @@ class DureMCPServer(MCPServer):
         if refusal is not None:
             await self._audit(caller, tool.name, refusal)
             raise refusal.error()
+
+
+def _refuse_thread_hand_offs(tool: RegisteredTool) -> None:
+    """Raises RuntimeError when the SDK would run tool, or one of its resolvers, in a worker thread."""
+    if not tool.is_async:
+        raise RuntimeError(f"tool {tool.name} is not async; the SDK would run it in a worker thread")
+    # The SDK keeps each resolver's plan (its function and whether it is async) untyped.
+    sync = sorted(plan.fn.__name__ for plan in tool.resolver_plans.values() if plan.is_async is not True)
+    if sync:
+        raise RuntimeError(f"tool {tool.name} has sync resolvers {sync}; the SDK would run them in a worker thread")
+
+
+def _refuse_resources_and_prompts() -> Never:
+    raise RuntimeError(
+        "the engine serves tools only: the SDK would run a sync resource or prompt in a worker thread, and none is "
+        "registered, so none is accepted"
+    )
 
 
 def _tool_error(tool: str, failure: BaseException | None, writes: CallWrites) -> DureError | None:

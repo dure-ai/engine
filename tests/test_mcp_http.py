@@ -7,13 +7,15 @@ import time
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from typing import Any, cast, get_args, override
+from typing import Annotated, Any, cast, get_args, override
 
 import anyio
 import pytest
 from fastapi.testclient import TestClient
-from mcp.server.mcpserver import Context
+from mcp.server.mcpserver import Context, Resolve
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.server.mcpserver.prompts import Prompt
+from mcp.server.mcpserver.resources import FunctionResource
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult
 from pydantic import BaseModel
@@ -79,41 +81,41 @@ def build_mcp(audit: AuditPort) -> DureMCPServer:
     mcp = DureMCPServer(audit, rules)
 
     @mcp.tool()
-    def whoami(ctx: Context) -> dict[str, str]:
+    async def whoami(ctx: Context) -> dict[str, str]:
         caller = tool_caller(ctx)
         return {"principal": caller.principal_id, "team": caller.team_id, "role": caller.role}
 
     @mcp.tool()
-    def echo_count(count: int, ctx: Context) -> dict[str, int]:
+    async def echo_count(count: int, ctx: Context) -> dict[str, int]:
         return {"count": count}
 
     @mcp.tool()
-    def stale(ctx: Context) -> dict[str, str]:
+    async def stale(ctx: Context) -> dict[str, str]:
         raise DureError("STALE_CHANGE_SET", "the proposal changed", new_change_set_id=42)
 
     @mcp.tool()
-    def crash(ctx: Context) -> dict[str, str]:
+    async def crash(ctx: Context) -> dict[str, str]:
         _ = Strict.model_validate({"n": "not a number"})  # a bug in our code, not the caller's input
         return {}
 
     @mcp.tool()
-    def expected_failure(ctx: Context) -> dict[str, str]:
+    async def expected_failure(ctx: Context) -> dict[str, str]:
         raise ToolError("the tool chose to fail")
 
     @mcp.tool()
-    def protocol_error(ctx: Context) -> dict[str, str]:
+    async def protocol_error(ctx: Context) -> dict[str, str]:
         raise MCPError(-32042, "the tool raised a protocol error")
 
     @mcp.tool()
-    def memory_policy(ctx: Context) -> dict[str, str]:
+    async def memory_policy(ctx: Context) -> dict[str, str]:
         return {"policy": "ok"}
 
     @mcp.tool()
-    def memory_delete(action: str, ctx: Context) -> dict[str, str]:
+    async def memory_delete(action: str, ctx: Context) -> dict[str, str]:
         return {"ran": action}
 
     @mcp.tool()
-    def memory_decide(ctx: Context) -> dict[str, str]:
+    async def memory_decide(ctx: Context) -> dict[str, str]:
         return {"decided": "yes"}
 
     return mcp
@@ -280,7 +282,7 @@ def test_a_store_failure_in_a_tool_gets_a_retryable_code_only_when_it_may_be_sen
     mcp = build_mcp(audit)
 
     @mcp.tool()
-    def store_failure(kind: str, ctx: Context) -> dict[str, str]:
+    async def store_failure(kind: str, ctx: Context) -> dict[str, str]:
         raise STORE_FAILURES[kind]
 
     with TestClient(create_app(world.verifier, mcp), base_url="http://127.0.0.1:8000") as client:
@@ -554,8 +556,82 @@ def test_a_tool_without_an_entry_rule_cannot_be_registered(audit: MemoryAudit) -
     with pytest.raises(RuntimeError, match="no entry rule"):
 
         @mcp.tool()
-        def unruled() -> dict[str, str]:
+        async def unruled() -> dict[str, str]:
             return {}
+
+
+def test_a_sync_tool_cannot_be_registered(audit: MemoryAudit) -> None:
+    """The SDK would run a sync tool in a worker thread; on the event loop every tool awaits instead."""
+    mcp = DureMCPServer(audit, {**TOOL_RULES, "blocking": READ})
+    with pytest.raises(RuntimeError, match="blocking is not async"):
+
+        @mcp.tool()
+        def blocking() -> dict[str, str]:
+            return {}
+
+    assert [t.name for t in anyio.run(mcp.list_tools)] == []
+
+
+def sync_team(ctx: Context) -> str:
+    return "team-a"
+
+
+async def async_team(ctx: Context) -> str:
+    return "team-a"
+
+
+def test_a_tool_with_a_sync_resolver_cannot_be_registered(audit: MemoryAudit) -> None:
+    """The SDK would run the resolver in a worker thread before the tool."""
+    mcp = DureMCPServer(audit, {**TOOL_RULES, "resolved": READ})
+    with pytest.raises(RuntimeError, match=r"resolved has sync resolvers \['sync_team'\]"):
+
+        @mcp.tool()
+        async def resolved(team: Annotated[str, Resolve(sync_team)]) -> dict[str, str]:
+            return {"team": team}
+
+    assert [t.name for t in anyio.run(mcp.list_tools)] == []
+
+
+def test_a_tool_with_an_async_resolver_can_be_registered(audit: MemoryAudit) -> None:
+    mcp = DureMCPServer(audit, {**TOOL_RULES, "resolved": READ})
+
+    @mcp.tool()
+    async def resolved(team: Annotated[str, Resolve(async_team)]) -> dict[str, str]:
+        return {"team": team}
+
+    assert [t.name for t in anyio.run(mcp.list_tools)] == ["resolved"]
+
+
+def test_no_resource_can_be_registered(audit: MemoryAudit) -> None:
+    """The SDK would run a sync resource in a worker thread, and the engine serves none."""
+    mcp = DureMCPServer(audit)
+    with pytest.raises(RuntimeError, match="tools only"):
+
+        @mcp.resource("memory://status")
+        async def status() -> str:
+            return "ok"
+
+    with pytest.raises(RuntimeError, match="tools only"):
+
+        @mcp.resource("memory://item/{item_id}")
+        async def item(item_id: str) -> str:
+            return item_id
+
+    with pytest.raises(RuntimeError, match="tools only"):
+        mcp.add_resource(FunctionResource.from_function(lambda: "ok", uri="memory://direct", name="direct"))
+
+
+def test_no_prompt_can_be_registered(audit: MemoryAudit) -> None:
+    mcp = DureMCPServer(audit)
+    with pytest.raises(RuntimeError, match="tools only"):
+
+        @mcp.prompt()
+        async def ask() -> str:
+            return "?"
+
+    with pytest.raises(RuntimeError, match="tools only"):
+        mcp.add_prompt(Prompt.from_function(lambda: "?", name="direct"))
+
 
 
 # Whether a caller may send the same call again, per code, written here on its own.

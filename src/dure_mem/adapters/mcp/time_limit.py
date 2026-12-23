@@ -21,15 +21,12 @@ So a 504 does not mean nothing happened. A client must not send a write again af
 whether the first one took effect.
 """
 
-import logging
-
 import anyio
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from dure_mem.adapters.mcp.http_answers import http_log
 from dure_mem.ports.deadline import REQUEST_DEADLINE
-
-http_log = logging.getLogger("dure_mem.http")
 
 
 class RequestTimeLimitMiddleware:
@@ -60,7 +57,6 @@ class RequestTimeLimitMiddleware:
             REQUEST_DEADLINE.reset(deadline)
         if not limit.cancelled_caught:
             return
-        # The path is decoded client input, so %r keeps a newline in it from forging a log line.
         http_log.warning("request time limit reached: limit_s=%s path=%r", self.limit_s, scope["path"])
         if response_started:
             # A second status line cannot follow the first. Returning leaves the response unfinished, so the server

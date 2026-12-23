@@ -9,22 +9,25 @@ import subprocess
 import sys
 import time
 import urllib.request
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, field
 
+import anyio
 import psycopg
 import pytest
 import uvicorn
 from fastapi import FastAPI
+from httpx2 import AsyncClient
 
 from dure_mem.adapters import cli
 from dure_mem.adapters.mcp import server
+from dure_mem.adapters.mcp.server import MCP_PATH
 from dure_mem.config import MIGRATOR_URL_ENV, PoolSettings
 from dure_mem.domain.tokens import IssuedToken
 from dure_mem.errors import DbConnectError
 from dure_mem.infra.postgres import role_check
 from tests.db import DbUnderTest
-from tests.mcp_http_client import INITIALIZE, apost, serving
+from tests.mcp_http_client import HEADERS, INITIALIZE, apost, serving
 
 SERVE_ENV = (
     "DURE_DB_URL",
@@ -33,6 +36,7 @@ SERVE_ENV = (
     "DURE_ALLOWED_ORIGINS",
     "DURE_MAX_REQUEST_BODY_BYTES",
     "DURE_REQUEST_TIME_LIMIT_S",
+    "DURE_MAX_CONCURRENT_REQUESTS",
     "WEB_CONCURRENCY",
 )
 # The dure_app password the test databases use.
@@ -155,10 +159,47 @@ def _token_id(db: DbUnderTest, token: str) -> str:
     return str(row[0])
 
 
+def test_serve_caps_the_requests_in_flight_at_the_setting(
+    fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With a cap of one, a second request while the first waits for the rest of its body is refused."""
+    token = issue_admin_token(fresh_db, env, capsys)
+    env.setenv("DURE_DB_URL", fresh_db.app_url)
+    env.setenv("DURE_MAX_CONCURRENT_REQUESTS", "1")
+    statuses: dict[str, int] = {}
+
+    async def exercise(app: FastAPI) -> None:
+        release = anyio.Event()
+
+        async def body() -> AsyncGenerator[bytes]:
+            yield b'{"jsonrpc": "2.0", "id": 1, '
+            await release.wait()
+            yield b'"method": "ping"}'
+
+        async def held(client: AsyncClient) -> None:
+            headers = dict(HEADERS, Authorization=f"Bearer {token}")
+            statuses["held"] = (await client.post(MCP_PATH, content=body(), headers=headers)).status_code
+
+        async with serving(app) as client, anyio.create_task_group() as tg:
+            tg.start_soon(held, client)
+            await anyio.wait_all_tasks_blocked()
+            statuses["over"] = (await apost(client, INITIALIZE, token)).status_code
+            release.set()
+
+    fake_uvicorn.exercise = exercise
+    assert server.main([]) == 0
+    assert statuses == {"over": 503, "held": 200}
+
+
 @pytest.mark.parametrize(
     ("variable", "value"),
-    [("DURE_DB_URL", ""), ("DURE_PORT", "0"), ("DURE_ALLOWED_HOSTS", "Mem.example.com")],
-    ids=["no-db-url", "port", "host"],
+    [
+        ("DURE_DB_URL", ""),
+        ("DURE_PORT", "0"),
+        ("DURE_ALLOWED_HOSTS", "Mem.example.com"),
+        ("DURE_MAX_CONCURRENT_REQUESTS", "0"),
+    ],
+    ids=["no-db-url", "port", "host", "request-cap"],
 )
 def test_serve_stops_with_exit_2_on_a_bad_setting_and_names_it(
     env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str], variable: str, value: str

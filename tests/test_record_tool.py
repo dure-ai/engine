@@ -11,9 +11,9 @@ from httpx2 import AsyncClient
 from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.record_tool import add_record_tool
 from dure_mem.adapters.mcp.server import create_app
-from dure_mem.app.ingest_service import Admitted, CandidateView, IngestService, RecordOutcome
+from dure_mem.app.ingest_service import Admitted, IngestService, RecordOutcome
 from dure_mem.config import ServerSettings
-from dure_mem.domain.models import CallerPrincipal, HmacKey
+from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.text_norm import content_hmac
 from dure_mem.domain.tokens import Scope
 from dure_mem.infra.postgres.uow import PgStore
@@ -22,13 +22,12 @@ from dure_mem.ports.llm import ExtractedClaimDraft
 from tests.auth_world import MemoryAudit, World
 from tests.db import DbUnderTest
 from tests.mcp_http_client import apost, rpc, serving
+from tests.record_world import KEY, TEXT, Judged
 from tests.store_db import open_store
 from tests.untyped import JsonObject, json_list, json_object
 
 pytestmark = pytest.mark.anyio
 
-KEY = HmacKey("test-key-1", b"k" * 32)
-TEXT = "Deploys stop on Thursdays."
 WRITER: frozenset[Scope] = frozenset({"memory:read", "memory:write:personal", "memory:write:team"})
 WRITE_ORG: frozenset[Scope] = frozenset({"memory:write:org"})
 KEYS = {
@@ -43,29 +42,6 @@ KEYS = {
     "threshold_used",
     "candidates",
 }
-
-
-class Judged:
-    """A stand-in for judging: every admitted record needs a decision, on its first candidate."""
-
-    def __init__(self) -> None:
-        self.seen: list[tuple[CallerPrincipal, Admitted]] = []
-
-    async def __call__(self, caller: CallerPrincipal, admitted: Admitted) -> RecordOutcome:
-        self.seen.append((caller, admitted))
-        draft = admitted.candidates[0].draft
-        view = CandidateView(1, draft.claim_text, draft.quote_text, draft.conditions, "new", 0.6, None, None, None)
-        return RecordOutcome(
-            "needs_decision",
-            admitted.record_id,
-            reason="below_threshold",
-            reasons=("below_threshold",),
-            change_set_id=9,
-            diff_hash="sha256:" + "0" * 64,
-            effective_confidence=0.6,
-            threshold_used=0.8,
-            candidates=(view,),
-        )
 
 
 CLAIM = ExtractedClaimDraft("No deploys on Thursday", TEXT, ())
