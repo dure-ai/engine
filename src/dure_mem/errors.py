@@ -44,8 +44,9 @@ class DbConnectError(Exception):
     @classmethod
     def from_driver(cls, message: str, sqlstate: str | None) -> DbConnectError:
         """For a failure the driver reported: retryable unless its sqlstate is of a class starting again does not
-        fix. A failure to connect at all carries no sqlstate in the driver, so a wrong password or database name
-        counts as retryable: it cannot be told apart from a server that is still starting."""
+        fix. A failure to connect at all carries no sqlstate in the driver, so every one counts as retryable, a
+        wrong password, database name or connection option too: by class it cannot be told apart from a server that
+        is still starting."""
         permanent = sqlstate is not None and sqlstate[:2] in _PERMANENT_SQLSTATE_CLASSES
         return cls(message, retryable=not permanent, sqlstate=sqlstate)
 

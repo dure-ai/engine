@@ -25,7 +25,7 @@ from dure_mem.adapters.mcp.server import MCP_PATH
 from dure_mem.config import MIGRATOR_URL_ENV, PoolSettings
 from dure_mem.domain.tokens import IssuedToken
 from dure_mem.errors import DbConnectError
-from dure_mem.infra.postgres import role_check
+from dure_mem.infra.postgres import connection, role_check
 from tests.db import DbUnderTest
 from tests.mcp_http_client import HEADERS, INITIALIZE, apost, serving
 
@@ -268,6 +268,46 @@ def test_serve_stops_with_exit_2_when_the_database_refuses_the_role_check_for_go
     assert "(InsufficientPrivilege, sqlstate 42501)" in err
     assert "permission denied" not in err
     assert fake_uvicorn.configs == []
+
+
+def test_serve_stops_with_exit_2_when_the_database_refuses_the_server_timeouts_for_good(
+    fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The statement that sets the timeouts on the role check's connection fails with a missing function (42883),
+    which a restart does not bring back."""
+    env.setenv("DURE_DB_URL", fresh_db.app_url)
+    env.setattr(connection, "SET_SERVER_LIMITS", "SELECT no_such_function(%s::text[], %s::text[])")
+    assert server.main([]) == 2
+    err = capsys.readouterr().err
+    assert "cannot set the server timeouts on dure_app@" in err
+    assert "(UndefinedFunction)" in err
+    assert fake_uvicorn.configs == []
+
+
+def test_serve_stops_with_exit_2_when_the_store_pool_fails_in_a_way_a_restart_does_not_fix(
+    fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def refused(url: str, settings: PoolSettings, *, open_wait_s: float | None = None) -> object:
+        raise DbConnectError("cannot connect to <unparseable database url>", retryable=False)
+
+    env.setenv("DURE_DB_URL", fresh_db.app_url)
+    env.setattr(server, "open_pool", refused)
+    assert server.main([]) == 2
+    assert "cannot connect to <unparseable database url>" in capsys.readouterr().err
+    assert fake_uvicorn.configs == []
+
+
+def test_serve_stops_with_exit_2_when_its_port_is_in_use(
+    fresh_db: DbUnderTest, env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The real uvicorn: it exits the process itself with its own status 3 when it cannot bind."""
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen(1)
+        env.setenv("DURE_DB_URL", fresh_db.app_url)
+        env.setenv("DURE_PORT", str(holder.getsockname()[1]))
+        assert server.main([]) == 2
+    assert capsys.readouterr().err.endswith("dure-serve: the server could not start; the log line above says why\n")
 
 
 def test_serve_stops_with_exit_2_on_a_role_that_is_not_dure_app(

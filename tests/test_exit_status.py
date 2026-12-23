@@ -1,5 +1,10 @@
 """One exit-status table for dure and dure-serve."""
 
+import ast
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from types import ModuleType
+
 import pytest
 
 from dure_mem.adapters import cli, exit_status
@@ -9,14 +14,14 @@ from dure_mem.config import MIGRATOR_URL_ENV, PoolSettings
 from dure_mem.errors import DbConnectError
 
 SETUP_LINES = (
-    "  2  usage error, a missing or invalid setting, a database url that cannot be used, a database role\n"
-    "     the program may not run as, or a database failure that starting again does not fix (sqlstate\n"
-    "     class 28 or 42)\n"
+    "  2  usage error, a missing or invalid setting, a database url that cannot be parsed, a database\n"
+    "     role the program may not run as, a database failure that starting again does not fix (sqlstate\n"
+    "     class 28 or 42), or a server that could not start, as when its port is in use\n"
 )
 DB_UNAVAILABLE_LINES = (
     "  5  the database could not be reached, or a startup check could not run; starting again later may\n"
-    "     succeed, but a wrong password or database name also ends here, so read the message if it keeps\n"
-    "     failing\n"
+    "     succeed, but every failure to connect ends here, a wrong password, database name or connection\n"
+    "     option too, so read the message if it keeps failing\n"
 )
 
 
@@ -25,8 +30,25 @@ def test_each_exit_status_is_defined_once_with_its_own_number() -> None:
     assert defined == {"OK": 0, "REFUSED": 1, "SETUP": 2, "DATABASE": 3, "BUSY": 4, "DB_UNAVAILABLE": 5}
 
 
+def _is_int(node: ast.expr | None) -> bool:
+    return isinstance(node, ast.Constant) and type(node.value) is int
+
+
 @pytest.mark.parametrize("module", [cli, server], ids=["dure", "dure-serve"])
-def test_a_program_keeps_no_exit_status_of_its_own(module: object) -> None:
+def test_a_program_writes_no_exit_number_of_its_own(module: ModuleType) -> None:
+    """No number returned or passed to exit(), and no EXIT_ constant: every status comes from the table."""
+    tree = ast.parse(Path(str(module.__file__)).read_text(encoding="utf-8"))
+    numbers = [
+        node.lineno
+        for node in ast.walk(tree)
+        if (isinstance(node, ast.Return) and _is_int(node.value))
+        or (
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func).endswith("exit")
+            and any(_is_int(arg) for arg in node.args)
+        )
+    ]
+    assert numbers == []
     assert [name for name in vars(module) if name.startswith("EXIT_")] == []
 
 
@@ -46,8 +68,7 @@ def test_help_text_lists_the_given_statuses_in_order_and_wraps_a_long_line() -> 
     )
 
 
-def _help(main: object, capsys: pytest.CaptureFixture[str]) -> str:
-    assert callable(main)
+def _help(main: Callable[[Sequence[str]], int], capsys: pytest.CaptureFixture[str]) -> str:
     with pytest.raises(SystemExit):
         _ = main(["--help"])
     return capsys.readouterr().out

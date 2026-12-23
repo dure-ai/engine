@@ -30,8 +30,9 @@ REFUSED = ExitStatus(1, "request refused; nothing was written")
 # Also argparse's own status for a usage error. A service manager must not restart on it.
 SETUP = ExitStatus(
     2,
-    "usage error, a missing or invalid setting, a database url that cannot be used, a database role the program"
-    " may not run as, or a database failure that starting again does not fix (sqlstate class 28 or 42)",
+    "usage error, a missing or invalid setting, a database url that cannot be parsed, a database role the program"
+    " may not run as, a database failure that starting again does not fix (sqlstate class 28 or 42), or a server"
+    " that could not start, as when its port is in use",
 )
 DATABASE = ExitStatus(3, "unexpected database error")
 BUSY = ExitStatus(
@@ -41,8 +42,9 @@ BUSY = ExitStatus(
 # service manager may restart on it.
 DB_UNAVAILABLE = ExitStatus(
     5,
-    "the database could not be reached, or a startup check could not run; starting again later may succeed, but a"
-    " wrong password or database name also ends here, so read the message if it keeps failing",
+    "the database could not be reached, or a startup check could not run; starting again later may succeed, but"
+    " every failure to connect ends here, a wrong password, database name or connection option too, so read the"
+    " message if it keeps failing",
 )
 
 

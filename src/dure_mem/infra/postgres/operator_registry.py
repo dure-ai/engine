@@ -38,7 +38,9 @@ from dure_mem.ports.tokens import TokenColumns, TokenRecord, TokenState
 
 
 class NotMigrationRoleError(Exception):
-    """The connection's database role is not the migration role, so no operator command may run on it."""
+    """The connection's database role is not the migration role, so no operator command may run on it. The message
+    says what the role lacked, for a library caller and the logs; the dure command prints its own advice instead,
+    naming the setting to fix."""
 
 
 class OperatorDatabaseError(Exception):

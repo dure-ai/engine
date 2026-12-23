@@ -46,12 +46,13 @@ from dure_mem.infra.postgres.connection import connect
 
 # The status of each error a command can end with, first match first. OrgBusyError is an OperatorError, so its row
 # comes before the row of the other refusals.
-_STATUS_OF: tuple[tuple[tuple[type[Exception], ...], ExitStatus], ...] = (
-    ((operator_registry.OrgBusyError,), BUSY),
-    ((OperatorError, ScopeError), REFUSED),
-    ((operator_registry.OperatorDatabaseError,), DATABASE),
+_STATUS_OF: tuple[tuple[type[Exception], ExitStatus], ...] = (
+    (operator_registry.OrgBusyError, BUSY),
+    (OperatorError, REFUSED),
+    (ScopeError, REFUSED),
+    (operator_registry.OperatorDatabaseError, DATABASE),
 )
-_COMMAND_ERRORS: tuple[type[Exception], ...] = tuple(error for errors, _ in _STATUS_OF for error in errors)
+_COMMAND_ERRORS: tuple[type[Exception], ...] = tuple(error for error, _ in _STATUS_OF)
 
 
 @dataclass(frozen=True)
@@ -333,13 +334,13 @@ def parse_command(argv: Sequence[str] | None) -> Command:
         parser.error(str(e))
 
 
-def _stop(status: ExitStatus, message: object) -> int:
+def _stop(status: ExitStatus, message: str) -> int:
     print(f"dure: {message}", file=sys.stderr)
     return status.code
 
 
 def _command_error_status(error: Exception) -> ExitStatus:
-    return next(status for errors, status in _STATUS_OF if isinstance(error, errors))
+    return next(status for kind, status in _STATUS_OF if isinstance(error, kind))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -347,16 +348,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         settings = OperatorSettings.from_env()
     except ValueError as e:
-        return _stop(SETUP, e)
+        return _stop(SETUP, str(e))
     try:
         with connect(settings.migrator_url, autocommit=True) as conn:
             _run(command, operator_registry.OrgOperator(conn, command.org_id))
     except DbConnectError as e:
-        return _stop(db_connect_status(e), e)
+        return _stop(db_connect_status(e), str(e))
     except operator_registry.NotMigrationRoleError:
         return _stop(SETUP, f"permission denied; {MIGRATOR_URL_ENV} must be the migration role")
     except _COMMAND_ERRORS as e:
-        return _stop(_command_error_status(e), e)
+        return _stop(_command_error_status(e), str(e))
     return OK.code
 
 

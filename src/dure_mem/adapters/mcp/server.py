@@ -111,7 +111,7 @@ environment:
 {help_text((OK, SETUP, DB_UNAVAILABLE))}"""
 
 
-def _stop(status: ExitStatus, message: object) -> int:
+def _stop(status: ExitStatus, message: str) -> int:
     print(f"dure-serve: {message}", file=sys.stderr)
     return status.code
 
@@ -129,16 +129,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         db = DbSettings.from_env()
         pool_settings = PoolSettings()
     except ValueError as e:
-        return _stop(SETUP, e)
+        return _stop(SETUP, str(e))
     if (warning := settings.time_limit_warning()) is not None:
         logger.warning("%s", warning)
     # Before the event loop, on one connection of its own: the pool opens only for a role that passed.
     try:
         check_app_role(db.app.text, pool_settings)
     except DbRoleError as e:
-        return _stop(SETUP, e)
+        return _stop(SETUP, str(e))
     except DbConnectError as e:
-        return _stop(db_connect_status(e), e)
+        return _stop(db_connect_status(e), str(e))
     try:
         return anyio.run(_serve, db.app.text, pool_settings, settings)
     except KeyboardInterrupt:
@@ -152,7 +152,7 @@ async def _serve(url: str, pool_settings: PoolSettings, settings: ServerSettings
     try:
         pool = await open_pool(url, pool_settings)
     except DbConnectError as e:
-        return _stop(db_connect_status(e), e)
+        return _stop(db_connect_status(e), str(e))
     try:
         # One process. The LLM adapter keeps the cost budget and the per-key concurrency slots in process memory,
         # so a second worker would double the budget cap and the per-key call limit, and each process would open
@@ -172,6 +172,11 @@ async def _serve(url: str, pool_settings: PoolSettings, settings: ServerSettings
             workers=1,
         )
         await uvicorn.Server(config).serve()
+    except SystemExit:
+        # uvicorn ends the process itself, with its own status 3, when it cannot start: the port is in use, or the
+        # app's startup failed. It has logged the reason. Starting again does not fix either, and 3 is another
+        # failure in the engine's table.
+        return _stop(SETUP, "the server could not start; the log line above says why")
     finally:
         await _close_out_of_reach_of_ctrl_c(pool)
     return OK.code
