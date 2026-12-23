@@ -1,6 +1,7 @@
 """The load generator: N clients in a closed loop, each sending `tools/call` with a bearer token and sending the next
-call as soon as the last one is answered, or, after a 503, once its Retry-After has passed, as a client should. Every --read-every-th call of a client is the read-only bench_read, the rest
-are bench_call; each client starts at another point of that cycle, so the reads are spread over time.
+call as soon as the last one is answered, or, after a 503, once its Retry-After has passed, as a client should. Every
+--read-every-th call of a client is the read-only bench_read, the rest are bench_call; each client starts at another
+point of that cycle, so the reads are spread over time.
 
 Clients start spread over the first second and stop sending at the end of warm-up plus the measured window. A
 call already sent then runs to its answer or the client timeout. Every call's start, end, status and outcome go

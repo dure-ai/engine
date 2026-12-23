@@ -4,12 +4,18 @@ the read-only call.
 
 A model call's latency (bench_call) is split into the time it waited for a CallSlots slot, the time in the stub call
 (from send to answer, as the engine sees it, summed over its attempts), and the rest: the time the stack adds. Slot
-wait is the intended back-pressure, so it is reported but not judged. A read (bench_read) has no slot wait and no
+wait is the intended back-pressure, so it is reported but not judged. The stub time as the engine sees it, less the
+stub's own time for the same call, is the engine's wait for a connection to the provider; it is reported on its own and
+left inside the stub time, so "stack adds" keeps #69's definition and its numbers compare. A read (bench_read) has no slot wait and no
 stub time, so its whole latency is the stack's; it is reported and judged on its own, to show a read does not wait
 behind the calls that hold the model slots.
 
 A combination with more clients than the request cap is over the cap by design: its 503s are the cap at work, so they
 are reported and not judged.
+
+The tables show the median of the repeats, as #69 reports them. The latency criteria are judged on that median; the
+hard limits (no failed answer, no 504 where none is expected, memory, work after a 504, back to idle) on every repeat,
+so one bad repeat fails its combination.
 
     uv run python -m scripts.bench_concurrency.report --bench-dir /tmp/bench > results.md
 """
@@ -65,7 +71,8 @@ class CallRow:
 @dataclass(frozen=True)
 class RunMetrics:
     """The latency split, the stage breakdown and the after-504 measures are over the model calls that were not
-    refused with a 503; the read_ fields over the reads; the answer counts over both."""
+    refused with a 503; throughput over the model calls answered ok; the read_ fields over the reads; the answer counts
+    over both."""
 
     calls: float
     throughput: float
@@ -79,6 +86,8 @@ class RunMetrics:
     slot_wait_p95_s: float
     stub_p50_s: float
     stub_p95_s: float
+    conn_wait_p50_s: float  # stub time as the engine sees it, less the stub's own: the wait for a connection
+    conn_wait_p95_s: float
     ok: float
     llm_failed: float
     http_500: float
@@ -207,10 +216,13 @@ def call_row(request: Mapping[str, str], events: CallEvents, stub_service: float
 
 
 def work_after_504(times: Mapping[str, float]) -> float | None:
-    """How long a call's work went on after its 504; None when it got no 504."""
+    """How long a call's work went on after its 504; None when it got no 504, and infinity when it took a model slot
+    and never gave it back, as a call still running leaves its events."""
     answered = times.get("status_504")
     if answered is None:
         return None
+    if "slot_acquired" in times and "slot_released" not in times:
+        return math.inf
     last = max((times[e] for e in WORK_EVENTS if e in times), default=answered)
     return max(0.0, last - answered)
 
@@ -316,6 +328,7 @@ def run_metrics(data: RunData) -> RunMetrics:
         return [float(s[name]) for s in samples]
 
     reached_slot = [r for r in rows if r.stub_time > 0 or r.slot_wait > 0]
+    sent = [r for r in rows if r.stub_service > 0]  # the stub logged them, so both sides timed them
     server_cpu = _in_window(_cpu_rows(data.samples, "cpu_user_s", "cpu_sys_s"), data.window)
     server_pct = core_percent(server_cpu)
     stub_pct = core_percent(_in_window(data.stub_cpu, data.window))
@@ -334,7 +347,7 @@ def run_metrics(data: RunData) -> RunMetrics:
 
     return RunMetrics(
         calls=len(answers),
-        throughput=len(answers) / (data.window[1] - data.window[0]),
+        throughput=sum(1 for r in rows if r.outcome == "ok") / (data.window[1] - data.window[0]),
         total_p50_s=_p((r.total for r in rows), 50),
         total_p95_s=_p((r.total for r in rows), 95),
         total_p99_s=_p((r.total for r in rows), 99),
@@ -345,6 +358,8 @@ def run_metrics(data: RunData) -> RunMetrics:
         slot_wait_p95_s=_p((r.slot_wait for r in reached_slot), 95),
         stub_p50_s=_p((r.stub_time for r in reached_slot), 50),
         stub_p95_s=_p((r.stub_time for r in reached_slot), 95),
+        conn_wait_p50_s=_p((r.stub_time - r.stub_service for r in sent), 50),
+        conn_wait_p95_s=_p((r.stub_time - r.stub_service for r in sent), 95),
         ok=outcomes.count("ok"),
         llm_failed=sum(1 for r in rows if r.outcome == "ok" and r.llm != "ok"),
         http_500=outcomes.count("http_500"),
@@ -398,21 +413,34 @@ def median_metrics(runs: Sequence[RunMetrics]) -> RunMetrics:
     return RunMetrics(**{f.name: median([getattr(r, f.name) for r in runs]) for f in fields(RunMetrics)})
 
 
-def judge(combo: Combination, m: RunMetrics) -> Verdict:
-    """Stages 1 and 2: the time the stack adds to a model call, a read's latency, errors, 504s and memory. Every failed
-    answer other than a 504 counts with the 500s and 503s, but a 503 does not count where the combination is over the
-    request cap by design; a model failure is an answer (queued for judging), not an error. The time-limit run: every
-    call's work ends within 10 s of its 504."""
+def judge(combo: Combination, runs: Sequence[RunMetrics]) -> Verdict:
+    """Stages 1 and 2: the time the stack adds to a model call and a read's latency, on the median of the repeats; no
+    failed answer, no 504 and memory, on every repeat. Every failed answer other than a 504 counts with the 500s and
+    503s, but a 503 does not count where the combination is over the request cap by design; a model failure is an
+    answer (queued for judging), not an error. The time-limit run: in every repeat, every call's work ends within 10 s
+    of its 504, and the server comes back to idle once the load stops."""
     if combo.is_time_limit_run:
-        return Verdict(back_to_idle_ok=m.http_504 == 0 or m.work_after_504_max_s <= BACK_TO_IDLE_LIMIT_S)
-    refused = 0 if combo.over_cap else m.http_503
+        return Verdict(back_to_idle_ok=all(_back_to_idle(m) for m in runs))
+    middle = median_metrics(runs)
     return Verdict(
-        stack_ok=m.stack_p95_s <= STACK_P95_LIMIT_S,
-        read_ok=m.read_p95_s <= READ_P95_LIMIT_S,
-        errors_ok=m.http_500 == 0 and refused == 0 and m.other_errors == 0,
-        no_504_ok=m.http_504 == 0,
-        rss_ok=m.peak_rss_mb * 1024**2 <= RSS_LIMIT_BYTES,
+        stack_ok=middle.stack_p95_s <= STACK_P95_LIMIT_S,
+        read_ok=middle.read_p95_s <= READ_P95_LIMIT_S,
+        errors_ok=all(_no_failed_answer(combo, m) for m in runs),
+        no_504_ok=all(m.http_504 == 0 for m in runs),
+        rss_ok=all(m.peak_rss_mb * 1024**2 <= RSS_LIMIT_BYTES for m in runs),
     )
+
+
+def _no_failed_answer(combo: Combination, m: RunMetrics) -> bool:
+    refused = 0 if combo.over_cap else m.http_503
+    return m.http_500 == 0 and refused == 0 and m.other_errors == 0
+
+
+def _back_to_idle(m: RunMetrics) -> bool:
+    """The run drained (a run that never came back to idle has no drain time), and no call's work went on more than
+    BACK_TO_IDLE_LIMIT_S after its 504."""
+    drained = not math.isnan(m.drain_after_load_s)
+    return drained and (m.http_504 == 0 or m.work_after_504_max_s <= BACK_TO_IDLE_LIMIT_S)
 
 
 def stage_passes(stage: Stage, verdicts: Mapping[Combination, Verdict]) -> bool | None:
@@ -450,14 +478,15 @@ def table(header: Sequence[str], rows: Iterable[Sequence[str]]) -> list[str]:
 
 def render(found: Mapping[Combination, list[RunMetrics]], note: str = "") -> str:
     medians = {combo: median_metrics(runs) for combo, runs in found.items()}
-    verdicts = {combo: judge(combo, m) for combo, m in medians.items()}
-    lines = ["## Model calls: latency split (median of repeats, seconds)", ""]
+    verdicts = {combo: judge(combo, runs) for combo, runs in found.items()}
+    lines = ["## Model calls: latency split (median of repeats, seconds; calls/s counts model calls answered ok)", ""]
     lines += table(
         ["combination", "runs", "calls/s", "total p50", "p95", "p99", "stack adds p50", "p95", "p99",
-         "slot wait p50", "p95", "stub p50", "p95"],
+         "slot wait p50", "p95", "stub p50", "p95", "connection wait p50", "p95"],
         ([c.name, str(len(found[c])), fmt(m.throughput, 2), fmt(m.total_p50_s), fmt(m.total_p95_s),
           fmt(m.total_p99_s), fmt(m.stack_p50_s, 3), fmt(m.stack_p95_s, 3), fmt(m.stack_p99_s, 3),
-          fmt(m.slot_wait_p50_s), fmt(m.slot_wait_p95_s), fmt(m.stub_p50_s), fmt(m.stub_p95_s)]
+          fmt(m.slot_wait_p50_s), fmt(m.slot_wait_p95_s), fmt(m.stub_p50_s), fmt(m.stub_p95_s),
+          fmt(m.conn_wait_p50_s, 3), fmt(m.conn_wait_p95_s, 3)]
          for c, m in medians.items()),
     )  # fmt: skip
     lines += ["", "## Reads (median of repeats; latency of the answered reads, seconds)", ""]
@@ -513,10 +542,10 @@ def render(found: Mapping[Combination, list[RunMetrics]], note: str = "") -> str
               fmt(m.stub_after_504, 0), fmt(m.ledger_after_504, 0), fmt(m.drain_after_load_s)]
              for c, m in tails),
         )  # fmt: skip
-    lines += ["", "## Pass criteria", ""]
+    lines += ["", "## Pass criteria (latency on the median; the other limits on every repeat)", ""]
     lines += table(
         ["combination", "stack adds p95 <= 1 s", "read p95 <= 1 s", "no 500/503/other", "no 504", "RSS <= 1 GB",
-         "work ends <= 10 s after its 504", "result"],
+         "work ends <= 10 s after its 504, drained", "result"],
         ([c.name, mark(v.stack_ok), mark(v.read_ok), mark(v.errors_ok), mark(v.no_504_ok), mark(v.rss_ok),
           mark(v.back_to_idle_ok), f"**{mark(v.passed)}**"]
          for c, v in verdicts.items()),

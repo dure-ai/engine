@@ -123,30 +123,50 @@ class Outcome:
 
 
 def run_one(spec: RunSpec) -> Path:
-    """Runs the combination until one attempt has no clock drift, keeping the drifted attempts beside it."""
+    """Runs the combination until one attempt is complete: every process exited 0 and the clocks did not drift. An
+    attempt that is not complete is set aside beside it (r<n>.slept-<k> or r<n>.failed-<k>) and run again. A run
+    already recorded is kept only when it was made with the window and 429 rate asked for now; otherwise this refuses,
+    so a short smoke run cannot stand in for a measured one."""
     out = spec.out
     for attempt in range(1, MAX_ATTEMPTS + 1):
         if (out / "run.json").exists():
+            _check_recorded(spec)
             return out
-        drift = _attempt(spec)
-        if drift <= MAX_CLOCK_DRIFT_S:
+        problem = _attempt(spec)
+        if problem is None:
             return out
-        name = f"{spec.combo.name} r{spec.repeat}"
-        print(f"{name}: clocks drifted {drift:.0f} s (the machine slept); running it again", flush=True)
-        _ = out.rename(out.with_name(f"{out.name}.slept-{attempt}"))
-    raise RuntimeError(f"{spec.combo.name} r{spec.repeat}: the machine slept in {MAX_ATTEMPTS} attempts")
+        kind, reason = problem
+        print(f"{spec.combo.name} r{spec.repeat}: {reason}; running it again", flush=True)
+        _ = out.rename(out.with_name(f"{out.name}.{kind}-{attempt}"))
+    raise RuntimeError(f"{spec.combo.name} r{spec.repeat}: no complete attempt in {MAX_ATTEMPTS}")
 
 
-def _attempt(spec: RunSpec) -> float:
-    """One run. Returns how far the wall clock ran ahead of the monotonic clock; run.json is written only when that
-    is within MAX_CLOCK_DRIFT_S."""
+def _check_recorded(spec: RunSpec) -> None:
+    """Raises RuntimeError when the recorded run was made with another window or 429 rate than spec asks for."""
+    record = json.loads((spec.out / "run.json").read_text(encoding="utf-8"))
+    asked = {"window": dataclasses.asdict(spec.window), "rate_429": spec.rate_429}
+    recorded = {"window": record.get("window"), "rate_429": record.get("rate_429")}
+    if recorded != asked:
+        raise RuntimeError(
+            f"{spec.out} was run with {recorded}, not {asked}; move it aside to run it again with these settings"
+        )
+
+
+def _attempt(spec: RunSpec) -> tuple[str, str] | None:
+    """One run. run.json is written only when every process exited 0 and the wall clock did not run ahead of the
+    monotonic clock by more than MAX_CLOCK_DRIFT_S; otherwise returns how to name the attempt set aside, and why."""
     spec.out.mkdir(parents=True, exist_ok=True)
     wall_start, mono_start = time.time(), time.monotonic()
     outcome = _drive(spec)
     drift = (time.time() - wall_start) - (time.monotonic() - mono_start)
-    if drift <= MAX_CLOCK_DRIFT_S:
-        _write_record(spec, outcome, drift)
-    return drift
+    if drift > MAX_CLOCK_DRIFT_S:
+        return "slept", f"clocks drifted {drift:.0f} s (the machine slept)"
+    exits = {"loadgen": outcome.loadgen_exit, "server": outcome.server_exit, "stub": outcome.stub_exit}
+    failed = {name: code for name, code in exits.items() if code != 0}
+    if failed:
+        return "failed", f"exit codes {failed}"
+    _write_record(spec, outcome, drift)
+    return None
 
 
 def _drive(spec: RunSpec) -> Outcome:

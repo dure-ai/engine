@@ -26,6 +26,7 @@ from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.transport import HttpResponse, HttpTransport
 from dure_mem.ports.ledger import LedgerRow
 from dure_mem.ports.tokens import TokenMatch
+from scripts.bench_concurrency import run as runner
 from scripts.bench_concurrency.combos import (
     CAP_DEFAULT,
     CAP_OFF,
@@ -55,7 +56,7 @@ from scripts.bench_concurrency.report import (
     stage_passes,
     work_after_504,
 )
-from scripts.bench_concurrency.run import plan
+from scripts.bench_concurrency.run import Outcome, RunSpec, Window, plan, run_one
 from scripts.bench_concurrency.server import (
     BenchOptions,
     CountedCallSlots,
@@ -377,8 +378,9 @@ def test_work_after_504_runs_to_the_last_work_event() -> None:
 
 
 def test_the_model_call_split_leaves_out_refusals_and_reads_are_reported_on_their_own() -> None:
+    stub_attempt = call_events(_events([("stub_attempt", 3.5, 3.0)]))["c1-0"]
     rows = [
-        call_row(_request("c1-0", "call", (0.0, 4.0), "ok"), NO_EVENTS, 0.0),
+        call_row(_request("c1-0", "call", (0.0, 4.0), "ok"), stub_attempt, 2.5),
         call_row(_request("c1-1", "call", (4.0, 4.002), "http_503"), NO_EVENTS, 0.0),
         call_row(_request("c1-2", "read", (5.0, 5.02), "ok"), NO_EVENTS, 0.0),
         call_row(_request("c1-3", "read", (6.0, 6.004), "http_503"), NO_EVENTS, 0.0),
@@ -386,6 +388,9 @@ def test_the_model_call_split_leaves_out_refusals_and_reads_are_reported_on_thei
     data = RunData(rows, {}, [], [], [], [], (0.0, 10.0), math.nan, [], [])
     m = run_metrics(data)
     assert (m.calls, m.total_p50_s, m.http_503) == (4, 4.0, 2)
+    assert m.throughput == 0.1  # one model call answered ok in 10 s; the reads and the refusals do not count
+    # 3.0 s in the stub as the engine saw it, 2.5 s as the stub served it: 0.5 s waiting for a connection
+    assert (m.conn_wait_p50_s, m.conn_wait_p95_s) == (0.5, 0.5)
     assert (m.reads, m.read_p50_s, m.read_503) == (2, pytest.approx(0.02), 1)
     assert m.refusal_p95_s == pytest.approx(0.0039, abs=1e-4)
 
@@ -404,47 +409,131 @@ TIME_LIMIT_RUN = TIME_LIMIT[0]
 
 
 def test_the_stack_may_add_up_to_one_second_at_p95() -> None:
-    assert judge(LONG, _metrics(stack_p95_s=1.0)).stack_ok
-    assert not judge(LONG, _metrics(stack_p95_s=1.01)).stack_ok
+    assert judge(LONG, [_metrics(stack_p95_s=1.0)]).stack_ok
+    assert not judge(LONG, [_metrics(stack_p95_s=1.01)]).stack_ok
 
 
 def test_a_read_may_take_up_to_one_second_at_p95() -> None:
-    assert judge(LONG, _metrics(read_p95_s=1.0)).read_ok
-    assert not judge(LONG, _metrics(read_p95_s=1.01)).read_ok
+    assert judge(LONG, [_metrics(read_p95_s=1.0)]).read_ok
+    assert not judge(LONG, [_metrics(read_p95_s=1.01)]).read_ok
 
 
 def test_slot_wait_and_stub_time_are_not_judged() -> None:
-    assert judge(LONG, _metrics(slot_wait_p95_s=300.0, stub_p95_s=60.0, total_p95_s=360.0)).passed
+    assert judge(LONG, [_metrics(slot_wait_p95_s=300.0, stub_p95_s=60.0, total_p95_s=360.0)]).passed
 
 
 @pytest.mark.parametrize("field", ["http_500", "http_503", "other_errors"])
 def test_any_server_error_fails_the_error_criterion(field: str) -> None:
-    assert judge(LONG, _metrics(**{field: 1.0})).errors_ok is False
+    assert judge(LONG, [_metrics(**{field: 1.0})]).errors_ok is False
 
 
 def test_a_503_is_the_cap_at_work_where_the_clients_outnumber_its_places() -> None:
-    assert judge(OVER_CAP, _metrics(http_503=500.0, read_503=50.0)).passed
-    assert judge(OVER_CAP, _metrics(http_500=1.0)).errors_ok is False
+    assert judge(OVER_CAP, [_metrics(http_503=500.0, read_503=50.0)]).passed
+    assert judge(OVER_CAP, [_metrics(http_500=1.0)]).errors_ok is False
 
 
 def test_a_504_fails_a_stage_combination_on_its_own_criterion() -> None:
-    verdict = judge(LONG, _metrics(http_504=1.0, work_after_504_max_s=0.0))
+    verdict = judge(LONG, [_metrics(http_504=1.0, work_after_504_max_s=0.0)])
     assert (verdict.errors_ok, verdict.no_504_ok, verdict.passed) == (True, False, False)
 
 
 def test_a_model_failure_is_an_answer() -> None:
-    assert judge(LONG, _metrics(llm_failed=5.0)).passed
+    assert judge(LONG, [_metrics(llm_failed=5.0)]).passed
 
 
 def test_rss_passes_up_to_one_gibibyte() -> None:
-    assert judge(LONG, _metrics(peak_rss_mb=1024.0)).rss_ok
-    assert not judge(LONG, _metrics(peak_rss_mb=1024.5)).rss_ok
+    assert judge(LONG, [_metrics(peak_rss_mb=1024.0)]).rss_ok
+    assert not judge(LONG, [_metrics(peak_rss_mb=1024.5)]).rss_ok
 
 
 def test_the_time_limit_run_is_judged_on_work_after_its_504s_only() -> None:
-    assert judge(TIME_LIMIT_RUN, _metrics(http_504=30.0, work_after_504_max_s=10.0, stack_p95_s=5.0)).passed
-    late = judge(TIME_LIMIT_RUN, _metrics(http_504=30.0, work_after_504_max_s=10.5))
+    assert judge(TIME_LIMIT_RUN, [_metrics(http_504=30.0, work_after_504_max_s=10.0, stack_p95_s=5.0)]).passed
+    late = judge(TIME_LIMIT_RUN, [_metrics(http_504=30.0, work_after_504_max_s=10.5)])
     assert (late.back_to_idle_ok, late.stack_ok, late.read_ok, late.passed) == (False, None, None, False)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"http_500": 40.0}, {"other_errors": 1.0}, {"http_504": 1.0}, {"peak_rss_mb": 2048.0}],
+    ids=["500s", "other", "504", "rss"],
+)
+def test_one_bad_repeat_fails_its_combination_although_the_median_passes(bad: dict[str, float]) -> None:
+    verdict = judge(LONG, [_metrics(), _metrics(), _metrics(**bad)])
+    assert verdict.passed is False
+    assert judge(LONG, [_metrics(), _metrics(), _metrics()]).passed
+
+
+def test_one_repeat_with_work_long_after_its_504s_fails_the_time_limit_run() -> None:
+    runs = [_metrics(http_504=30.0, work_after_504_max_s=w) for w in (0.0, 0.0, 95.0)]
+    assert judge(TIME_LIMIT_RUN, runs).back_to_idle_ok is False
+
+
+def test_a_time_limit_run_that_never_drained_fails() -> None:
+    """A run that did not come back to idle has no drain time; the median would hide it."""
+    drained = _metrics(http_504=30.0, work_after_504_max_s=0.0, drain_after_load_s=0.5)
+    stuck = _metrics(http_504=30.0, work_after_504_max_s=0.0, drain_after_load_s=math.nan)
+    assert judge(TIME_LIMIT_RUN, [drained, drained, drained]).back_to_idle_ok
+    assert judge(TIME_LIMIT_RUN, [drained, drained, stuck]).back_to_idle_ok is False
+
+
+def test_a_cut_call_that_still_holds_its_slot_counts_as_running() -> None:
+    assert work_after_504({"slot_acquired": 1.0, "status_504": 5.0, "tool_end": 5.1}) == math.inf
+    assert work_after_504({"slot_acquired": 1.0, "status_504": 5.0, "slot_released": 5.2}) == pytest.approx(0.2)
+
+
+# ---- recording a run
+
+
+def scripted_drives(monkeypatch: pytest.MonkeyPatch, *exits: tuple[int, int, int]) -> list[Path]:
+    """Replaces the runner's drive with one that returns these (loadgen, server, stub) exit codes in turn and records
+    the run directory it was given."""
+    driven: list[Path] = []
+    outcomes = iter(exits)
+
+    def drive(spec: RunSpec) -> Outcome:
+        driven.append(spec.out)
+        loadgen, server, stub = next(outcomes)
+        return Outcome(loadgen, server, stub, drained_at=1.0)
+
+    monkeypatch.setattr(runner, "_drive", drive)
+    return driven
+
+
+def test_a_run_whose_process_failed_is_set_aside_and_run_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run.json would make report read logs the failed process never wrote, and a second run skip the run."""
+    driven = scripted_drives(monkeypatch, (1, 0, 0), (0, 0, 0))
+    spec = RunSpec(tmp_path, LONG, 1, Window(), 0.0)
+    out = run_one(spec)
+    record = json.loads((out / "run.json").read_text(encoding="utf-8"))
+    assert (len(driven), record["exit"]) == (2, {"loadgen": 0, "server": 0, "stub": 0})
+    assert (out.with_name("r1.failed-1") / "run.json").exists() is False
+    assert out.with_name("r1.failed-1").is_dir()
+
+
+def test_a_run_that_never_completes_is_reported_not_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _ = scripted_drives(monkeypatch, (0, 1, 0), (0, 0, 2), (1, 0, 0))
+    with pytest.raises(RuntimeError, match="no complete attempt"):
+        _ = run_one(RunSpec(tmp_path, LONG, 1, Window(), 0.0))
+    assert list(tmp_path.glob("runs/*/r1/run.json")) == []
+
+
+@pytest.mark.parametrize(
+    ("window", "rate_429"), [(Window(3.0, 15.0), 0.0), (Window(), 0.1)], ids=["short-window", "429s"]
+)
+def test_a_recorded_run_made_with_other_settings_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, window: Window, rate_429: float
+) -> None:
+    """A smoke run must not stand in for the measured run the matrix asks for."""
+    _ = scripted_drives(monkeypatch, (0, 0, 0))
+    _ = run_one(RunSpec(tmp_path, LONG, 1, window, rate_429))
+    with pytest.raises(RuntimeError, match="move it aside"):
+        _ = run_one(RunSpec(tmp_path, LONG, 1, Window(), 0.0))
+
+
+def test_a_recorded_run_made_with_the_same_settings_is_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    driven = scripted_drives(monkeypatch, (0, 0, 0))
+    first = run_one(RunSpec(tmp_path, LONG, 1, Window(), 0.0))
+    assert (run_one(RunSpec(tmp_path, LONG, 1, Window(), 0.0)), len(driven)) == (first, 1)
 
 
 PASS = Verdict(True, True, True, True, True)
@@ -461,6 +550,11 @@ def test_a_stage_needs_every_combination() -> None:
 # ---- the instrumented pieces
 
 NO_POOL = cast(AsyncPool, cast(object, None))  # these read only the probes' gauges and event log
+
+
+def test_the_probes_keep_the_database_url_out_of_their_repr(tmp_path: Path) -> None:
+    probes = Probes(out_dir=tmp_path, db_url="postgresql://dure_app:secret@127.0.0.1/dure", pool=NO_POOL)
+    assert "secret" not in repr(probes)
 
 
 def probes_at(tmp_path: Path) -> Probes:

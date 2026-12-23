@@ -152,7 +152,7 @@ class PoolStats(Protocol):
 @dataclass
 class Probes:
     out_dir: Path
-    db_url: str
+    db_url: str = field(repr=False)  # holds the app role's password
     pool: PoolStats
     hooks: LoopHooks = field(default_factory=LoopHooks)
     slots_waiting: Gauge = field(default_factory=Gauge)
