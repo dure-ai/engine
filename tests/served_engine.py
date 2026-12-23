@@ -1,6 +1,6 @@
 """The engine served on a real socket for end-to-end tests: server.build_app on Postgres, with memory_record on the
 real Solar client and the real ledger sink, under uvicorn in the test's event loop, and a Solar stub reached by IP
-address, so no host name is resolved."""
+address, so no host name is resolved. Judging embeds with the hash embedder, which makes no call."""
 
 import json
 from collections.abc import AsyncGenerator
