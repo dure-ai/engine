@@ -22,7 +22,13 @@ from typing import Literal, TypeIs, get_args
 import anyio
 
 from dure_mem.domain.access import WRITE_SCOPE, may_write, own_scope
-from dure_mem.domain.gates import conditions_quoted, quote_span, same_quote, values_preserved
+from dure_mem.domain.gates import (
+    conditions_quoted,
+    quote_span,
+    same_condition_quotes,
+    same_quote,
+    values_preserved,
+)
 from dure_mem.domain.models import CallerPrincipal, HmacKey, InternalCapability, ScopeRef, ScopeType
 from dure_mem.domain.terms import passage_text
 from dure_mem.domain.text_norm import content_hmac, embed_text_hmac, fold_whitespace, nfc, quote_norm_hmac
@@ -349,9 +355,9 @@ class IngestService:
         decides it. Call it inside holding, with the LeaseHold that yields.
 
         Each candidate is compared with the NEIGHBOURS nearest active revisions of the record's own scope, at the
-        release pinned here. A candidate the judge calls the same as a revision that quotes the same words joins
-        that revision's sources and needs no proposal; when every candidate does, the record is judged and the
-        answer is dedup_attached. Otherwise the candidates left are handed on as a Judged under a fresh lease, their
+        release pinned here. A candidate the judge calls the same as a revision that quotes the same words, for the
+        claim and for its conditions, joins that revision's sources and needs no proposal; when every candidate
+        does, the record is judged and the answer is dedup_attached. Otherwise the candidates left are handed on as a Judged under a fresh lease, their
         passage vectors cached for the confirm.
 
         Every model call is made before anything is written. When one fails, the record waits in judging_pending
@@ -606,15 +612,24 @@ def _value_changed(draft: ExtractedClaimDraft, verdict: Verdict, target: Existin
 
 
 def _repeated_revision(judged: JudgedCandidate) -> int | None:
-    """The revision a candidate only repeats, or None: the judge calls it the same as a revision it was shown, with
-    no inconsistency, and its quote is that revision's quote. A candidate that failed the gate repeats nothing: a
-    person has to see a condition the text does not state."""
-    comparison, target = judged.comparison, judged.target
+    """The revision a candidate only repeats, or None. The judge calls it the same as a revision it was shown, with
+    no inconsistency and with its conditions preserved, and the text bears that out: its quote is that revision's
+    quote, and both state their conditions in the same words. The judge's answer can only keep a candidate from
+    this; what each side quotes decides.
+
+    A candidate that failed the gate repeats nothing: a person has to see a condition the text does not state. The
+    values of the two claim texts are not compared here: with the same quotes they differ only in how each was put
+    into words, and the candidate's wording is not kept.
+    """
+    comparison, target, draft = judged.comparison, judged.target, judged.candidate.draft
     if comparison.verdict != "same" or comparison.inconsistency is not None or target is None:
         return None
-    if not judged.candidate.conditions_quoted:
+    if not (judged.candidate.conditions_quoted and comparison.conditions_preserved):
         return None
-    return target.revision_id if same_quote(judged.candidate.draft.quote_text, target.quote_text) else None
+    if not same_quote(draft.quote_text, target.quote_text):
+        return None
+    stated, stored = (c.quote_text for c in draft.conditions), (c.quote_text for c in target.conditions)
+    return target.revision_id if same_condition_quotes(stated, stored) else None
 
 
 def _as_stored(draft: ExtractedClaimDraft, quote: str) -> ExtractedClaimDraft:

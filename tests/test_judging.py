@@ -92,12 +92,13 @@ def says(
     target: Literal["nearest"] | int | None = "nearest",
     confidence: float = 0.9,
     inconsistency: Inconsistency | None = None,
+    conditions_preserved: bool = True,
 ) -> Answer:
     """A judge's answer: the verdict, about the nearest revision it was shown unless target says otherwise."""
 
     def answer(_: ExtractedClaimDraft, existing: Sequence[ExistingKnowledgeBrief]) -> LlmComparisonResult:
         named = existing[0].revision_id if target == "nearest" else target
-        return LlmComparisonResult(verdict, named, confidence, inconsistency, True, "exact_match")
+        return LlmComparisonResult(verdict, named, confidence, inconsistency, conditions_preserved, "exact_match")
 
     return answer
 
@@ -601,6 +602,49 @@ async def test_a_same_candidate_with_another_quote_is_left_for_a_person(
     result = only(await judge(ingest(store, Judge([claim()], says("same")))))
 
     assert (result.comparison.verdict, sources(seeded, revision)) == ("same", [])
+    assert [state for state, _, _ in record_states(seeded)] == ["collected"]
+
+
+EXCEPT_HOTFIXES = (Condition("except", "hotfix", HOTFIX),)
+
+
+async def test_a_same_candidate_that_states_the_revisions_conditions_in_the_same_words_joins_its_sources(
+    store: PgStore, seeded: Seeded
+) -> None:
+    # Another key and value for the condition: they are the extraction's words, and only the quote is the text's.
+    revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE, [Condition("unless", "a hotfix", f" {HOTFIX}\n")])
+
+    result = await judge(ingest(store, Judge([claim(conditions=EXCEPT_HOTFIXES)], says("same"))))
+
+    assert (answer_of(result).outcome, len(sources(seeded, revision))) == ("dedup_attached", 1)  # pyright: ignore[reportArgumentType]
+
+
+@pytest.mark.parametrize(
+    ("stated", "stored"),
+    [((), EXCEPT_HOTFIXES), (EXCEPT_HOTFIXES, ()), (EXCEPT_HOTFIXES, (Condition("except", "hotfix", LUNCH),))],
+    ids=["drops-one", "adds-one", "states-another"],
+)
+async def test_a_same_candidate_with_other_conditions_than_the_revision_is_left_for_a_person(
+    store: PgStore, seeded: Seeded, stated: tuple[Condition, ...], stored: tuple[Condition, ...]
+) -> None:
+    revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE, stored)
+
+    # The judge calls the conditions preserved; what each side quotes decides.
+    result = only(await judge(ingest(store, Judge([claim(conditions=stated)], says("same")))))
+
+    assert (result.comparison.verdict, sources(seeded, revision)) == ("same", [])
+    assert [state for state, _, _ in record_states(seeded)] == ["collected"]
+
+
+async def test_a_same_candidate_whose_conditions_the_judge_calls_changed_is_left_for_a_person(
+    store: PgStore, seeded: Seeded
+) -> None:
+    revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE, EXCEPT_HOTFIXES)
+    judge_says = says("same", conditions_preserved=False)
+
+    result = only(await judge(ingest(store, Judge([claim(conditions=EXCEPT_HOTFIXES)], judge_says))))
+
+    assert (result.comparison.conditions_preserved, sources(seeded, revision)) == (False, [])
     assert [state for state, _, _ in record_states(seeded)] == ["collected"]
 
 

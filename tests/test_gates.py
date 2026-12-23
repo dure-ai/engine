@@ -4,7 +4,13 @@ markers."""
 
 import pytest
 
-from dure_mem.domain.gates import conditions_quoted, quote_span, same_quote, values_preserved
+from dure_mem.domain.gates import (
+    conditions_quoted,
+    quote_span,
+    same_condition_quotes,
+    same_quote,
+    values_preserved,
+)
 
 TEXT = "회의 결과: 금요일에는 배포하지 않는다. 단, 장애 대응 핫픽스는 예외로 한다."
 
@@ -162,6 +168,59 @@ def test_any_other_difference_makes_another_quote(quote: str, other: str) -> Non
 @pytest.mark.parametrize(("quote", "other"), [("", ""), (" ", "\n"), ("배포 금지", ""), ("", "배포 금지")])
 def test_a_blank_quote_is_the_same_as_nothing(quote: str, other: str) -> None:
     assert same_quote(quote, other) is False
+
+
+# The conditions of a claim that repeats a revision
+
+HOTFIX = "핫픽스는 예외다"
+ROLLBACK = "롤백은 언제든 한다"
+
+
+def test_two_claims_without_conditions_state_the_same_conditions() -> None:
+    assert same_condition_quotes([], []) is True
+
+
+@pytest.mark.parametrize(
+    ("quotes", "others"),
+    [
+        ([HOTFIX], [HOTFIX]),
+        ([HOTFIX, ROLLBACK], [ROLLBACK, HOTFIX]),
+        ([HOTFIX], [" 핫픽스는\n예외다 "]),
+        ([FRIDAY_DECOMPOSED + "은 예외다"], [FRIDAY_COMPOSED + "은 예외다"]),
+    ],
+    ids=["the-same", "another-order", "white-space", "decomposed"],
+)
+def test_conditions_quoted_in_the_same_words_are_the_same(quotes: list[str], others: list[str]) -> None:
+    assert same_condition_quotes(quotes, others) is True
+
+
+@pytest.mark.parametrize(
+    ("quotes", "others"),
+    [
+        ([], [HOTFIX]),
+        ([HOTFIX], []),
+        ([HOTFIX], [HOTFIX, ROLLBACK]),
+        ([HOTFIX], [ROLLBACK]),
+        ([HOTFIX], ["핫픽스는 예외다."]),
+        ([HOTFIX, HOTFIX], [HOTFIX]),
+    ],
+    ids=["dropped", "added", "one-more", "another", "punctuation", "repeated"],
+)
+def test_a_condition_that_only_one_side_quotes_makes_them_differ(quotes: list[str], others: list[str]) -> None:
+    assert same_condition_quotes(quotes, others) is False
+
+
+@pytest.mark.parametrize("blank", ["", " \n"])
+def test_a_blank_condition_quote_is_the_same_as_nothing(blank: str) -> None:
+    assert same_condition_quotes([blank], [blank]) is False
+
+
+@pytest.mark.parametrize("side", ["quotes", "others"])
+def test_one_string_in_place_of_the_condition_quotes_is_refused(side: str) -> None:
+    quotes, others = (HOTFIX, [HOTFIX]) if side == "quotes" else ([HOTFIX], HOTFIX)
+
+    with pytest.raises(TypeError, match="not one string"):
+        _ = same_condition_quotes(quotes, others)
 
 
 # The value-preservation gate

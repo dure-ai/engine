@@ -41,11 +41,26 @@ def same_quote(quote: str, other: str) -> bool:
     """Whether two quotes are one quote in the form quotes are compared in (text_norm.quote_norm): NFC, with every
     run of whitespace as one space. A blank quote is the same as nothing, not even as another blank one.
 
-    This rule alone lets a claim that a judge calls the same as a revision skip a person's review, so no answer of
-    the judge can widen it.
+    With same_condition_quotes for the conditions, this rule lets a claim that a judge calls the same as a revision
+    skip a person's review, so no answer of the judge can widen either.
     """
     folded = fold_whitespace(quote)
     return bool(folded) and folded == fold_whitespace(other)
+
+
+def same_condition_quotes(quotes: Iterable[str], others: Iterable[str]) -> bool:
+    """Whether two claims state their conditions in the same words: each condition quote of one is a quote of the
+    other (same_quote), as many times, in any order. Two claims without conditions do. A blank quote is the same as
+    nothing, as for same_quote.
+
+    A claim that only repeats a revision neither adds a condition to it nor drops one, so same_quote of the claims'
+    own quotes is not enough to skip a person's review: this has to hold too.
+    """
+    if isinstance(quotes, str) or isinstance(others, str):
+        # A str is an iterable of its characters, and two texts of the same letters would state the same conditions.
+        raise TypeError("the condition quotes must be a collection of quotes, not one string")
+    folded = Counter(fold_whitespace(quote) for quote in quotes)
+    return "" not in folded and folded == Counter(fold_whitespace(quote) for quote in others)
 
 
 # What the value-preservation gate counts, in text that is in NFC and case-folded. Each kind is found by its
