@@ -1,7 +1,7 @@
 """Judging a stored record's candidates against the knowledge of its scope: what the judge is shown, what becomes of
 a record that only repeats a revision, and what a failed model call leaves behind. On the database."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
 from typing import Literal, override
@@ -104,6 +104,11 @@ def says(
 
 
 NEW = says("new", target=None)
+
+
+def by_claim(answers: Mapping[str, Answer]) -> Answer:
+    """One answer for each candidate, by its claim text."""
+    return lambda candidate, existing: answers[candidate.claim_text](candidate, existing)
 
 
 class Judge(FakeLlm):
@@ -680,10 +685,8 @@ async def test_a_record_with_one_candidate_left_keeps_only_that_one_for_the_prop
     store: PgStore, seeded: Seeded
 ) -> None:
     revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
-    by_claim: Answer = lambda candidate, existing: (
-        says("same")(candidate, existing) if candidate.claim_text == FREEZE_CLAIM else NEW(candidate, existing)
-    )
-    service = ingest(store, Judge([claim(), claim(LUNCH, LUNCH_CLAIM)], by_claim))
+    answers = by_claim({FREEZE_CLAIM: says("same"), LUNCH_CLAIM: NEW})
+    service = ingest(store, Judge([claim(), claim(LUNCH, LUNCH_CLAIM)], answers))
     admitted = await admit(service)
 
     result = only(await judge_admitted(service, admitted))
@@ -721,6 +724,65 @@ async def test_a_revision_that_is_replaced_while_the_judge_answers_is_left_for_a
     # The answer was about a revision that is no longer current: the proposal keeps it, and its confirm finds it stale.
     assert (result.comparison.target_revision_id, sources(seeded, revision)) == (revision, [])
     assert [state for state, _, _ in record_states(seeded)] == ["collected"]
+
+
+# Candidates that name one revision
+
+
+def inconsistencies(result: RecordOutcome | Judged) -> list[Inconsistency | None]:
+    return [candidate.comparison.inconsistency for candidate in proposal(result).candidates]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"), [("same", "update"), ("update", "same"), ("update", "contradict"), ("deleted", "update")]
+)
+async def test_candidates_that_name_one_revision_are_marked_and_none_is_attached(
+    store: PgStore, seeded: Seeded, first: Verdict, second: Verdict
+) -> None:
+    revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
+    answers = by_claim({FREEZE_CLAIM: says(first), LUNCH_CLAIM: says(second)})
+
+    result = await judge(ingest(store, Judge([claim(), claim(LUNCH, LUNCH_CLAIM)], answers)))
+
+    # A proposal that held both would apply one and drop the other without a word. Attaching the one that repeats
+    # the revision first would leave the other looking like the only candidate that names it.
+    assert inconsistencies(result) == ["duplicate_target", "duplicate_target"]
+    assert sources(seeded, revision) == []
+
+
+async def test_two_candidates_that_repeat_one_revision_are_marked_too(store: PgStore, seeded: Seeded) -> None:
+    revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
+    twice = [claim(), claim(text="No deploys at the end of the week")]
+
+    result = await judge(ingest(store, Judge(twice, says("same"))))
+
+    assert (inconsistencies(result), sources(seeded, revision)) == (["duplicate_target", "duplicate_target"], [])
+
+
+async def test_an_answer_that_was_inconsistent_already_keeps_its_own_mark(store: PgStore, seeded: Seeded) -> None:
+    _ = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
+    answers = by_claim({FREEZE_CLAIM: says("new", inconsistency="new_with_target"), LUNCH_CLAIM: says("update")})
+
+    result = await judge(ingest(store, Judge([claim(), claim(LUNCH, LUNCH_CLAIM)], answers)))
+
+    assert inconsistencies(result) == ["new_with_target", "duplicate_target"]
+
+
+async def test_candidates_that_name_different_revisions_are_not_marked(store: PgStore, seeded: Seeded) -> None:
+    _ = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
+    _ = revision_saying(seeded, LUNCH_CLAIM, LUNCH)
+
+    result = await judge(ingest(store, Judge([claim(), claim(LUNCH, LUNCH_CLAIM)], says("update"))))
+
+    assert inconsistencies(result) == [None, None]
+
+
+async def test_candidates_that_name_no_revision_are_not_marked(store: PgStore, seeded: Seeded) -> None:
+    _ = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
+
+    result = await judge(ingest(store, Judge([claim(), claim(LUNCH, LUNCH_CLAIM)], NEW)))
+
+    assert inconsistencies(result) == [None, None]
 
 
 # A request that lost its record while judging

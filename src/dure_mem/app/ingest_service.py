@@ -14,6 +14,7 @@ them as a Judged.
 """
 
 import logging
+from collections import Counter
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -251,8 +252,10 @@ class JudgedCandidate:
 
     read_revision_ids are the revisions the judge was shown for it, nearest first. target is the one it named, and
     None when it named none or one it was not shown; comparison keeps the answer as the judge gave it, so the id to
-    show or to store is target's, never comparison's. value_changed says that the candidate would change a number,
-    a date, a negation or an exception marker of target."""
+    show or to store is target's, never comparison's. The one value judging sets in comparison is the inconsistency
+    duplicate_target, for a candidate that names a revision another candidate of the record names too.
+    value_changed says that the candidate would change a number, a date, a negation or an exception marker of
+    target."""
 
     candidate: GatedCandidate
     comparison: LlmComparisonResult
@@ -355,10 +358,11 @@ class IngestService:
         decides it. Call it inside holding, with the LeaseHold that yields.
 
         Each candidate is compared with the NEIGHBOURS nearest active revisions of the record's own scope, at the
-        release pinned here. A candidate the judge calls the same as a revision that quotes the same words, for the
-        claim and for its conditions, joins that revision's sources and needs no proposal; when every candidate
-        does, the record is judged and the answer is dedup_attached. Otherwise the candidates left are handed on as a Judged under a fresh lease, their
-        passage vectors cached for the confirm.
+        release pinned here. Candidates that name one revision are marked duplicate_target first. A candidate the
+        judge then calls the same as a revision that quotes the same words, for the claim and for its conditions,
+        joins that revision's sources and needs no proposal; when every candidate does, the record is judged and
+        the answer is dedup_attached. Otherwise the candidates left are handed on as a Judged under a fresh lease,
+        their passage vectors cached for the confirm.
 
         Every model call is made before anything is written. When one fails, the record waits in judging_pending
         and the answer is queued_for_judging: nothing is kept of a judging that did not end, and no candidate goes
@@ -379,7 +383,7 @@ class IngestService:
             ]
         except LlmUnavailableError as e:
             return await self._wait(caller, admitted.lease, e.reason)
-        pairs = list(zip(judged, vectors, strict=True))
+        pairs = list(zip(_with_duplicate_targets(judged), vectors, strict=True))
         return await self._attach_or_hand_on(caller, admitted, release_id, pairs, hold)
 
     async def _neighbours(
@@ -463,10 +467,11 @@ class IngestService:
     async def holding(self, caller: CallerPrincipal, lease: Lease | None = None) -> AsyncGenerator[LeaseHold]:
         """The work this request does on a stored record while it holds a lease on it: claiming, extracting and gating
         in record(), and what the tool does after it, judging and making the proposal. The yielded LeaseHold starts
-        with lease, and every write that sets a lease notes it there. When the request is cancelled (the time limit, a client that went away), the lease the record holds
-        ends before the cancel goes on, also when the cancel arrived during the COMMIT that set it, and the record
-        stays collected: the next request for the same text takes it over at once, rather than once a lease nobody
-        holds has run out. No model call is shielded; only that one write is.
+        with lease, and every write that sets a lease notes it there. When the request is cancelled (the time limit,
+        a client that went away), the lease the record holds ends before the cancel goes on, also when the cancel
+        arrived during the COMMIT that set it, and the record stays collected: the next request for the same text
+        takes it over at once, rather than once a lease nobody holds has run out. No model call is shielded; only
+        that one write is.
 
         A model call refused for too little time before the request's limit ends the lease the same way: that call was
         not made, so the record is not queued for judging, and the caller gets NOT_ENOUGH_TIME, which it may send
@@ -609,6 +614,28 @@ def _value_changed(draft: ExtractedClaimDraft, verdict: Verdict, target: Existin
         _stated(draft.claim_text, draft.quote_text, draft.conditions),
         _stated(target.claim_text, target.quote_text, target.conditions),
     )
+
+
+def _with_duplicate_targets(judged: Sequence[JudgedCandidate]) -> list[JudgedCandidate]:
+    """judged, with duplicate_target as the inconsistency of each candidate that names a revision another candidate
+    of the record names too. An answer that was inconsistent already keeps its own.
+
+    A proposal that held two candidates for one revision would apply one and drop the other without a word, so such
+    candidates may only be rejected. This is looked at over every candidate before any is attached: attaching the
+    one that repeats the revision would leave the other looking like the only one that names it.
+    """
+    named = Counter(one.comparison.target_revision_id for one in judged)
+    return [
+        replace(one, comparison=replace(one.comparison, inconsistency="duplicate_target"))
+        if _names_a_shared_revision(one.comparison, named)
+        else one
+        for one in judged
+    ]
+
+
+def _names_a_shared_revision(comparison: LlmComparisonResult, named: Mapping[int | None, int]) -> bool:
+    revision = comparison.target_revision_id
+    return revision is not None and comparison.inconsistency is None and named[revision] > 1
 
 
 def _repeated_revision(judged: JudgedCandidate) -> int | None:
