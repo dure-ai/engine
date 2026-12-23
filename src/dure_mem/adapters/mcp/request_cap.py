@@ -8,9 +8,12 @@ request would hold the client's connection and the proxy's slot while it waited.
 Retry-After.
 
 The cap does not tell a read from a model call, which only the request body says, so while the cap has room a read
-runs at once, and when it is full a read is refused like any request. Nor does it tell one client from another: a
-client that holds every place, such as one sending bodies slowly, keeps the others out until the time limit cuts its
-requests. The proxy's per-client limits are what keep one client from that.
+runs at once, and when it is full a read is refused like any request. Nor does it tell one client from another. A
+request without a valid token cannot hold a place for long: the bearer check reads only the headers, so it is answered
+401 before its body arrives, and its place is given back at once. A token holder's request keeps its place while its
+body arrives, so a token holder sending bodies slowly could keep the others out until the time limit cuts its requests.
+The reverse proxy is what prevents that (it reads each body whole before passing the request on, and limits each
+client's connections), and revoking the token stops a client that misbehaves.
 """
 
 import math

@@ -329,6 +329,52 @@ async def test_refusals_are_logged_at_most_once_per_interval_with_their_count(ca
     ]
 
 
+async def post_slowly(client: AsyncClient, token: str | None, release: anyio.Event) -> Response:
+    """A tools/call whose body stops halfway until release is set, as a client sending its body slowly does."""
+
+    async def body() -> AsyncGenerator[bytes]:
+        yield b'{"jsonrpc": "2.0", "id": 1, '
+        await release.wait()
+        yield b'"method": "ping"}'
+
+    headers = dict(HEADERS) if token is None else dict(HEADERS, Authorization=f"Bearer {token}")
+    return await client.post("/mcp", content=body(), headers=headers)
+
+
+async def test_a_slow_body_without_a_valid_token_is_refused_401_at_once_and_holds_no_place(world: World) -> None:
+    """The bearer check reads only the headers, so a request without a valid token is answered before its body has
+    arrived, and gives its place back: such a client cannot hold places by sending bodies slowly."""
+    hold = Hold()
+    release = anyio.Event()
+    async with capped(world, hold, cap=1) as client:
+        with anyio.fail_after(WAIT_S):  # the body never finishes, so this would hang if it were waited for
+            missing = await post_slowly(client, None, release)
+            forged = await post_slowly(client, "not-a-token", release)
+        admitted = await call(client, world.issue(), "whoami")
+        release.set()
+    assert (missing.status_code, forged.status_code, admitted.status_code) == (401, 401, 200)
+
+
+async def test_a_slow_body_with_a_valid_token_holds_its_place_until_the_body_arrives(world: World) -> None:
+    """A token holder's request passes the bearer check and waits on its body inside the MCP route, so only a token
+    holder can hold places by sending bodies slowly, until the time limit cuts the request."""
+    hold = Hold()
+    release = anyio.Event()
+    token = world.issue()
+    statuses: dict[str, int] = {}
+    async with capped(world, hold, cap=1) as client:
+
+        async def slow() -> None:
+            statuses["slow"] = (await post_slowly(client, token, release)).status_code
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(slow)
+            await anyio.wait_all_tasks_blocked()
+            statuses["meanwhile"] = (await call(client, token, "whoami")).status_code
+            release.set()
+    assert statuses == {"meanwhile": 503, "slow": 200}
+
+
 async def test_healthz_is_neither_counted_nor_refused_when_the_cap_is_full(world: World) -> None:
     hold = Hold()
     token = world.issue()

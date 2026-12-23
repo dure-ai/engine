@@ -174,9 +174,18 @@ limits, so raise them if the whole team comes through one address.
 model call's slot holds its place, its body and its task while it waits. A request over the cap is refused before its
 token check, so it costs no database work, and it does not wait for a place: the client sends it again after
 `Retry-After`. The cap does not tell a search from a model call, so while it has room a search runs at once, and when
-it is full a search is refused like any request. The cap protects the engine, not each client's share of it: a client
-that holds every place, with or without a valid token (for example by sending bodies slowly), keeps the others out
-until the time limit cuts its requests. The proxy's per-client limits above are what keep one client from that.
+it is full a search is refused like any request. The cap protects the engine, not each client's share of it:
+
+- **Without a valid token, a client cannot hold places.** The bearer check reads only the headers, so a request
+  without a valid token is answered 401 before its body arrives, and gives its place back at once.
+- **A token holder can.** Its request passes the bearer check and keeps its place while its body arrives. So a token
+  holder sending bodies slowly, or many requests at once, could keep the others out until the time limit cuts its
+  requests.
+- **The proxy prevents it.** The template leaves `proxy_request_buffering` at nginx's default (on), so nginx reads each
+  body whole, within `client_body_timeout`, before passing the request on; a slow body never reaches the engine. The
+  per-client limits above (20 open connections, 20 requests a second) bound how many places one client can take.
+- **For a token holder that misbehaves, revoke the token** (`dure token revoke`); its next request is refused at the
+  bearer check.
 
 **MCP protocol versions.** The engine serves the protocol versions reached through the `initialize` handshake,
 up to 2025-11-25. Protocol 2026-07-28 is not served yet: the MCP SDK sends it down a second request path, which
