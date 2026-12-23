@@ -16,9 +16,11 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from http import HTTPStatus
-from typing import Protocol, cast
+from typing import Protocol, Self, cast
 
 import httpx2
+
+from dure_mem.config import LlmSettings
 
 log = logging.getLogger(__name__)
 
@@ -64,10 +66,21 @@ class HttpTransport:
     - Plain http only ever goes to a loopback test server (config.check_endpoint), and through a proxy the key would
       reach the proxy unencrypted, so it goes direct whatever HTTP_PROXY says.
     - Certificates are checked against the system's trust store, or SSL_CERT_FILE / SSL_CERT_DIR when set.
+    - It holds at most max_connections connections, open and kept alive. httpx2's own default, 100 open and 20 kept
+      alive, would hold back the calls over 100 that the key slots let through, and close and reopen connections past
+      20; so the limit has no default here and comes from the settings (LlmSettings.connection_limit).
     """
 
-    def __init__(self) -> None:
-        self._client = httpx2.AsyncClient(follow_redirects=False, trust_env=True, mounts={"http://": None})
+    def __init__(self, *, max_connections: int) -> None:
+        limits = httpx2.Limits(max_connections=max_connections, max_keepalive_connections=max_connections)
+        self._client = httpx2.AsyncClient(
+            follow_redirects=False, trust_env=True, mounts={"http://": None}, limits=limits
+        )
+
+    @classmethod
+    def from_settings(cls, settings: LlmSettings) -> Self:
+        """The transport for settings' calls, with as many connections as its key slots let calls through."""
+        return cls(max_connections=settings.connection_limit)
 
     async def aclose(self) -> None:
         await self._client.aclose()

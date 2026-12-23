@@ -421,7 +421,13 @@ class LlmSettings:
     """The Upstage API key, the cost cap in USD (None, no cap, is for development only), the endpoint and the
     concurrency limits. Only the key and the cap are read from the environment; the rest keep their defaults unless
     built in code. The concurrency limits are per process: the provider's rate limit is per API key, so
-    max_concurrent_per_key caps all orgs together, and max_concurrent_per_org keeps one org from taking it all."""
+    max_concurrent_per_key caps all orgs together, and max_concurrent_per_org keeps one org from taking it all.
+
+    max_connections bounds the model HTTP client's connections, open and kept alive (connection_limit). None, the
+    default, follows max_concurrent_per_key: the key slots already bound the calls in flight, so the client needs one
+    connection per slot. A value below max_concurrent_per_key is refused: the calls over it would wait inside the
+    client for a connection, a wait that counts as model time and ends as a failure after timeout, and the per-key
+    limit would not take effect. A larger value is allowed, for a client that more than one key's calls share."""
 
     api_key: str = field(repr=False)
     budget_usd: float | None
@@ -431,6 +437,7 @@ class LlmSettings:
     timeout: float = 60.0  # seconds per request
     max_concurrent_per_org: int = 4
     max_concurrent_per_key: int = 8
+    max_connections: int | None = None
 
     def __post_init__(self) -> None:
         if problem := llm_api_key_problem(self.api_key):
@@ -446,6 +453,16 @@ class LlmSettings:
         ):
             if limit < 1:  # a limit of 0 would make every call wait forever for a slot
                 raise ValueError(f"{name} must be at least 1, got {limit}")
+        if self.max_connections is not None and self.max_connections < self.max_concurrent_per_key:
+            raise ValueError(
+                f"max_connections ({self.max_connections}) is below max_concurrent_per_key "
+                f"({self.max_concurrent_per_key}): the calls over it would wait for a connection inside the client"
+            )
+
+    @property
+    def connection_limit(self) -> int:
+        """How many connections the model HTTP client may hold, open and kept alive."""
+        return self.max_concurrent_per_key if self.max_connections is None else self.max_connections
 
     @classmethod
     def from_env(cls) -> LlmSettings:

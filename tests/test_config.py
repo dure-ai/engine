@@ -599,3 +599,22 @@ def test_a_request_time_limit_that_leaves_a_chat_call_no_time_is_warned_about(li
     assert (warning is not None) == warns
     if warning is not None:
         assert warning.startswith(f"DURE_REQUEST_TIME_LIMIT_S={limit} is not above the 5.0 s a chat call needs")
+
+
+@pytest.mark.parametrize(
+    ("per_key", "max_connections", "expected"),
+    [(8, None, 8), (128, None, 128), (8, 8, 8), (8, 200, 200)],
+    ids=["default", "default-past-httpx-default", "equal", "above"],
+)
+def test_the_model_clients_connection_limit_follows_the_key_limit_unless_set(
+    per_key: int, max_connections: int | None, expected: int
+) -> None:
+    settings = LlmSettings("k", budget_usd=None, max_concurrent_per_key=per_key, max_connections=max_connections)
+    assert settings.connection_limit == expected
+
+
+@pytest.mark.parametrize("max_connections", [7, 1, 0], ids=["one-below", "one", "zero"])
+def test_a_connection_limit_below_the_key_limit_is_refused(max_connections: int) -> None:
+    """The calls over it would wait inside the client for a connection, and the per-key limit would not take effect."""
+    with pytest.raises(ValueError, match=r"max_connections \(\d+\) is below max_concurrent_per_key \(8\)"):
+        LlmSettings("k", budget_usd=None, max_concurrent_per_key=8, max_connections=max_connections)

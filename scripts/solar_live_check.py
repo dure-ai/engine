@@ -39,14 +39,15 @@ EXISTING = [ExistingKnowledgeBrief(7, "목요일에는 배포하지 않는다", 
 
 
 async def main(out_path: str) -> int:
-    transport = HttpTransport()
+    settings = LlmSettings.from_env()
+    transport = HttpTransport.from_settings(settings)
     try:
-        return await run(out_path, transport)
+        return await run(out_path, settings, transport)
     finally:
         await transport.aclose()
 
 
-async def run(out_path: str, transport: HttpTransport) -> int:
+async def run(out_path: str, settings: LlmSettings, transport: HttpTransport) -> int:
     exchanges: list[dict[str, object]] = []
     reasoning_effort_sent: list[bool] = []
     rows: list[LedgerRow] = []
@@ -75,7 +76,6 @@ async def run(out_path: str, transport: HttpTransport) -> int:
         rows.append(row)
 
     run_key = os.urandom(32)  # throwaway key: this run's ledger rows go nowhere
-    settings = LlmSettings.from_env()
     if settings.budget_usd is None:
         print("set DURE_LLM_BUDGET_USD for a live run", file=sys.stderr)
         return 2

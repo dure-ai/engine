@@ -722,7 +722,7 @@ async def test_a_call_cancelled_while_connecting_counts_as_not_sent():
     """The decision for the open question in #119: a cancel during the TLS handshake (or the TCP connect, or a proxy's
     CONNECT) is treated as a request that never arrived, like a connect failure. No byte of the request has left, so
     the provider cannot bill it."""
-    transport = HttpTransport()
+    transport = HttpTransport(max_connections=4)
     r = rig(transport, now=NOW)
     try:
         with silent_server(read_request=False) as (port, accepted):
@@ -735,7 +735,7 @@ async def test_a_call_cancelled_while_connecting_counts_as_not_sent():
 
 
 async def test_a_call_cancelled_once_the_server_has_its_whole_request_is_charged():
-    transport = HttpTransport()
+    transport = HttpTransport(max_connections=4)
     r = rig(transport, now=NOW)
     try:
         with silent_server(read_request=True) as (port, got_request):

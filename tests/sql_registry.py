@@ -34,6 +34,7 @@ REGISTRY: tuple[Entry, ...] = (
                 "infra/upstage/embedder.py",
                 "infra/upstage/llm_client.py",
                 "infra/upstage/paid_call.py",
+                "infra/upstage/transport.py",
                 "infra/upstage/budget.py",
             }
         ),

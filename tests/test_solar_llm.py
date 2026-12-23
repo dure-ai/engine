@@ -972,7 +972,7 @@ def redirecting_api(request: pytest.FixtureRequest) -> Iterator[RedirectServers]
 
 async def test_redirect_is_not_followed_so_the_key_stays_on_base_url(redirecting_api: RedirectServers):
     """The real transport: a 3xx fails the call and the other host gets nothing."""
-    transport = HttpTransport()
+    transport = HttpTransport(max_connections=4)
     try:
         llm, _ = client(transport, base_url=f"http://127.0.0.1:{redirecting_api.api_port}/v1", timeout=5.0)
         with pytest.raises(LlmUnavailableError) as e:

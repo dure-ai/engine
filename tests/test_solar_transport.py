@@ -4,14 +4,18 @@ import http.server
 import logging
 import socket
 import threading
+import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import override
 
+import anyio
+import anyio.to_thread
 import httpx2
 import pytest
 
+from dure_mem.config import LlmSettings
 from dure_mem.infra.upstage.transport import (
     HttpResponse,
     HttpTransport,
@@ -154,7 +158,7 @@ def no_proxy_settings(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
 
 async def post_once(url: str, sent: list[str] | None = None) -> HttpResponse:
     """One POST on a new transport. sent, when given, records each time the transport reports the body sent."""
-    transport = HttpTransport()
+    transport = HttpTransport(max_connections=4)
     record = [] if sent is None else sent
     try:
         return await transport(url, {"Authorization": "Bearer k"}, b"{}", 5.0, on_sent=lambda: record.append("sent"))
@@ -221,3 +225,133 @@ async def test_a_redirect_is_returned_and_not_followed(no_proxy_settings: pytest
     assert response.status == code
     assert sent == ["sent"]  # the real hook fires once, for the POST's body
     assert servers.seen_elsewhere == []
+
+
+# How many connections the client holds
+
+
+class HoldingServer:
+    """A local HTTP/1.1 server that holds every request until release is set, and counts the requests it holds at once
+    and the connections it accepted."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self._lock = threading.Lock()
+        self.in_flight = 0
+        self.peak = 0
+        self.connections = 0
+        owner = self
+
+        class Holding(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"  # keeps the connection alive between requests
+
+            @override
+            def setup(self) -> None:
+                super().setup()
+                with owner._lock:
+                    owner.connections += 1
+
+            def do_POST(self) -> None:
+                _ = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                with owner._lock:
+                    owner.in_flight += 1
+                    owner.peak = max(owner.peak, owner.in_flight)
+                _ = owner.release.wait(10)
+                with owner._lock:
+                    owner.in_flight -= 1
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Holding)
+        self.server.daemon_threads = True
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_port}/v1/chat/completions"
+
+
+@contextmanager
+def holding_server() -> Generator[HoldingServer]:
+    holder = HoldingServer()
+    thread = threading.Thread(target=holder.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        yield holder
+    finally:
+        holder.release.set()
+        holder.server.shutdown()
+        holder.server.server_close()
+        thread.join(5)
+
+
+async def peak_of(transport: HttpTransport, holder: HoldingServer, calls: int) -> int:
+    """Sends calls posts at once through transport and returns how many the server held at the same time."""
+
+    async def one() -> None:
+        _ = await transport(holder.url, {}, b"{}", 10.0, on_sent=lambda: None)
+
+    peak = 0
+    async with anyio.create_task_group() as tg:
+        for _ in range(calls):
+            tg.start_soon(one)
+        await anyio.to_thread.run_sync(lambda: _wait_for_peak(holder))
+        peak = holder.peak
+        holder.release.set()
+    return peak
+
+
+def _wait_for_peak(holder: HoldingServer) -> None:
+    """Waits until the held count has stopped growing for a moment: the calls over the limit stay in the client."""
+    last, steady = -1, 0
+    while steady < 10:
+        time.sleep(0.02)
+        steady = steady + 1 if holder.in_flight == last else 0
+        last = holder.in_flight
+
+
+@pytest.mark.parametrize("limit", [2, 5])
+async def test_the_client_holds_at_most_its_connection_limit(no_proxy_settings: pytest.MonkeyPatch, limit: int):
+    with holding_server() as holder:
+        transport = HttpTransport(max_connections=limit)
+        try:
+            assert await peak_of(transport, holder, limit + 2) == limit
+        finally:
+            await transport.aclose()
+
+
+async def test_every_connection_the_limit_allows_is_kept_alive(no_proxy_settings: pytest.MonkeyPatch):
+    """httpx2 keeps 20 alive by default; past that, each call would open a new connection, TLS handshake included."""
+    limit = 25
+    with holding_server() as holder:
+        transport = HttpTransport(max_connections=limit)
+        try:
+            for _ in range(2):
+                holder.release.clear()
+                assert await peak_of(transport, holder, limit) == limit
+        finally:
+            await transport.aclose()
+    assert holder.connections == limit  # the second round reused the first round's connections
+
+
+@pytest.mark.parametrize(
+    ("per_key", "max_connections", "expected"),
+    [(3, None, 3), (110, None, 110), (3, 5, 5)],
+    ids=["default-follows-the-key-limit", "past-httpx-default-of-100", "configured"],
+)
+async def test_a_transport_from_settings_holds_as_many_connections_as_the_settings_say(
+    no_proxy_settings: pytest.MonkeyPatch, per_key: int, max_connections: int | None, expected: int
+):
+    """Without a limit of its own, httpx2 would hold back every call past 100, and a per-key limit above it would not
+    take effect."""
+    settings = LlmSettings("test-key", budget_usd=None, max_concurrent_per_key=per_key, max_connections=max_connections)
+    with holding_server() as holder:
+        transport = HttpTransport.from_settings(settings)
+        try:
+            assert await peak_of(transport, holder, expected + 2) == expected
+        finally:
+            await transport.aclose()
