@@ -11,15 +11,17 @@ request stores and changes, and the suppressions it checks them against, stay in
 method takes a scope (_require_own_scope) or a record id (_own_scope_filter)."""
 
 import json
-from collections.abc import Collection, Mapping, Sequence
+from collections import Counter
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import get_args
 
 from psycopg import sql
 
 from dure_mem.domain.access import Admission
-from dure_mem.domain.models import KnowledgeRevision, ScopeRef, ScopeType
-from dure_mem.domain.terms import doc_len
+from dure_mem.domain.models import HmacKey, KnowledgeRevision, ScopeRef, ScopeType
+from dure_mem.domain.terms import doc_len, passage_terms
+from dure_mem.domain.text_norm import embed_text_hmac
 from dure_mem.domain.vectors import vector_problem
 from dure_mem.errors import (
     IndexInputMissingError,
@@ -325,15 +327,14 @@ class PgEmbedCache:
             return stored == 1
 
 
-def _check_terms(terms: Mapping[str, int]) -> None:
-    # Read as objects: a caller outside the type checker may pass anything. A term is a word of the passage, so an
-    # error names its position, never the term.
-    items: Sequence[tuple[object, object]] = list(terms.items())
-    for i, (term, tf) in enumerate(items):
-        if not isinstance(term, str) or not term:
-            raise ValueError(f"term {i} must be a non-empty string")
-        if isinstance(tf, bool) or not isinstance(tf, int) or tf < 1:
-            raise ValueError(f"the count of term {i} must be a positive int")
+def _index_inputs(passage: object, key: object) -> tuple[bytes, Counter[str]]:
+    """The cache key and the terms of a passage, both from the one text, so they cannot belong to different texts.
+    Read as objects: a caller outside the type checker may pass anything."""
+    if not isinstance(passage, str):
+        raise TypeError("passage must be the passage text")
+    if not isinstance(key, HmacKey):
+        raise TypeError("key must be an HmacKey")
+    return embed_text_hmac(key.secret, passage), passage_terms(passage)
 
 
 @dataclass(frozen=True)
@@ -365,13 +366,10 @@ class PgRevisionIndex:
     _session: Session
     _admission: Admission
 
-    async def write_at_confirm(
-        self, revision_id: int, *, model: str, text_hmac: bytes, terms: Mapping[str, int]
-    ) -> None:
+    async def write_at_confirm(self, revision_id: int, *, model: str, passage: str, key: HmacKey) -> None:
         with self._session.guarded():
             _check_model(model)
-            _check_hmac(text_hmac)
-            _check_terms(terms)
+            text_hmac, terms = _index_inputs(passage, key)
             own = await self._lock_revision(revision_id)
             # The vector comes from the revision's own scope: a cache row of another org or scope is never copied in.
             updated = await self._session.run(

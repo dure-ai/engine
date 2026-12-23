@@ -5,7 +5,8 @@ that is looked up at confirm must both come from passage_text, or the lookup wou
 
 index_terms splits a text into terms; a search query is split by it. passage_terms is what revision_terms stores for
 a revision: index_terms and, in addition, the first syllable of each Hangul run that can start with a word. A stored
-term and a query term for the same word meet because both come from index_terms.
+term and a query term for the same word meet because both come from index_terms. RevisionIndex.write_at_confirm takes
+the passage text and computes passage_terms itself, so no caller can store other terms.
 
 Text is taken in NFC and case-folded, then cut into runs of letters and digits. A run of Hangul syllables is cut
 into overlapping two-syllable pieces, because Korean attaches particles and endings to the word: "검색을" and
