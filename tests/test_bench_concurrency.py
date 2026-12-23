@@ -61,6 +61,7 @@ from scripts.bench_concurrency.server import (
     CountedCallSlots,
     TimedTransport,
     build_app,
+    llm_settings,
     marking_ledger,
     marking_lookup,
 )
@@ -585,6 +586,13 @@ def test_the_loop_hooks_count_hand_offs_and_slow_callbacks() -> None:
     assert out.split() == ["2", "1", "1"]
 
 
+@pytest.mark.parametrize("per_key", [8, 128])
+def test_the_bench_model_client_holds_as_many_connections_as_the_key_slots(tmp_path: Path, per_key: int) -> None:
+    """Below the per-key limit, connections and not slots would bound the calls sent, as httpx2's default of 100 did."""
+    options = BenchOptions(0, "http://127.0.0.1:1/v1", 10, per_key, per_key, CAP_DEFAULT, 900.0, tmp_path)
+    assert llm_settings(options).connection_limit == per_key
+
+
 # ---- the bench server's app on Postgres
 
 
@@ -593,20 +601,20 @@ async def bench_server(db: DbUnderTest, out_dir: Path, port_of_stub: int) -> Asy
     """The bench server's app behind ProbeApp under uvicorn, as server.main serves it, with the model stub at
     port_of_stub; a client for it by IP."""
     hooks = LoopHooks()
-    transport = HttpTransport()
+    options = BenchOptions(
+        port=0,
+        stub_url=f"http://127.0.0.1:{port_of_stub}/v1",
+        pool=TEST_SETTINGS.max_size,
+        per_key=8,
+        per_org=8,
+        cap=CAP_DEFAULT,
+        time_limit_s=60.0,
+        out_dir=out_dir,
+    )
+    transport = HttpTransport.from_settings(llm_settings(options))
     try:
         async with open_store(db.app_url, TEST_SETTINGS) as (_, pool):
             probes = Probes(out_dir=out_dir, db_url=db.app_url, pool=pool, hooks=hooks)
-            options = BenchOptions(
-                port=0,
-                stub_url=f"http://127.0.0.1:{port_of_stub}/v1",
-                pool=TEST_SETTINGS.max_size,
-                per_key=8,
-                per_org=8,
-                cap=CAP_DEFAULT,
-                time_limit_s=60.0,
-                out_dir=out_dir,
-            )
             app = ProbeApp(build_app(pool, TEST_SETTINGS, transport, options, probes), probes)
             async with served(app) as port, AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
                 yield client

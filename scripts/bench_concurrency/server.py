@@ -205,17 +205,23 @@ def register_bench_tools(mcp: DureMCPServer, store: PgStore, llm: SolarLlm, prob
         return {"request_id": request_id, "llm": "none", "visible": visible}
 
 
-def build_app(pool: AsyncPool, pool_settings: PoolSettings, transport: HttpTransport, options: BenchOptions,
-              probes: Probes) -> FastAPI:  # fmt: skip
-    """The app as server.build_app makes it, with the bench tools and the instrumented model client."""
-    store = PgStore(pool, transaction_timeout_s=pool_settings.transaction_timeout_s, write_committed=note_write_committed)
-    settings = LlmSettings(
+def llm_settings(options: BenchOptions) -> LlmSettings:
+    """The model client's settings for a run. The connection limit is left to its default, the per-key limit, as a
+    deployment leaves it; the transport is built from these settings."""
+    return LlmSettings(
         api_key=BENCH_API_KEY,
         budget_usd=BENCH_BUDGET_USD,
         base_url=options.stub_url,
         max_concurrent_per_org=options.per_org,
         max_concurrent_per_key=options.per_key,
     )
+
+
+def build_app(pool: AsyncPool, pool_settings: PoolSettings, transport: HttpTransport, options: BenchOptions,
+              probes: Probes) -> FastAPI:  # fmt: skip
+    """The app as server.build_app makes it, with the bench tools and the instrumented model client."""
+    store = PgStore(pool, transaction_timeout_s=pool_settings.transaction_timeout_s, write_committed=note_write_committed)
+    settings = llm_settings(options)
     calls = PaidCalls(
         api_key=settings.api_key,
         budget=BudgetGuard(settings.budget_usd),
@@ -248,7 +254,7 @@ async def serve(url: str, options: BenchOptions, hooks: LoopHooks) -> None:
     """Opens the pool and the model transport on this loop, serves until stopped, and closes both."""
     pool_settings = PoolSettings(max_size=options.pool)
     pool = await open_pool(url, pool_settings)
-    transport = HttpTransport()
+    transport = HttpTransport.from_settings(llm_settings(options))
     try:
         probes = Probes(out_dir=options.out_dir, db_url=url, pool=pool, hooks=hooks)
         app = ProbeApp(build_app(pool, pool_settings, transport, options, probes), probes)
