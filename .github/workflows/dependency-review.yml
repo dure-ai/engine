@@ -1,0 +1,22 @@
+name: Dependency review
+
+# Dependabot alerts report a vulnerable dependency once it is on main; this fails the pull request that adds it.
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  dependency-review:
+    # The check name the main ruleset requires.
+    name: Dependency review
+    runs-on: ubuntu-latest
+    permissions:
+      # To compare the dependency graphs of the base and the head. The action needs no checkout.
+      contents: read
+    steps:
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          # high and critical fail the check; lower severities are listed in the job summary.
+          fail-on-severity: high
