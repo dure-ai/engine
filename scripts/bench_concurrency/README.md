@@ -4,7 +4,9 @@ Puts the engine under the target load that issue #69 fixed and checks, on the as
 
 - the converted path keeps the numbers the async prototype measured in #69;
 - a read-only call does not wait behind the calls that hold the model slots, before the request cap and after it;
-- the path stays on the event loop: no worker-thread or executor hand-off, and no callback that holds the loop.
+- the path stays on the event loop: no worker-thread or executor hand-off in any run, which the verdict judges. Slow
+  loop callbacks are reported, not judged: #69 saw a few of 52 to 68 ms per run too, and their cause is not traced
+  yet.
 
 The plan, the target load (20 concurrent requests steady, 80 in a burst) and the pass criteria are in
 [issue #69](https://github.com/dure-ai/engine/issues/69). The read-only call and the before/after comparison are
@@ -187,7 +189,7 @@ a 504.
 
 - The latency criteria (stack adds, reads) are judged on the median of the repeats.
 - The hard limits are judged on every repeat, so one bad repeat fails its combination. They are no failed answer, no
-  504, memory, and for the time-limit run, work after a 504 and the drain.
+  504, memory, no thread hand-off, and for the time-limit run, work after a 504 and the drain.
 - When a repeat fails, the pass table names it and the limit it broke (for example `r3: 40 500s, ...`). Its own
   numbers are in `runs.csv`, since the median tables hide one repeat.
 
@@ -202,6 +204,13 @@ a 504.
 and from #120:
 
 - **reads:** p95 ≤ 1 s, on the median.
+
+**Every combination, the time-limit run included:**
+
+- **no thread hand-off:** the loop hooks count no `to_thread` call and no executor submission over the whole run, in
+  every repeat. A run without the counters fails, since nothing shows it stayed on the loop.
+
+Slow loop callbacks (50 ms or more) are reported in "On the event loop", not judged.
 
 Slot wait, stub time, the connection wait and a model call's end-to-end latency are reported, not judged. A model
 failure is an answer, not an error. Where a combination has more clients than the request cap, its 503s are the cap at

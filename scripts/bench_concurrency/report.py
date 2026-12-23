@@ -15,11 +15,11 @@ A combination with more clients than the request cap is over the cap by design: 
 are reported and not judged.
 
 The tables show the median of the repeats, as #69 reports them. The latency criteria are judged on that median; the
-hard limits (no failed answer, no 504 where none is expected, memory, work after a 504, back to idle) on every repeat,
-so one bad repeat fails its combination, and the pass table names the repeat and the limit it broke. In the time-limit
-run a cut call that took a model slot and never gave it back counts as still running, and a run that never came back
-to idle fails. The report reads only the runs that were recorded complete (run.json); runs.csv has every run's own
-metrics.
+hard limits (no failed answer, no 504 where none is expected, memory, work after a 504, back to idle, no worker-thread
+or executor hand-off) on every repeat, so one bad repeat fails its combination, and the pass table names the repeat
+and the limit it broke. In the time-limit run a cut call that took a model slot and never gave it back counts as still
+running, and a run that never came back to idle fails. Slow loop callbacks are reported, not judged. The report reads
+only the runs that were recorded complete (run.json); runs.csv has every run's own metrics.
 
     uv run python -m scripts.bench_concurrency.report --bench-dir /tmp/bench > results.md
 """
@@ -153,6 +153,7 @@ class Verdict:
     no_504_ok: bool | None = None
     rss_ok: bool | None = None
     back_to_idle_ok: bool | None = None
+    no_hand_off_ok: bool | None = None
 
     @property
     def passed(self) -> bool:
@@ -422,9 +423,12 @@ def judge(combo: Combination, runs: Sequence[RunMetrics]) -> Verdict:
     failed answer, no 504 and memory, on every repeat. Every failed answer other than a 504 counts with the 500s and
     503s, but a 503 does not count where the combination is over the request cap by design; a model failure is an
     answer (queued for judging), not an error. The time-limit run: in every repeat, every call's work ends within 10 s
-    of its 504, and the server comes back to idle once the load stops."""
+    of its 504, and the server comes back to idle once the load stops. Every combination: no repeat hands work to a
+    worker thread or an executor, the property the async engine is built for. Slow loop callbacks are reported, not
+    judged."""
+    no_hand_off = all(_no_hand_off(m) for m in runs)
     if combo.is_time_limit_run:
-        return Verdict(back_to_idle_ok=all(_back_to_idle(m) for m in runs))
+        return Verdict(back_to_idle_ok=all(_back_to_idle(m) for m in runs), no_hand_off_ok=no_hand_off)
     middle = median_metrics(runs)
     return Verdict(
         stack_ok=middle.stack_p95_s <= STACK_P95_LIMIT_S,
@@ -432,7 +436,14 @@ def judge(combo: Combination, runs: Sequence[RunMetrics]) -> Verdict:
         errors_ok=all(_no_failed_answer(combo, m) for m in runs),
         no_504_ok=all(m.http_504 == 0 for m in runs),
         rss_ok=all(m.peak_rss_mb * 1024**2 <= RSS_LIMIT_BYTES for m in runs),
+        no_hand_off_ok=no_hand_off,
     )
+
+
+def _no_hand_off(m: RunMetrics) -> bool:
+    """The loop hooks counted no to_thread call and no executor submission over the whole run. A run without the
+    counters (NaN) fails: nothing shows it stayed on the loop."""
+    return m.to_thread_total == 0 and m.executor_total == 0
 
 
 def _no_failed_answer(combo: Combination, m: RunMetrics) -> bool:
@@ -442,11 +453,14 @@ def _no_failed_answer(combo: Combination, m: RunMetrics) -> bool:
 
 def broken_limits(combo: Combination, m: RunMetrics) -> list[str]:
     """The hard limits one repeat broke, each with what broke it, so a failure the median tables hide can be named."""
+    hand_offs = (
+        [] if _no_hand_off(m) else [f"{fmt(m.to_thread_total, 0)} to_thread, {fmt(m.executor_total, 0)} executor"]
+    )
     if combo.is_time_limit_run:
         broken = [] if not math.isnan(m.drain_after_load_s) else ["did not drain"]
         if m.http_504 > 0 and not m.work_after_504_max_s <= BACK_TO_IDLE_LIMIT_S:
             broken.append(f"work {fmt(m.work_after_504_max_s)} s after a 504")
-        return broken
+        return broken + hand_offs
     broken: list[str] = []
     if not _no_failed_answer(combo, m):
         refused = 0 if combo.over_cap else m.http_503
@@ -455,7 +469,7 @@ def broken_limits(combo: Combination, m: RunMetrics) -> list[str]:
         broken.append(f"{m.http_504:.0f} 504s")
     if m.peak_rss_mb * 1024**2 > RSS_LIMIT_BYTES:
         broken.append(f"RSS {m.peak_rss_mb:.0f} MB")
-    return broken
+    return broken + hand_offs
 
 
 def repeats_that_broke_a_limit(combo: Combination, runs: Mapping[str, RunMetrics]) -> str:
@@ -579,9 +593,11 @@ def render(found: Found, note: str = "") -> str:
     lines += ["", "## Pass criteria (latency on the median; the other limits on every repeat)", ""]
     lines += table(
         ["combination", "stack adds p95 <= 1 s", "read p95 <= 1 s", "no 500/503/other", "no 504", "RSS <= 1 GB",
-         "work ends <= 10 s after its 504, drained", "result", "repeats that broke a limit (see runs.csv)"],
+         "work ends <= 10 s after its 504, drained", "no to_thread or executor hand-off", "result",
+         "repeats that broke a limit (see runs.csv)"],
         ([c.name, mark(v.stack_ok), mark(v.read_ok), mark(v.errors_ok), mark(v.no_504_ok), mark(v.rss_ok),
-          mark(v.back_to_idle_ok), f"**{mark(v.passed)}**", repeats_that_broke_a_limit(c, found[c])]
+          mark(v.back_to_idle_ok), mark(v.no_hand_off_ok), f"**{mark(v.passed)}**",
+          repeats_that_broke_a_limit(c, found[c])]
          for c, v in verdicts.items()),
     )  # fmt: skip
     lines += ["", "## Stages", ""]

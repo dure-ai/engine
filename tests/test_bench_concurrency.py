@@ -571,6 +571,32 @@ def test_the_repeat_that_broke_a_limit_is_named_with_the_limit() -> None:
     assert "**FAIL** | r3: 40 500s" in report
 
 
+@pytest.mark.parametrize(
+    "hand_off",
+    [{"to_thread_total": 1.0}, {"executor_total": 1.0}, {"to_thread_total": math.nan}],
+    ids=["to-thread", "executor", "no-counters"],
+)
+@pytest.mark.parametrize("combo", [LONG, TIME_LIMIT_RUN], ids=["stage", "time-limit"])
+def test_one_repeat_that_hands_work_to_a_thread_fails_its_combination(
+    combo: Combination, hand_off: dict[str, float]
+) -> None:
+    """The property #120 is about: the path stays on the event loop. A run without the counters shows nothing."""
+    clean = _metrics(drain_after_load_s=0.5)
+    verdict = judge(combo, [clean, clean, _metrics(drain_after_load_s=0.5, **hand_off)])
+    assert (verdict.no_hand_off_ok, verdict.passed) == (False, False)
+    assert judge(combo, [clean, clean, clean]).no_hand_off_ok is True
+
+
+def test_slow_loop_callbacks_are_reported_not_judged() -> None:
+    assert judge(LONG, [_metrics(slow_callbacks=3.0, slowest_callback_ms=97.0)]).passed
+
+
+def test_the_repeat_that_handed_work_to_a_thread_is_named() -> None:
+    runs = {"r1": _metrics(), "r2": _metrics(to_thread_total=2.0)}
+    assert repeats_that_broke_a_limit(LONG, runs) == "r2: 2 to_thread, 0 executor"
+    assert "| FAIL | **FAIL** | r2: 2 to_thread, 0 executor |" in render({LONG: runs})
+
+
 PASS = Verdict(True, True, True, True, True)
 FAIL = Verdict(stack_ok=False, read_ok=True, errors_ok=True, no_504_ok=True, rss_ok=True)
 
