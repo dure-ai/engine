@@ -9,7 +9,7 @@ permissions: {}
 
 jobs:
   dependency-review:
-    # The check name the main ruleset requires.
+    # The check name to add to the main ruleset's required checks.
     name: Dependency review
     runs-on: ubuntu-latest
     permissions:
@@ -20,3 +20,5 @@ jobs:
         with:
           # high and critical fail the check; lower severities are listed in the job summary.
           fail-on-severity: high
+          # Every scope, so a package of the dev group fails too, whichever scope the dependency graph gives it.
+          fail-on-scopes: runtime, development, unknown
