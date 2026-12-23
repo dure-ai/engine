@@ -1043,7 +1043,7 @@ def test_unusable_arguments_are_usage_errors(db: DbUnderTest, capsys: pytest.Cap
     assert snapshot(db) == NOTHING
 
 
-_ISSUE = ("token", "issue", "--org", "acme", "--principal", "ada", "--kind", "agent")
+ISSUE = ("token", "issue", "--org", "acme", "--principal", "ada", "--kind", "agent")
 
 PARSED_COMMANDS: dict[str, tuple[tuple[str, ...], cli.Command]] = {
     "seed-org": (_seed(), cli.SeedOrg(org_id="acme", admin_id="ada", admin_team="core", members=())),
@@ -1057,11 +1057,11 @@ PARSED_COMMANDS: dict[str, tuple[tuple[str, ...], cli.Command]] = {
         ),
     ),
     "token-issue-without-scope": (
-        _ISSUE,
+        ISSUE,
         cli.IssueToken(org_id="acme", principal_id="ada", kind="agent", scopes=None),
     ),
     "token-issue-with-a-repeated-scope": (
-        (*_ISSUE, "--scope", "memory:read", "--scope", "memory:write:team", "--scope", "memory:read"),
+        (*ISSUE, "--scope", "memory:read", "--scope", "memory:write:team", "--scope", "memory:read"),
         cli.IssueToken(
             org_id="acme", principal_id="ada", kind="agent", scopes=frozenset({"memory:read", "memory:write:team"})
         ),
@@ -1091,8 +1091,9 @@ def test_a_command_line_parses_to_its_typed_command(argv: tuple[str, ...], comma
     assert cli.parse_command(argv) == command
 
 
-def test_a_parsed_command_is_read_only() -> None:
-    command = cli.parse_command(("token", "revoke", "--org", "acme", "--token-id", "tok_1"))
+@pytest.mark.parametrize("argv", [argv for argv, _ in PARSED_COMMANDS.values()], ids=list(PARSED_COMMANDS))
+def test_a_parsed_command_is_read_only(argv: tuple[str, ...]) -> None:
+    command = cli.parse_command(argv)
     with pytest.raises(AttributeError):
         setattr(command, "org_id", "other")  # noqa: B010 - a plain assignment to a frozen field is a type error
 
@@ -1110,7 +1111,7 @@ def test_a_parsed_command_is_read_only() -> None:
 )
 def test_scope_is_an_option_of_token_issue_only(capsys: pytest.CaptureFixture[str], argv: tuple[str, ...]) -> None:
     with pytest.raises(SystemExit) as exited:
-        cli.parse_command((*argv, "--scope", "memory:read"))
+        main([*argv, "--scope", "memory:read"])
     assert exited.value.code == 2
     assert capsys.readouterr().err.endswith("error: unrecognized arguments: --scope memory:read\n")
 

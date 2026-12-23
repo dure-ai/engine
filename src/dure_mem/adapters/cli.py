@@ -6,6 +6,7 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import assert_never
 
 import psycopg
 
@@ -48,8 +49,6 @@ _EXIT_STATUS = f"""exit status:
 """
 
 
-# One value per command: what its command line asked for, already checked. argparse's untyped Namespace stays in
-# parse_command and the _read_* functions, each of which sits next to the arguments that fill its command.
 @dataclass(frozen=True)
 class SeedOrg:
     org_id: str
@@ -91,6 +90,8 @@ class SetRole:
     role: Role
 
 
+# One value per command: what its command line asked for, already checked. Only parse_command and the _read_*
+# functions see argparse's untyped Namespace.
 type Command = SeedOrg | IssueToken | ListTokens | RevokeToken | AddPrincipal | SetRole
 
 
@@ -195,7 +196,7 @@ def _set_role(command: SetRole, op: operator_registry.OrgOperator) -> None:
 
 
 def _run(command: Command, op: operator_registry.OrgOperator) -> None:
-    # No catch-all case: the type checker reports this match as not exhaustive when a command has no case.
+    # A command without a case fails the type check, and fails the run too instead of doing nothing and exiting 0.
     match command:
         case SeedOrg():
             _seed_org(command, op)
@@ -209,12 +210,14 @@ def _run(command: Command, op: operator_registry.OrgOperator) -> None:
             _add_principal(command, op)
         case SetRole():
             _set_role(command, op)
+        case _:
+            assert_never(command)
 
 
-type Commands = argparse._SubParsersAction[argparse.ArgumentParser]  # pyright: ignore[reportPrivateUsage]
+type Subparsers = argparse._SubParsersAction[argparse.ArgumentParser]  # pyright: ignore[reportPrivateUsage]
 
 
-def _seed_org_parser(commands: Commands, org: argparse.ArgumentParser) -> None:
+def _seed_org_parser(commands: Subparsers, org: argparse.ArgumentParser) -> None:
     seed = commands.add_parser("seed-org", parents=[org], help="create an org, its first admin and the admin's token")
     seed.add_argument("--admin", required=True, type=_principal_id, help="principal id of the first admin")
     seed.add_argument("--team", required=True, type=_team_id, help="team of the first admin")
@@ -223,10 +226,10 @@ def _seed_org_parser(commands: Commands, org: argparse.ArgumentParser) -> None:
 
 
 def _read_seed_org(args: argparse.Namespace) -> SeedOrg:
-    return SeedOrg(args.org, args.admin, args.team, tuple(args.member))
+    return SeedOrg(org_id=args.org, admin_id=args.admin, admin_team=args.team, members=tuple(args.member))
 
 
-def _token_parsers(commands: Commands, org: argparse.ArgumentParser) -> None:
+def _token_parsers(commands: Subparsers, org: argparse.ArgumentParser) -> None:
     token = commands.add_parser("token", suggest_on_error=True).add_subparsers(dest="action", required=True)
     issue = token.add_parser("issue", parents=[org], help="issue a token and print it once")
     issue.add_argument("--principal", required=True, type=_name)
@@ -246,15 +249,15 @@ def _read_issue_token(args: argparse.Namespace) -> IssueToken:
     by one as argparse converts them."""
     requested: list[str] | None = args.scope
     scopes = None if requested is None else parse_scopes(requested)
-    return IssueToken(args.org, args.principal, args.kind, scopes)
+    return IssueToken(org_id=args.org, principal_id=args.principal, kind=args.kind, scopes=scopes)
 
 
 def _read_list_tokens(args: argparse.Namespace) -> ListTokens:
-    return ListTokens(args.org, args.principal)
+    return ListTokens(org_id=args.org, principal_id=args.principal)
 
 
 def _read_revoke_token(args: argparse.Namespace) -> RevokeToken:
-    return RevokeToken(args.org, args.token_id)
+    return RevokeToken(org_id=args.org, token_id=args.token_id)
 
 
 _PRINCIPAL_ADD_HELP = (
@@ -265,7 +268,7 @@ _PRINCIPAL_ADD_HELP = (
 )
 
 
-def _principal_parsers(commands: Commands, org: argparse.ArgumentParser) -> None:
+def _principal_parsers(commands: Subparsers, org: argparse.ArgumentParser) -> None:
     principal = commands.add_parser("principal", suggest_on_error=True).add_subparsers(dest="action", required=True)
     add = principal.add_parser(
         "add",
@@ -286,11 +289,12 @@ def _principal_parsers(commands: Commands, org: argparse.ArgumentParser) -> None
 
 
 def _read_add_principal(args: argparse.Namespace) -> AddPrincipal:
-    return AddPrincipal(args.org, PrincipalRecord(args.principal, args.team, args.role))
+    principal = PrincipalRecord(principal_id=args.principal, team_id=args.team, role=args.role)
+    return AddPrincipal(org_id=args.org, principal=principal)
 
 
 def _read_set_role(args: argparse.Namespace) -> SetRole:
-    return SetRole(args.org, args.principal, args.role)
+    return SetRole(org_id=args.org, principal_id=args.principal, role=args.role)
 
 
 def _parser() -> argparse.ArgumentParser:
