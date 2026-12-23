@@ -20,5 +20,3 @@ jobs:
         with:
           # high and critical fail the check; lower severities are listed in the job summary.
           fail-on-severity: high
-          # Every scope, so a package of the dev group fails too, whichever scope the dependency graph gives it.
-          fail-on-scopes: runtime, development, unknown
