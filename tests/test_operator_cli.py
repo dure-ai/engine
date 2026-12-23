@@ -1174,7 +1174,10 @@ def test_a_migrator_url_that_cannot_be_used_is_a_setup_error(
     monkeypatch.setenv(MIGRATOR_URL_ENV, "postgresql://dure_migrator:pa@ss@db.invalid:5432/dure")
     code, out, err = run(capsys, *SEED)
     assert code == 2
-    assert err == "dure: cannot connect to <ambiguous database url: percent-encode @, / and ? anywhere in the url>\n"
+    assert err == (
+        f"dure: {MIGRATOR_URL_ENV} is not a usable database url:"
+        " <ambiguous database url: percent-encode @, / and ? anywhere in the url>\n"
+    )
     assert out == ""
 
 

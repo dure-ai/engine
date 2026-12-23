@@ -9,9 +9,9 @@ from dure_mem.config import MIGRATOR_URL_ENV, PoolSettings
 from dure_mem.errors import DbConnectError
 
 SETUP_LINES = (
-    "  2  usage error, a missing or invalid setting, a database url that cannot be used, a database role the\n"
-    "     program may not run as, or a database failure that starting again does not fix (sqlstate class 28\n"
-    "     or 42)\n"
+    "  2  usage error, a missing or invalid setting, a database url that cannot be used, a database role\n"
+    "     the program may not run as, or a database failure that starting again does not fix (sqlstate\n"
+    "     class 28 or 42)\n"
 )
 DB_UNAVAILABLE_LINES = (
     "  5  the database could not be reached, or a startup check could not run; starting again later may\n"
