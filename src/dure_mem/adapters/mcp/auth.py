@@ -11,9 +11,8 @@ route, which the host takes over from the SDK's own app, passes the same verifie
 import logging
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, assert_never
 
-import anyio.to_thread
 from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -21,8 +20,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import IssuedToken
-from dure_mem.errors import StoreUnavailableError
-from dure_mem.ports.tokens import TokenStore
+from dure_mem.errors import StoreError, store_failure_error
+from dure_mem.ports.tokens import TokenLookup, TokenState
 
 # Reasons go to this logger only; the caller always gets the same generic 401.
 security_log = logging.getLogger("dure_mem.security")
@@ -30,6 +29,10 @@ security_log = logging.getLogger("dure_mem.security")
 AuthReason = Literal["TOKEN_MISSING", "TOKEN_INVALID", "TOKEN_REVOKED"]
 
 MAX_TOKEN_LENGTH = 512  # far above an issued token; stops hashing arbitrarily large header values
+
+# Seconds a client is asked to wait before sending a request again after a 503: a pool or lock wait that ran out
+# clears in about that time once the burst behind it has passed.
+RETRY_AFTER_S = 1
 
 
 class AuthFailure(Exception):
@@ -40,26 +43,24 @@ class AuthFailure(Exception):
 
 
 class TokenVerifier:
-    def __init__(self, store: TokenStore, *, clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
-        self.store = store
+    def __init__(self, lookup: TokenLookup, *, clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
+        self.lookup = lookup
         self.clock = clock
 
-    def verify(self, authorization: Sequence[str]) -> CallerPrincipal:
-        """authorization: every Authorization header value on the request. Raises AuthFailure.
+    async def verify(self, authorization: Sequence[str]) -> CallerPrincipal:
+        """authorization: every Authorization header value on the request. Raises AuthFailure for a request the
+        token does not admit; a StoreError from the lookup, and a ValueError for a stored row that breaks the id
+        rules, pass through to the middleware.
 
         Revocation, expiry and the principal's role are read from the store on every request. A revoked token
         fails from the next request on, and a token keeps only the scopes its principal's current role allows, so
         a demotion takes the scopes above the new role's cap from the next request on, before anyone revokes it.
         """
-        match = self.store.find_token(IssuedToken.digest_of(self._bearer_token(authorization)))
+        match = await self.lookup(IssuedToken.digest_of(self._bearer_token(authorization)))
         if match is None:
             raise AuthFailure("TOKEN_INVALID")
         row = match.token
-        if row.revoked_at is not None:
-            raise AuthFailure("TOKEN_REVOKED", row.token_id)
-        # Expiry counts as an invalid token. An expiry with no time zone cannot be compared, so it fails closed.
-        if row.expires_at is not None and (row.expires_at.tzinfo is None or row.expires_at <= self.clock()):
-            raise AuthFailure("TOKEN_INVALID", row.token_id)
+        self._admit(row.state_at(self.clock()), row.token_id)
         principal = match.principal
         if principal is None:  # the api_tokens -> principals foreign key should make this impossible
             raise AuthFailure("TOKEN_INVALID", row.token_id)
@@ -71,6 +72,20 @@ class TokenVerifier:
             token_kind=row.kind,
             scopes=row.scopes - row.scopes_over_cap(principal.role),
         )
+
+    @staticmethod
+    def _admit(state: TokenState, token_id: str) -> None:
+        """Refuse a token in any state but active. Every state is named, so a state added to TokenState and not
+        handled here is a type error, and at run time it is refused rather than let through."""
+        match state:
+            case "active":
+                return
+            case "revoked":
+                raise AuthFailure("TOKEN_REVOKED", token_id)
+            case "expired":  # an expired token counts as an invalid one
+                raise AuthFailure("TOKEN_INVALID", token_id)
+            case _:
+                assert_never(state)
 
     @staticmethod
     def _bearer_token(authorization: Sequence[str]) -> str:
@@ -111,31 +126,38 @@ class BearerAuthMiddleware:
         if scope["type"] == "http" and scope["path"] not in self.public_paths:
             authorization = Headers(scope=scope).getlist("authorization")
             try:
-                # Temporary: the token store is sync and may block (a database driver), so it runs in a worker thread
-                # and never stalls the event loop for other requests. Removed by #122.
-                caller = await anyio.to_thread.run_sync(self.verifier.verify, authorization)
+                caller = await self.verifier.verify(authorization)
             except AuthFailure as e:
                 await self._reject(e, scope, receive, send)
                 return
-            except Exception as e:  # noqa: BLE001 - the store port names no failure class; any failure refuses the request
+            except StoreError as e:
                 await self._store_failed(e, scope, receive, send)
+                return
+            except Exception as e:  # noqa: BLE001 - a bug, such as a stored row that breaks the id rules: refused as one
+                await self._failed(e, scope, receive, send)
                 return
             scope.setdefault("state", {})["caller"] = caller
         await self.app(scope, receive, send)
 
-    @staticmethod
-    async def _store_failed(error: Exception, scope: Scope, receive: Receive, send: Send) -> None:
-        """The token store failed, so the request is refused. The path is decoded client input, so %r keeps a
-        newline in it from forging a log line."""
-        if isinstance(error, StoreUnavailableError) and error.retryable:
-            # No connection became free in time, as under a flood of requests: a busy server, not a bug, so a 503
-            # the client may retry and one warning line rather than a traceback.
-            security_log.warning("auth check unavailable: %s path=%r", error, scope["path"])
-            response = JSONResponse({"error": "unavailable"}, status_code=503)
-        else:
-            security_log.error("auth check failed: path=%r", scope["path"], exc_info=error)
-            response = JSONResponse({"error": "internal"}, status_code=500)
+    @classmethod
+    async def _store_failed(cls, error: StoreError, scope: Scope, receive: Receive, send: Send) -> None:
+        """The token store failed, so the request is refused: a 503 the client may retry after RETRY_AFTER_S when
+        store_failure_error says the same request may be sent again, as under a flood of requests (a busy server, not
+        a bug, so one warning line rather than a traceback), and a 500 otherwise. The path is decoded client input,
+        so %r keeps a newline in it from forging a log line."""
+        if store_failure_error(error) is None:
+            await cls._failed(error, scope, receive, send)
+            return
+        security_log.warning("auth check unavailable: %s sqlstate=%s path=%r", error, error.sqlstate, scope["path"])
+        response = JSONResponse(
+            {"error": "unavailable"}, status_code=503, headers={"Retry-After": str(RETRY_AFTER_S)}
+        )
         await response(scope, receive, send)
+
+    @staticmethod
+    async def _failed(error: Exception, scope: Scope, receive: Receive, send: Send) -> None:
+        security_log.error("auth check failed: path=%r", scope["path"], exc_info=error)
+        await JSONResponse({"error": "internal"}, status_code=500)(scope, receive, send)
 
     @staticmethod
     async def _reject(failure: AuthFailure, scope: Scope, receive: Receive, send: Send) -> None:

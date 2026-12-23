@@ -13,9 +13,10 @@ from types import MappingProxyType
 import psycopg
 from psycopg.rows import dict_row
 
+from dure_mem.config import DbUrl, PoolSettings
 from dure_mem.errors import DbConnectError, DbRoleError
+from dure_mem.infra.postgres.connection import connect_bounded
 from dure_mem.infra.postgres.connection_type import Connection
-from dure_mem.infra.postgres.sync_pool import SyncPool  # noqa: TID251 - Temporary: the role check runs before the event loop starts. Removed by #122.
 
 # The schema every checked table lives in.
 _SCHEMA = "public"
@@ -47,17 +48,19 @@ _POLICIES: Mapping[str, _TablePolicy] = MappingProxyType(
 )
 
 
-def verify_pool_role(pool: SyncPool, server: str) -> None:
-    """verify_db_role on a connection from pool. A driver failure on the way, a pool timeout included, becomes a
-    DbConnectError naming server, which the caller gives without the password, and not the driver's text, which
-    can quote connection details."""
-    try:
-        with pool.connection() as conn:
+def check_app_role(url: str, settings: PoolSettings) -> None:
+    """verify_db_role on one connection of its own, opened with the pool's limits (connection.connect_bounded), so
+    an unreachable database or a stalled statement ends as a DbConnectError instead of hanging. It runs before the
+    event loop starts, so it is sync. A driver failure during the check also becomes a DbConnectError naming the
+    server without the password, and not the driver's text, which can quote connection details."""
+    with connect_bounded(url, settings) as conn:
+        try:
             verify_db_role(conn)
-    except psycopg.Error as e:
-        raise DbConnectError(
-            f"cannot check the database role on {server} ({type(e).__name__})", sqlstate=e.sqlstate
-        ) from None
+        except psycopg.Error as e:
+            raise DbConnectError(
+                f"cannot check the database role on {DbUrl(url).redacted()} ({type(e).__name__}, sqlstate {e.sqlstate})",
+                sqlstate=e.sqlstate,
+            ) from None
 
 
 def verify_db_role(conn: Connection) -> None:

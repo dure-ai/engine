@@ -2,12 +2,11 @@
 
 import hashlib
 import logging
-import threading
-import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Annotated
 
+import anyio
+import anyio.to_thread
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
@@ -20,41 +19,46 @@ from dure_mem.adapters.mcp.server import create_app
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import IssuedToken, Scope
-from dure_mem.errors import StoreUnavailableError
+from dure_mem.errors import LockTimeoutError, StoreError, StoreUnavailableError
 from dure_mem.ports.tokens import TokenMatch
 from tests.auth_world import NOW, MemoryAudit, MemoryTokenStore, World
+from tests.mcp_http_client import serving
 from tests.untyped import untyped_caller
 
 
-def reason_of(world: World, headers: list[str]) -> str:
+async def reason_of(world: World, headers: list[str]) -> str:
     with pytest.raises(AuthFailure) as e:
-        _ = world.verifier.verify(headers)
+        _ = await world.verifier.verify(headers)
     return e.value.reason
 
 
-def test_valid_token_gives_identity_from_the_token_row_and_the_principals_registry(world: World):
+@pytest.mark.anyio
+async def test_valid_token_gives_identity_from_the_token_row_and_the_principals_registry(world: World):
     token = world.issue(kind="human")
-    caller = world.verifier.verify([f"Bearer {token}"])
+    caller = await world.verifier.verify([f"Bearer {token}"])
     assert caller == CallerPrincipal("org-1", "alice", "team-a", "reviewer", "human", frozenset({"memory:read"}))
 
 
 REVIEWER_SCOPES: frozenset[Scope] = frozenset({"memory:read", "memory:write:team", "memory:decide", "memory:retract"})
 
 
-def test_a_token_within_its_role_cap_keeps_all_its_scopes(world: World):
+@pytest.mark.anyio
+async def test_a_token_within_its_role_cap_keeps_all_its_scopes(world: World):
     token = world.issue(kind="human", scopes=REVIEWER_SCOPES)
-    assert world.verifier.verify([f"Bearer {token}"]).scopes == REVIEWER_SCOPES
+    assert (await world.verifier.verify([f"Bearer {token}"])).scopes == REVIEWER_SCOPES
 
 
-def test_a_demotion_takes_the_scopes_above_the_new_cap_from_the_next_request(world: World):
+@pytest.mark.anyio
+async def test_a_demotion_takes_the_scopes_above_the_new_cap_from_the_next_request(world: World):
     token = world.issue(kind="human", scopes=REVIEWER_SCOPES)
     world.store.add_principal("org-1", PrincipalRecord("alice", "team-a", "member"))
-    assert world.verifier.verify([f"Bearer {token}"]).scopes == {"memory:read", "memory:write:team"}
+    assert (await world.verifier.verify([f"Bearer {token}"])).scopes == {"memory:read", "memory:write:team"}
 
 
-def test_store_keys_tokens_by_their_digest_only(world: World):
+@pytest.mark.anyio
+async def test_store_keys_tokens_by_their_digest_only(world: World):
     token = world.issue()
-    match = world.store.find_token(IssuedToken.digest_of(token))
+    match = await world.store.find_token(IssuedToken.digest_of(token))
     assert match is not None
     assert token not in repr(match)
 
@@ -118,18 +122,19 @@ class CountingStore:
         self.inner: MemoryTokenStore = inner
         self.lookups: int = 0
 
-    def find_token(self, token_hash: bytes) -> TokenMatch | None:
+    async def find_token(self, token_hash: bytes) -> TokenMatch | None:
         self.lookups += 1
-        return self.inner.find_token(token_hash)
+        return await self.inner.find_token(token_hash)
 
 
 
-def test_an_overlong_token_is_refused_before_the_store_is_asked(world: World):
+@pytest.mark.anyio
+async def test_an_overlong_token_is_refused_before_the_store_is_asked(world: World):
     store = CountingStore(world.store)
-    world.verifier.store = store
-    assert reason_of(world, ["Bearer " + "a" * (MAX_TOKEN_LENGTH + 1)]) == "TOKEN_INVALID"
+    world.verifier.lookup = store.find_token
+    assert await reason_of(world, ["Bearer " + "a" * (MAX_TOKEN_LENGTH + 1)]) == "TOKEN_INVALID"
     assert store.lookups == 0
-    assert reason_of(world, ["Bearer " + "a" * MAX_TOKEN_LENGTH]) == "TOKEN_INVALID"
+    assert await reason_of(world, ["Bearer " + "a" * MAX_TOKEN_LENGTH]) == "TOKEN_INVALID"
     assert store.lookups == 1
 
 
@@ -144,47 +149,72 @@ def test_an_overlong_token_is_refused_before_the_store_is_asked(world: World):
         (["Bearer dure_not-issued"], "TOKEN_INVALID"),
     ],
 )
-def test_bad_headers_are_rejected_with_their_reason(world: World, headers: list[str], reason: str):
-    assert reason_of(world, headers) == reason
+@pytest.mark.anyio
+async def test_bad_headers_are_rejected_with_their_reason(world: World, headers: list[str], reason: str):
+    assert await reason_of(world, headers) == reason
 
 
-def test_two_authorization_headers_are_rejected(world: World):
+@pytest.mark.anyio
+async def test_two_authorization_headers_are_rejected(world: World):
     token = world.issue()
-    assert reason_of(world, [f"Bearer {token}", f"Bearer {token}"]) == "TOKEN_INVALID"
+    assert await reason_of(world, [f"Bearer {token}", f"Bearer {token}"]) == "TOKEN_INVALID"
 
 
-def test_scheme_is_case_insensitive(world: World):
+@pytest.mark.anyio
+async def test_scheme_is_case_insensitive(world: World):
     token = world.issue()
-    assert world.verifier.verify([f"bearer {token}"]).principal_id == "alice"
+    assert (await world.verifier.verify([f"bearer {token}"])).principal_id == "alice"
 
 
-def test_revocation_applies_from_the_next_request(world: World):
+@pytest.mark.anyio
+async def test_revocation_applies_from_the_next_request(world: World):
     token = world.issue()
-    _ = world.verifier.verify([f"Bearer {token}"])
+    _ = await world.verifier.verify([f"Bearer {token}"])
     world.store.revoke(world.token_id_of(token), NOW)
-    assert reason_of(world, [f"Bearer {token}"]) == "TOKEN_REVOKED"
+    assert await reason_of(world, [f"Bearer {token}"]) == "TOKEN_REVOKED"
 
 
-def test_an_expired_token_is_token_invalid(world: World):
+@pytest.mark.anyio
+async def test_a_token_expires_at_the_verifiers_clock_reading_its_expiry(world: World):
+    token = world.issue(expires_at=NOW + timedelta(hours=1))
+    world.now = NOW + timedelta(hours=1) - timedelta(microseconds=1)
+    assert (await world.verifier.verify([f"Bearer {token}"])).principal_id == "alice"
+    world.now = NOW + timedelta(hours=1)
+    assert await reason_of(world, [f"Bearer {token}"]) == "TOKEN_INVALID"
+
+
+@pytest.mark.anyio
+async def test_a_token_both_revoked_and_expired_is_token_revoked(world: World):
+    token = world.issue(expires_at=NOW + timedelta(hours=1))
+    world.store.revoke(world.token_id_of(token), NOW)
+    world.now = NOW + timedelta(hours=2)
+    assert await reason_of(world, [f"Bearer {token}"]) == "TOKEN_REVOKED"
+
+
+@pytest.mark.anyio
+async def test_an_expired_token_is_token_invalid(world: World):
     token = world.issue(expires_at=NOW + timedelta(hours=1))
     world.now = NOW + timedelta(hours=1)
-    assert reason_of(world, [f"Bearer {token}"]) == "TOKEN_INVALID"
+    assert await reason_of(world, [f"Bearer {token}"]) == "TOKEN_INVALID"
 
 
-def test_a_null_expiry_never_expires(world: World):
+@pytest.mark.anyio
+async def test_a_null_expiry_never_expires(world: World):
     token = world.issue(expires_at=None)
     world.now = NOW + timedelta(days=3650)
-    assert world.verifier.verify([f"Bearer {token}"]).principal_id == "alice"
+    assert (await world.verifier.verify([f"Bearer {token}"])).principal_id == "alice"
 
 
-def test_an_expiry_without_a_time_zone_is_token_invalid_not_a_crash(world: World):
+@pytest.mark.anyio
+async def test_an_expiry_without_a_time_zone_is_token_invalid_not_a_crash(world: World):
     token = world.issue(expires_at=datetime(2030, 1, 1))  # naive, so it cannot be compared with the clock
-    assert reason_of(world, [f"Bearer {token}"]) == "TOKEN_INVALID"
+    assert await reason_of(world, [f"Bearer {token}"]) == "TOKEN_INVALID"
 
 
-def test_token_whose_principal_is_not_registered_is_rejected(world: World):
+@pytest.mark.anyio
+async def test_token_whose_principal_is_not_registered_is_rejected(world: World):
     token = world.issue(principal_id="ghost")
-    assert reason_of(world, [f"Bearer {token}"]) == "TOKEN_INVALID"
+    assert await reason_of(world, [f"Bearer {token}"]) == "TOKEN_INVALID"
 
 
 def app_with_whoami(world: World) -> FastAPI:
@@ -235,16 +265,15 @@ def test_the_security_log_never_holds_token_text(world: World, caplog: pytest.Lo
 
 
 class BrokenStore:
-    def find_token(self, token_hash: bytes) -> TokenMatch | None:
+    async def find_token(self, token_hash: bytes) -> TokenMatch | None:
         raise RuntimeError('connection to server at "db.internal" failed')
-
 
 
 def test_a_failing_token_store_is_a_generic_500_and_a_security_log_entry(
     world: World, caplog: pytest.LogCaptureFixture
 ):
     caplog.set_level(logging.ERROR, logger="dure_mem.security")
-    world.verifier.store = BrokenStore()
+    world.verifier.lookup = BrokenStore().find_token
     response = TestClient(app_with_whoami(world)).get("/whoami", headers={"Authorization": "Bearer dure_x"})
     assert response.status_code == 500
     assert response.json() == {"error": "internal"}
@@ -252,31 +281,48 @@ def test_a_failing_token_store_is_a_generic_500_and_a_security_log_entry(
     assert record.exc_info is not None
 
 
-class BusyStore:
-    def __init__(self, retryable: bool) -> None:
-        self.retryable: bool = retryable
+class FailingStore:
+    def __init__(self, failure: StoreError) -> None:
+        self.failure: StoreError = failure
 
-    def find_token(self, token_hash: bytes) -> TokenMatch | None:
-        raise StoreUnavailableError("no database connection became free in time", retryable=self.retryable)
+    async def find_token(self, token_hash: bytes) -> TokenMatch | None:
+        raise self.failure
 
 
-def test_a_busy_token_store_is_a_503_and_one_warning_without_a_traceback(
-    world: World, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    "failure",
+    [
+        StoreUnavailableError("no database connection became free in time", retryable=True),
+        LockTimeoutError("a lock wait passed lock_timeout; the transaction cannot commit", sqlstate="55P03"),
+    ],
+    ids=["pool-timeout", "lock-timeout"],
+)
+def test_a_store_failure_the_client_may_retry_is_a_503_and_one_warning_without_a_traceback(
+    world: World, caplog: pytest.LogCaptureFixture, failure: StoreError
 ):
     caplog.set_level(logging.WARNING, logger="dure_mem.security")
-    world.verifier.store = BusyStore(retryable=True)
+    world.verifier.lookup = FailingStore(failure).find_token
     response = TestClient(app_with_whoami(world)).get("/whoami", headers={"Authorization": "Bearer dure_x"})
     assert (response.status_code, response.json()) == (503, {"error": "unavailable"})
+    assert response.headers["retry-after"] == "1"
     [record] = caplog.records
     assert (record.levelno, record.exc_info) == (logging.WARNING, None)
-    assert record.getMessage() == "auth check unavailable: no database connection became free in time path='/whoami'"
+    assert record.getMessage() == f"auth check unavailable: {failure} sqlstate={failure.sqlstate} path='/whoami'"
 
 
-def test_a_lost_connection_that_cannot_be_retried_stays_a_500_with_a_traceback(
-    world: World, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    "failure",
+    [
+        StoreUnavailableError("the connection pool is closed", retryable=False),
+        StoreError("the database refused the request (UndefinedTable)"),
+    ],
+    ids=["not-retryable", "plain-store-error"],
+)
+def test_a_store_failure_that_cannot_be_retried_stays_a_500_with_a_traceback(
+    world: World, caplog: pytest.LogCaptureFixture, failure: StoreError
 ):
     caplog.set_level(logging.ERROR, logger="dure_mem.security")
-    world.verifier.store = BusyStore(retryable=False)
+    world.verifier.lookup = FailingStore(failure).find_token
     response = TestClient(app_with_whoami(world)).get("/whoami", headers={"Authorization": "Bearer dure_x"})
     assert (response.status_code, response.json()) == (500, {"error": "internal"})
     [record] = caplog.records
@@ -293,7 +339,7 @@ def test_a_newline_in_the_path_cannot_forge_a_security_log_line(
 ):
     caplog.set_level(logging.WARNING, logger="dure_mem.security")
     if store == "broken":
-        world.verifier.store = BrokenStore()
+        world.verifier.lookup = BrokenStore().find_token
     _ = TestClient(app_with_whoami(world)).get(FORGED_PATH, headers={"Authorization": "Bearer dure_x"})
     [record] = caplog.records
     message = record.getMessage()
@@ -302,32 +348,56 @@ def test_a_newline_in_the_path_cannot_forge_a_security_log_line(
 
 
 class SlowStore:
-    """Blocks in find_token until released, like a database call that hangs."""
+    """Waits in find_token until released, like a database call that hangs."""
 
     def __init__(self, inner: MemoryTokenStore) -> None:
         self.inner: MemoryTokenStore = inner
-        self.entered: threading.Event = threading.Event()
-        self.release: threading.Event = threading.Event()
+        self.entered: anyio.Event = anyio.Event()
+        self.release: anyio.Event = anyio.Event()
 
-    def find_token(self, token_hash: bytes) -> TokenMatch | None:
+    async def find_token(self, token_hash: bytes) -> TokenMatch | None:
         self.entered.set()
-        _ = self.release.wait(3)
-        return self.inner.find_token(token_hash)
+        await self.release.wait()
+        return await self.inner.find_token(token_hash)
 
 
-
-def test_a_slow_token_store_does_not_hold_up_other_requests(world: World):
+@pytest.mark.anyio
+async def test_a_slow_token_store_does_not_hold_up_other_requests(world: World):
     store = SlowStore(world.store)
-    world.verifier.store = store
-    # One client, so both requests share one event loop, as they do in a server.
-    with TestClient(create_app(world.verifier, DureMCPServer(MemoryAudit()))) as client, ThreadPoolExecutor(1) as pool:
-        slow = pool.submit(client.get, "/mcp", headers={"Authorization": "Bearer dure_x"})
-        assert store.entered.wait(3)
-        started = time.monotonic()
-        assert client.get("/healthz").status_code == 200
-        assert time.monotonic() - started < 1
+    world.verifier.lookup = store.find_token
+    # One loop, as in a server: the lookup waits on the loop without blocking it.
+    slow: list[int] = []
+    async with serving(create_app(world.verifier, DureMCPServer(MemoryAudit()))) as client, anyio.create_task_group() as tg:
+
+        async def call_slow() -> None:
+            slow.append((await client.get("/mcp", headers={"Authorization": "Bearer dure_x"})).status_code)
+
+        tg.start_soon(call_slow)
+        with anyio.fail_after(3):
+            await store.entered.wait()
+        with anyio.fail_after(1):
+            assert (await client.get("/healthz")).status_code == 200
         store.release.set()
-        assert slow.result().status_code == 401
+    assert slow == [401]
+
+
+@pytest.mark.anyio
+async def test_the_bearer_check_hands_nothing_to_a_worker_thread(world: World, monkeypatch: pytest.MonkeyPatch):
+    async def refuse(*args: object, **kwargs: object) -> object:
+        raise AssertionError("the bearer check handed a call to a worker thread")
+
+    app = create_app(world.verifier, DureMCPServer(MemoryAudit()))
+
+    # An async route that calls caller_of itself: as a dependency, the sync caller_of would run in a thread too.
+    @app.get("/whoami-async")
+    async def whoami(request: Request) -> dict[str, str]:
+        return {"principal_id": caller_of(request).principal_id}
+
+    monkeypatch.setattr(anyio.to_thread, "run_sync", refuse)
+    token = world.issue()
+    async with serving(app) as client:
+        response = await client.get("/whoami-async", headers={"Authorization": f"Bearer {token}"})
+    assert (response.status_code, response.json()) == (200, {"principal_id": "alice"})
 
 
 def test_client_sent_team_and_role_are_ignored(world: World):

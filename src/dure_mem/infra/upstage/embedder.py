@@ -54,7 +54,7 @@ from dure_mem.infra.upstage.transport import (
     urllib_transport,
 )
 from dure_mem.ports.embedder import EMBEDDING_DIM, EmbedCallMeta, Vector
-from dure_mem.ports.ledger import LedgerRow, LedgerSink
+from dure_mem.ports.ledger import LedgerRow, SyncLedgerSink
 
 log = logging.getLogger(__name__)
 
@@ -172,7 +172,7 @@ class SolarEmbedder:
         budget: BudgetGuard,
         slots: CallSlots,
         prompt_hmac: Callable[[bytes], bytes],
-        ledger: LedgerSink = lambda row: None,
+        ledger: SyncLedgerSink = lambda row: None,
         transport: Transport = urllib_transport,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Callable[[float], None] = time.sleep,
@@ -321,17 +321,12 @@ class SolarEmbedder:
         # Settled before the sink runs: while the ledger row is written, the request counts once, not twice.
         self._budget.settle(held.reservation, usd)
         row = LedgerRow(
-            org_id=request.scope.org_id,
-            scope_type=request.scope.scope_type,
-            owner_id=request.scope.owner_id,
+            scope=request.scope,
             record_id=request.record_id,
             model=model_id,
             purpose="embed",
-            input_tokens=usage.input_tokens,
-            output_tokens=0,
-            cached_tokens=0,
+            usage=usage,
             estimated_usd=usd,
-            usd_is_estimate=usage.is_estimate,
             price_table_id=held.band.id,
             prompt_hmac=request.prompt_hmac,
         )

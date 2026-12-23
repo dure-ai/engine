@@ -114,17 +114,11 @@ def _when(moment: datetime | None) -> str:
     return "-" if moment is None else moment.isoformat()
 
 
-def _state(token: operator_registry.TokenListing) -> str:
-    if token.active:
-        return "active"
-    return "expired" if token.record.revoked_at is None else "revoked"
-
-
 def _list_tokens(args: argparse.Namespace, op: operator_registry.OrgOperator) -> None:
     for token in op.list_tokens(args.principal):
         row = token.record
         print(
-            f"{row.token_id}\t{row.principal_id}\t{row.kind}\t{','.join(sorted(row.scopes))}\t{_state(token)}"
+            f"{row.token_id}\t{row.principal_id}\t{row.kind}\t{','.join(sorted(row.scopes))}\t{token.state}"
             f"\texpires={_when(row.expires_at)}\tlast_used={_when(row.last_used_at)}\tcreated={_when(row.created_at)}"
         )
 

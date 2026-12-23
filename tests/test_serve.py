@@ -15,7 +15,6 @@ import psycopg
 import pytest
 import uvicorn
 from fastapi import FastAPI
-from psycopg_pool import PoolTimeout
 
 from dure_mem.adapters import cli
 from dure_mem.adapters.mcp import server
@@ -181,18 +180,11 @@ def test_serve_stops_with_exit_3_when_the_database_cannot_be_reached(
     assert fake_uvicorn.configs == []
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [psycopg.OperationalError("server closed the connection: host secret-detail"), PoolTimeout("no connection")],
-    ids=["driver", "pool-timeout"],
-)
 def test_serve_stops_with_exit_3_when_the_role_check_cannot_run(
-    fresh_db: DbUnderTest,
-    env: pytest.MonkeyPatch,
-    fake_uvicorn: FakeUvicorn,
-    capsys: pytest.CaptureFixture[str],
-    failure: psycopg.Error,
+    fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    failure = psycopg.OperationalError("server closed the connection: host secret-detail")
+
     def fail(conn: object) -> None:
         raise failure
 
@@ -201,9 +193,26 @@ def test_serve_stops_with_exit_3_when_the_role_check_cannot_run(
     assert server.main([]) == 3
     err = capsys.readouterr().err
     assert "cannot check the database role on dure_app@" in err
-    assert f"({type(failure).__name__})" in err
+    assert "(OperationalError, sqlstate None)" in err
     assert "secret-detail" not in err
     assert APP_PASSWORD not in err
+    assert fake_uvicorn.configs == []
+
+
+def test_serve_stops_with_exit_2_when_the_database_refuses_the_role_check_for_good(
+    fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A missing privilege (42501) does not go away on a restart, so a service manager must not loop on it."""
+
+    def refused(conn: object) -> None:
+        raise psycopg.errors.InsufficientPrivilege("permission denied for table api_tokens")
+
+    env.setenv("DURE_DB_URL", fresh_db.app_url)
+    env.setattr(role_check, "verify_db_role", refused)
+    assert server.main([]) == 2
+    err = capsys.readouterr().err
+    assert "(InsufficientPrivilege, sqlstate 42501)" in err
+    assert "permission denied" not in err
     assert fake_uvicorn.configs == []
 
 
@@ -221,7 +230,7 @@ def test_serve_help_lists_each_exit_status(capsys: pytest.CaptureFixture[str]) -
         _ = server.main(["--help"])
     out = capsys.readouterr().out
     assert "  0  stopped" in out
-    assert "  2  usage error, a missing or invalid setting, or a role that is not dure_app" in out
+    assert "  2  usage error, a missing or invalid setting, a role that is not dure_app, or a role check" in out
     assert "  3  the database could not be reached, or the role check could not run" in out
 
 
@@ -234,7 +243,7 @@ def test_serve_has_no_option_to_start_more_processes(capsys: pytest.CaptureFixtu
 def test_serve_stops_with_exit_3_when_the_store_pool_cannot_open(
     fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # The sync pool and the role check pass; the store's own pool, opened on the serving loop, does not.
+    # The role check passes on its own connection; the store's pool, opened on the serving loop, does not.
     async def unreachable(url: str, settings: PoolSettings, *, open_wait_s: float | None = None) -> object:
         raise DbConnectError("cannot connect to dure_app@db.example: no connection within 5.0 s")
 
@@ -265,7 +274,7 @@ def _wait_until_healthy(port: int, proc: subprocess.Popen[str]) -> None:
     pytest.fail("dure-serve did not answer /healthz")
 
 
-def test_ctrl_c_stops_dure_serve_with_status_0_after_closing_its_pools(fresh_db: DbUnderTest) -> None:
+def test_ctrl_c_stops_dure_serve_with_status_0_after_closing_its_pool(fresh_db: DbUnderTest) -> None:
     port = _free_port()
     env = {name: value for name, value in os.environ.items() if not name.startswith("DURE_")}
     env |= {"DURE_DB_URL": fresh_db.app_url, "DURE_PORT": str(port)}

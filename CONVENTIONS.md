@@ -80,7 +80,7 @@ When unsure, ask: if one of these values changed without the other, what would b
 
 Look at how the parts work together before looking at each part.
 
-- **Collaboration** is the flow of calls that reaches one goal. Write it in one line, such as `BearerAuthMiddleware → TokenVerifier.verify → TokenStore`. If it does not fit in one line, responsibilities are mixed.
+- **Collaboration** is the flow of calls that reaches one goal. Write it in one line, such as `BearerAuthMiddleware → TokenVerifier.verify → TokenLookup`. If it does not fit in one line, responsibilities are mixed.
 - **Responsibility** is what one object or function knows and does in that flow. The side that holds the state makes the decision (tell, don't ask): code that pulls `revoked_at` and `expires_at` out of a row to compare them may belong with the row, where the layer rules allow it.
 - **A role** is a slot where implementations can be swapped. It is a concept, and every implementation of a role keeps the same contract. Give it the lightest form that fits:
   - **One operation**: a `Callable` type, such as a clock `Callable[[], datetime]`, a transport function or a ledger sink. Any function can fill it.
@@ -126,7 +126,7 @@ When an abstraction stays:
 - **Name it after the domain, not the vendor**: `LlmPort`, not `SolarPort`.
 - **Keep the interface small.** Remove methods nobody calls.
 - **Abstractions live in `domain/` or `ports/`, implementations in `infra/` or `adapters/`.**
-- **Let the type checker prove that fakes match the port.** Passing the fake where the port type is expected, such as `TokenVerifier(store=MemoryTokenStore())` with `store: TokenStore`, is enough. Only when no such place exists, add `_: LlmPort = FakeLlm()` to a test.
+- **Let the type checker prove that fakes match the port.** Passing the fake where the port type is expected, such as `TokenVerifier(lookup=MemoryTokenStore().find_token)` with `lookup: TokenLookup`, is enough. Only when no such place exists, add `_: LlmPort = FakeLlm()` to a test.
 - **Do not let two abstractions do the same job.** Merge them.
 
 ## Control flow

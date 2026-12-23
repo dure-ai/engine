@@ -10,6 +10,7 @@ from typing import Self
 
 from dure_mem.config import LLM_BUDGET_ENV
 from dure_mem.errors import LlmUnavailableError
+from dure_mem.ports.ledger import TokenUsage
 
 log = logging.getLogger(__name__)
 
@@ -52,17 +53,9 @@ def price_at(at: datetime, prices: tuple[PriceBand, ...] | None = None) -> Price
 
 
 @dataclass(frozen=True)
-class Usage:
-    """Token counts of one call. A count read from the response or estimated; never negative."""
-
-    input_tokens: int
-    output_tokens: int
-    cached_tokens: int = 0
-    is_estimate: bool = False
-
-    def __post_init__(self) -> None:
-        if min(self.input_tokens, self.output_tokens, self.cached_tokens) < 0:
-            raise ValueError(f"negative token count: {self}")
+class Usage(TokenUsage):
+    """Token counts of one Upstage call (ports.ledger.TokenUsage), with the two ways this provider's counts are
+    made: estimated from the prompt, or reported in the response."""
 
     @classmethod
     def estimated(cls, prompt: str, output_tokens: int) -> Self:

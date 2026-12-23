@@ -21,7 +21,6 @@ from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.domain.tokens import Role
 from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool, open_pool
-from dure_mem.infra.postgres.sync_pool import SyncPool, open_sync_pool
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.store import WriteCommitted
 from tests.db import DbUnderTest
@@ -166,12 +165,6 @@ async def open_test_pool(app_url: str, settings: PoolSettings) -> AsyncPool:
     return await open_pool(app_url, settings, open_wait_s=open_wait_s)
 
 
-def open_test_sync_pool(app_url: str, settings: PoolSettings) -> SyncPool:
-    """open_test_pool for the sync pool that the token lookup and the ledger sink use."""
-    open_wait_s = max(settings.checkout_timeout_s, PoolSettings().checkout_timeout_s)
-    return open_sync_pool(app_url, settings, open_wait_s=open_wait_s)
-
-
 @asynccontextmanager
 async def open_store(
     app_url: str, settings: PoolSettings = TEST_SETTINGS, write_committed: WriteCommitted = note_write_committed
@@ -250,3 +243,38 @@ async def wait_for(condition: Callable[[], bool], *, within_s: float = 5.0) -> N
     with anyio.fail_after(within_s):
         while not condition():
             await anyio.sleep(0.02)
+
+
+@contextmanager
+def table_locked(db: DbUnderTest, table: str) -> Generator[Connection]:
+    """Hold an ACCESS EXCLUSIVE lock on table, as the migration role, until the block ends or the yielded
+    connection rolls back, so an app write to it waits."""
+    with psycopg.connect(db.migrator_url) as conn:
+        _ = conn.execute(sql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(sql.Identifier(table)))
+        yield conn
+        conn.rollback()
+
+
+SHORT_BOUND_S = 0.3
+
+
+def short_write_bound(settings: PoolSettings, *, statements: int) -> float:
+    """Stands in for session.write_bound_s where a test needs a shielded write to run out of time quickly."""
+    return SHORT_BOUND_S
+
+
+def slow_inserts(db: DbUnderTest, table: str, seconds: float) -> None:
+    """Make every INSERT into table take seconds, through a BEFORE INSERT trigger: a healthy statement that is slow
+    without waiting on any lock."""
+    with psycopg.connect(db.migrator_url) as conn:
+        _ = conn.execute(
+            sql.SQL(
+                "CREATE FUNCTION slow_insert() RETURNS trigger LANGUAGE plpgsql AS"
+                " $$ BEGIN PERFORM pg_sleep({}); RETURN NEW; END $$"
+            ).format(sql.Literal(seconds))
+        )
+        _ = conn.execute(
+            sql.SQL("CREATE TRIGGER slow_insert BEFORE INSERT ON {} FOR EACH ROW EXECUTE FUNCTION slow_insert()").format(
+                sql.Identifier(table)
+            )
+        )

@@ -407,8 +407,19 @@ def test_a_returned_model_id_other_than_the_pinned_one_is_logged_once(caplog: py
         llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
         llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     assert [r.getMessage() for r in caplog.records].count(
-        "LLM answered with model solar-mini-4-5-999999, not the pinned solar-mini-4-5-261203"
+        "LLM answered with model 'solar-mini-4-5-999999', not the pinned 'solar-mini-4-5-261203'"
     ) == 1
+
+
+def test_a_returned_model_id_with_a_newline_stays_on_one_log_line(caplog: pytest.LogCaptureFixture):
+    forged = "solar-mini-4-5-999999\nERROR forged line"
+    with caplog.at_level(logging.WARNING):
+        ModelIdWarnings("solar-mini-4-5-261203").note(forged)
+    [record] = caplog.records
+    assert "\n" not in record.getMessage()
+    assert record.getMessage() == (
+        "LLM answered with model 'solar-mini-4-5-999999\\nERROR forged line', not the pinned 'solar-mini-4-5-261203'"
+    )
 
 
 @pytest.mark.parametrize("model", [None, "", 5], ids=["missing", "empty", "not-a-string"])
@@ -424,8 +435,8 @@ def test_model_id_warnings_log_each_unexpected_id_once(caplog: pytest.LogCapture
         for model_id in ["solar-mini-4-5-999999", "solar-mini-4-5-888888", "solar-mini-4-5-999999"]:
             warnings.note(model_id)
     assert [r.getMessage() for r in caplog.records] == [
-        "LLM answered with model solar-mini-4-5-999999, not the pinned solar-mini-4-5-261203",
-        "LLM answered with model solar-mini-4-5-888888, not the pinned solar-mini-4-5-261203",
+        "LLM answered with model 'solar-mini-4-5-999999', not the pinned 'solar-mini-4-5-261203'",
+        "LLM answered with model 'solar-mini-4-5-888888', not the pinned 'solar-mini-4-5-261203'",
     ]
 
 
@@ -637,7 +648,7 @@ def test_a_request_lost_after_sending_records_an_estimate(failure: Exception):
     with pytest.raises(LlmUnavailableError):
         llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     (row,) = rows
-    assert row.usd_is_estimate is True
+    assert row.usage.is_estimate is True
     assert row.estimated_usd > 0
     assert llm.spent_usd == row.estimated_usd
 
@@ -691,7 +702,7 @@ def test_each_outcome_is_charged_as_the_billing_table_says(
     except LlmUnavailableError as e:
         failed = e.reason
     assert failed == reason
-    assert [(r.output_tokens, r.usd_is_estimate) for r in rows] == ([] if charged is None else [charged])
+    assert [(r.usage.output_tokens, r.usage.is_estimate) for r in rows] == ([] if charged is None else [charged])
     assert all(r.model == "solar-mini-4-5-261203" for r in rows)
     assert llm.spent_usd == sum(r.estimated_usd for r in rows)
     assert llm.reserved_usd == 0
@@ -720,10 +731,10 @@ def test_ledger_row_uses_usage_and_the_price_band_of_the_call():
     expected = (600 * 0.01 + 400 * 0.001 + 200 * 0.04) / 1e6
     assert row.estimated_usd == pytest.approx(expected)
     assert meta.estimated_usd == pytest.approx(expected)
-    assert (row.input_tokens, row.output_tokens, row.cached_tokens) == (1000, 200, 400)
+    assert (row.usage.input_tokens, row.usage.output_tokens, row.usage.cached_tokens) == (1000, 200, 400)
     assert row.price_table_id == "solar-mini-4-5/promo-2026-12"
-    assert (row.org_id, row.scope_type, row.owner_id) == ("org-1", "team", "team-a")
-    assert (row.record_id, row.purpose, row.model, row.usd_is_estimate) == (42, "judge", "solar-mini-4-5-261203", False)
+    assert (row.scope.org_id, row.scope.scope_type, row.scope.owner_id) == ("org-1", "team", "team-a")
+    assert (row.record_id, row.purpose, row.model, row.usage.is_estimate) == (42, "judge", "solar-mini-4-5-261203", False)
     assert row.prompt_hmac == hmac.new(HMAC_KEY, script.sent[0].raw, "sha256").digest()
 
 
@@ -744,16 +755,16 @@ def test_a_usage_block_without_a_cached_count_is_taken_as_reported(details: obje
     llm, rows, _ = client(Script(ok(judge(), usage=usage)))
     llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     (row,) = rows
-    assert (row.input_tokens, row.output_tokens, row.cached_tokens) == (100, 20, 0)
-    assert row.usd_is_estimate is False
+    assert (row.usage.input_tokens, row.usage.output_tokens, row.usage.cached_tokens) == (100, 20, 0)
+    assert row.usage.is_estimate is False
 
 
 def test_missing_usage_is_estimated_and_marked():
     llm, rows, _ = client(Script(ok(judge(), usage=None)))
     llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     (row,) = rows
-    assert row.usd_is_estimate is True
-    assert row.input_tokens > 0
+    assert row.usage.is_estimate is True
+    assert row.usage.input_tokens > 0
     assert row.estimated_usd > 0
 
 
@@ -762,7 +773,7 @@ def test_missing_usage_counts_one_output_token_per_answer_character():
     llm, rows, _ = client(Script(ok(None, usage=None, raw_content=content)))
     llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     (row,) = rows
-    assert row.output_tokens == len(content)
+    assert row.usage.output_tokens == len(content)
 
 
 @pytest.mark.parametrize(
@@ -796,7 +807,7 @@ def test_malformed_usage_is_estimated_and_marked(usage: object):
     llm, rows, _ = client(Script(ok(judge(), usage=usage)))
     llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     (row,) = rows
-    assert row.usd_is_estimate is True
+    assert row.usage.is_estimate is True
     assert llm.spent_usd == row.estimated_usd > 0
 
 
@@ -817,7 +828,7 @@ def test_a_malformed_200_is_an_invalid_response_and_still_recorded(body: bytes):
         llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     assert e.value.reason == "invalid_response"
     (row,) = rows
-    assert row.usd_is_estimate is True
+    assert row.usage.is_estimate is True
 
 
 def test_an_answer_cut_off_at_max_tokens_says_so():
@@ -860,8 +871,8 @@ def test_a_failing_ledger_keeps_a_paid_answer_and_logs_the_row_without_the_hmac(
     assert llm.spent_usd == meta.estimated_usd
     (record,) = [r for r in caplog.records if r.levelno == logging.ERROR]
     logged = logging.Formatter().format(record)  # what a handler writes, traceback included
-    assert logged.startswith("LLM ledger write failed: LedgerRow(org_id='org-1'")
-    assert "prompt_hmac=b''" in logged
+    assert logged.startswith("LLM ledger write failed: LedgerRow(scope=ScopeRef(org_id='org-1'")
+    assert "prompt_hmac" not in logged
     assert logged.endswith("(ConnectionError)")
     assert "keyed-hash" not in logged
 
@@ -1437,7 +1448,7 @@ def test_a_slow_ledger_write_does_not_hold_the_key_slot():
     sent: list[bytes] = []
 
     def blocking_sink(row: LedgerRow) -> None:
-        if row.org_id == "org-a":
+        if row.scope.org_id == "org-a":
             in_sink.set()
             assert leave_sink.wait(5)
 

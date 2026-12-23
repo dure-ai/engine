@@ -23,7 +23,7 @@ from dure_mem.infra.hash_embedder import HashEmbedder, hash_vector
 from dure_mem.infra.upstage import embedder as embedder_module
 from dure_mem.infra.upstage.embedder import SolarEmbedder
 from dure_mem.infra.upstage.llm_client import SolarLlm
-from dure_mem.infra.upstage.pricing import BudgetGuard, PriceBand
+from dure_mem.infra.upstage.pricing import BudgetGuard, PriceBand, Usage
 from dure_mem.infra.upstage.slots import CallSlots
 from dure_mem.infra.upstage.transport import HttpResponse, Transport
 from dure_mem.ports.embedder import EMBEDDING_DIM, EmbedderPort, Vector
@@ -297,7 +297,7 @@ def test_more_inputs_than_a_batch_are_sent_in_batches_with_one_ledger_row_each()
     vectors, meta = solar.embed_passages(texts, scope=SCOPE, record_id=42)
     assert [len(inputs(s.body)) for s in script.sent] == [100, 1]
     assert vectors == [tuple(unit(i)) for i in range(101)]
-    assert [(r.purpose, r.record_id, r.input_tokens, r.output_tokens) for r in rows] == [
+    assert [(r.purpose, r.record_id, r.usage.input_tokens, r.usage.output_tokens) for r in rows] == [
         ("embed", 42, 100, 0),
         ("embed", 42, 1, 0),
     ]
@@ -369,17 +369,12 @@ def test_the_ledger_row_records_the_reported_tokens_and_their_cost():
     _, meta = solar.embed_passages(["a passage"], scope=SCOPE, record_id=7)
     (row,) = rows
     assert row == LedgerRow(
-        org_id="org-1",
-        scope_type="team",
-        owner_id="team-a",
+        scope=ScopeRef("org-1", "team", "team-a"),
         record_id=7,
         model=PASSAGE,
         purpose="embed",
-        input_tokens=1000,
-        output_tokens=0,
-        cached_tokens=0,
+        usage=Usage(input_tokens=1000, output_tokens=0),
         estimated_usd=0.00002,
-        usd_is_estimate=False,
         price_table_id="solar-embedding-2/list",
         prompt_hmac=PROMPT_HMAC(b'{"model": "solar-embedding-2-passage", "input": ["a passage"]}'),
     )
@@ -391,7 +386,7 @@ def test_without_a_usage_block_the_cost_is_estimated_from_the_request_length():
     solar.embed_passages(["a passage"], scope=SCOPE)
     (row,) = rows
     # One token per character of '{"model": "solar-embedding-2-passage", "input": ["a passage"]}'.
-    assert (row.input_tokens, row.usd_is_estimate) == (62, True)
+    assert (row.usage.input_tokens, row.usage.is_estimate) == (62, True)
 
 
 @pytest.mark.parametrize(
@@ -405,7 +400,7 @@ def test_unusable_prompt_tokens_are_charged_as_the_estimate(prompt_tokens: objec
     vectors, _ = solar.embed_passages(["a passage"], scope=SCOPE)
     assert vectors == [tuple(unit(0))]
     (row,) = rows
-    assert (row.input_tokens, row.usd_is_estimate) == (62, True)
+    assert (row.usage.input_tokens, row.usage.is_estimate) == (62, True)
     assert budget.spent_usd == row.estimated_usd > 0
 
 
@@ -413,7 +408,7 @@ def test_prompt_tokens_at_the_request_limit_are_taken_as_reported():
     usage = {"prompt_tokens": EMBED_MAX_REQUEST_TOKENS}
     solar, rows, _ = embedder(Script(ok([unit(0)], usage=usage)))
     solar.embed_passages(["a passage"], scope=SCOPE)
-    assert (rows[0].input_tokens, rows[0].usd_is_estimate) == (EMBED_MAX_REQUEST_TOKENS, False)
+    assert (rows[0].usage.input_tokens, rows[0].usage.is_estimate) == (EMBED_MAX_REQUEST_TOKENS, False)
 
 
 def test_an_empty_model_id_is_recorded_as_the_configured_model():
@@ -453,7 +448,7 @@ def test_an_answer_from_another_model_is_recorded_under_that_model_and_warned_on
     assert [r.model for r in rows] == [other] * 2
     assert meta.model == other
     assert [r.getMessage() for r in caplog.records if other in r.getMessage()] == [
-        f"Embedder answered with model {other}, not the pinned {PASSAGE}"
+        f"Embedder answered with model {other!r}, not the pinned {PASSAGE!r}"
     ]
 
 
@@ -508,7 +503,7 @@ def test_an_unreadable_answer_fails_as_invalid_response_and_is_still_charged(res
     assert e.value.reason == "invalid_response"
     assert problem in str(e.value)
     (row,) = rows
-    assert row.usd_is_estimate
+    assert row.usage.is_estimate
     assert budget.spent_usd == row.estimated_usd > 0
 
 
@@ -603,7 +598,7 @@ def test_a_request_lost_after_sending_is_charged_its_estimate():
     assert e.value.reason == "llm_error"
     (row,) = rows
     # One token per character of '{"model": "solar-embedding-2-query", "input": ["q"]}'.
-    assert (row.model, row.input_tokens, row.usd_is_estimate) == (QUERY, 52, True)
+    assert (row.model, row.usage.input_tokens, row.usage.is_estimate) == (QUERY, 52, True)
     assert budget.spent_usd == row.estimated_usd > 0
 
 
@@ -632,8 +627,8 @@ def test_a_failing_ledger_keeps_the_vectors_and_logs_the_row_without_the_hmac(ca
     assert vector == tuple(unit(0))
     (record,) = [r for r in caplog.records if r.levelno == logging.ERROR]
     logged = record.getMessage()
-    assert logged.startswith("Embedding ledger write failed: LedgerRow(org_id='org-1'")
-    assert "prompt_hmac=b''" in logged
+    assert logged.startswith("Embedding ledger write failed: LedgerRow(scope=ScopeRef(org_id='org-1'")
+    assert "prompt_hmac" not in logged
     assert logged.endswith("(ConnectionError)")
 
 
@@ -839,7 +834,7 @@ def test_a_slow_ledger_write_does_not_hold_the_key_slot():
     sent: list[bytes] = []
 
     def blocking_sink(row: LedgerRow) -> None:
-        if row.org_id == "org-a":
+        if row.scope.org_id == "org-a":
             in_sink.set()
             assert leave_sink.wait(5)
 

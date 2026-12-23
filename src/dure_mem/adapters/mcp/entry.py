@@ -10,7 +10,7 @@ import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import NoReturn, TypeIs, override
+from typing import TypeIs, override
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
@@ -30,8 +30,8 @@ from dure_mem.adapters.mcp.auth import caller_of
 from dure_mem.adapters.mcp.call_writes import CallWrites, tool_call
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import Scope
-from dure_mem.errors import DureError, ErrorCode, LockTimeoutError, StoreError, StoreUnavailableError
-from dure_mem.ports.audit import AuditPort, EntryRejection
+from dure_mem.errors import DureError, StoreError, store_failure_error
+from dure_mem.ports.audit import ROLE_REFUSAL, SCOPE_REFUSAL, AuditPort, EntryRefusal
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +46,14 @@ class EntryRule:
 
     any_of: frozenset[Scope]
     admin_only: bool = False
+
+    def refusal(self, caller: CallerPrincipal) -> EntryRefusal | None:
+        """Why caller may not make this call, or None when they may. A missing scope is reported before the role."""
+        if not (self.any_of & caller.scopes):
+            return SCOPE_REFUSAL
+        if self.admin_only and not caller.is_admin:
+            return ROLE_REFUSAL
+        return None
 
 
 READ = EntryRule(frozenset({"memory:read"}))
@@ -70,13 +78,6 @@ TOOL_RULES: Mapping[str, EntryRule] = MappingProxyType(
 # Rows that depend on the action argument. Only an exact match selects one; any other value, a missing action
 # or one of another type gets the tool's own row, which is the stricter one.
 ACTION_RULES: Mapping[tuple[str, str], EntryRule] = MappingProxyType({("memory_delete", "request_delete"): WRITE})
-
-REJECTIONS: Mapping[EntryRejection, tuple[ErrorCode, str]] = MappingProxyType(
-    {
-        "rejected_scope": ("INSUFFICIENT_SCOPE", "the token does not carry the scope this tool needs"),
-        "rejected_role": ("PERMISSION_DENIED", "this tool needs the admin role"),
-    }
-)
 
 
 def _is_http_request(value: object) -> TypeIs[Request]:
@@ -163,8 +164,16 @@ class DureMCPServer(MCPServer):
             raise
         except MCPError:
             raise
+        except StoreError as e:
+            # The entry check refused the call and could not write its audit row. The call stays refused; the caller
+            # gets the same answer as for that failure anywhere else in a tool, so it may send a call again only when
+            # the store failure says so.
+            error = _retryable_store_failure(name, e)
+            if error is None:
+                raise UnexpectedToolError(f"Error executing tool {name}") from e
+            return _error_result(error)
         except Exception as e:
-            # Raised by the entry check itself (audit store down, no caller): keep its text on the server.
+            # Raised by the entry check itself (no caller, a bug): keep its text on the server.
             raise UnexpectedToolError(f"Error executing tool {name}") from e
 
     async def _check_entry(self, tool: Tool, arguments: Mapping[str, object], context: Context | None) -> None:
@@ -179,15 +188,10 @@ class DureMCPServer(MCPServer):
         action = arguments.get("action")
         if isinstance(action, str):
             rule = ACTION_RULES.get((tool.name, action), rule)
-        if not (rule.any_of & caller.scopes):
-            await self._reject(caller, tool.name, "rejected_scope")
-        if rule.admin_only and not caller.is_admin:
-            await self._reject(caller, tool.name, "rejected_role")
-
-    async def _reject(self, caller: CallerPrincipal, tool: str, result: EntryRejection) -> NoReturn:
-        code, message = REJECTIONS[result]
-        await self._audit.record_entry_rejection(caller, tool, result, code)
-        raise DureError(code, message)
+        refusal = rule.refusal(caller)
+        if refusal is not None:
+            await self._audit(caller, tool.name, refusal)
+            raise refusal.error()
 
 
 def _tool_error(tool: str, failure: BaseException | None, writes: CallWrites) -> DureError | None:
@@ -203,17 +207,12 @@ def _tool_error(tool: str, failure: BaseException | None, writes: CallWrites) ->
 
 
 def _retryable_store_failure(tool: str, failure: StoreError) -> DureError | None:
-    """The retryable envelope error for a store failure, logged, or None when the failure is not retryable. After a
-    write lost its connection, whether it committed is unknown and no error code says so, so it stays a server
-    error. A tool whose failure needs another code, such as DELETE_FAILED for a lock timeout while deleting, raises
-    that DureError itself."""
-    match failure:
-        case StoreUnavailableError(retryable=True):
-            error = DureError("STORE_UNAVAILABLE", "the database is unavailable; the same call may be sent again")
-        case LockTimeoutError():
-            error = DureError("LOCK_TIMEOUT", "a lock wait timed out; the same call may be sent again")
-        case _:
-            return None
+    """The retryable envelope error for a store failure, logged, or None when it is a server error. A tool whose
+    failure needs another code, such as DELETE_FAILED for a lock timeout while deleting, raises that DureError
+    itself."""
+    error = store_failure_error(failure)
+    if error is None:
+        return None
     # The SDK logs only the failures it raises; this one reaches the caller as an envelope instead.
     logger.warning(
         "tool %s failed with %s (sqlstate %s); the caller gets %s",

@@ -5,7 +5,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
-from dure_mem.ports.ledger import LedgerRow, LedgerSink
+from dure_mem.ports.ledger import LedgerRow, SyncLedgerSink
 
 log = logging.getLogger(__name__)
 
@@ -18,7 +18,7 @@ class PendingRow:
 
 
 @contextmanager
-def ledger_after(sink: LedgerSink, client: str) -> Generator[PendingRow]:
+def ledger_after(sink: SyncLedgerSink, client: str) -> Generator[PendingRow]:
     """Writes the call's ledger row, if it has one, once the block exits, also when it exits by an error.
 
     A sink that raises is logged, with client naming the caller, and does not replace the call's answer or its
@@ -32,7 +32,7 @@ def ledger_after(sink: LedgerSink, client: str) -> Generator[PendingRow]:
             _write(sink, pending.row, client)
 
 
-def _write(sink: LedgerSink, row: LedgerRow, client: str) -> None:
+def _write(sink: SyncLedgerSink, row: LedgerRow, client: str) -> None:
     try:
         sink(row)
     except Exception as e:  # noqa: BLE001 - any sink failure; only its class name is logged

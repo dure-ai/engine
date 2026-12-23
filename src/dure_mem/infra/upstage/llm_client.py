@@ -50,7 +50,7 @@ from dure_mem.infra.upstage.transport import (
     send,
     urllib_transport,
 )
-from dure_mem.ports.ledger import LedgerRow, LedgerSink
+from dure_mem.ports.ledger import LedgerRow, SyncLedgerSink
 from dure_mem.ports.llm import (
     ExistingKnowledgeBrief,
     ExtractedClaimDraft,
@@ -89,7 +89,7 @@ class SolarLlm:
         settings: LlmSettings,
         *,
         prompt_hmac: Callable[[bytes], bytes],
-        ledger: LedgerSink = lambda row: None,
+        ledger: SyncLedgerSink = lambda row: None,
         transport: Transport = urllib_transport,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Callable[[float], None] = time.sleep,
@@ -248,17 +248,12 @@ class SolarLlm:
         # Settled before the sink runs: while the ledger row is written, the call counts once, not twice.
         self._budget.settle(held.reservation, usd)
         row = LedgerRow(
-            org_id=request.scope.org_id,
-            scope_type=request.scope.scope_type,
-            owner_id=request.scope.owner_id,
+            scope=request.scope,
             record_id=request.record_id,
             model=model_id,
             purpose=request.prompt.purpose,
-            input_tokens=usage.input_tokens,
-            output_tokens=usage.output_tokens,
-            cached_tokens=usage.cached_tokens,
+            usage=usage,
             estimated_usd=usd,
-            usd_is_estimate=usage.is_estimate,
             price_table_id=held.band.id,
             prompt_hmac=request.prompt_hmac,
         )

@@ -13,25 +13,27 @@ I/O and is shielded without a bound. So after a cancel, a transaction gives its 
 
 A cancel during a statement closes the connection without cancelling the statement on the server: psycopg's own
 server-side cancel is an await, and the same cancel interrupts it. The server notices the closed connection within
-client_connection_check_interval (pool.server_settings) and ends the statement, releasing its locks.
+client_connection_check_interval (pool.ClientCheck) and ends the statement, releasing its locks.
 
 These steps never raise over the error or cancel that ended the block: a failure in one is logged, and the connection
 is closed instead.
 """
 
 import logging
-from collections.abc import AsyncGenerator, Callable, Generator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from types import MappingProxyType
 from typing import Literal
 
 import anyio
+import anyio.lowlevel
 import psycopg
 from psycopg import sql
 from psycopg.pq import TransactionStatus
 from psycopg.rows import class_row
 from psycopg_pool import PoolClosed, PoolTimeout
 
+from dure_mem.config import PoolSettings
 from dure_mem.errors import (
     CommitRefusedError,
     ConnectionLostError,
@@ -165,6 +167,33 @@ async def pooled(pool: AsyncPool, mode: TxMode) -> AsyncGenerator[AsyncConnectio
     finally:
         await _rollback(conn)
         await _give_back(pool, conn)
+
+
+def write_bound_s(settings: PoolSettings, *, statements: int) -> float:
+    """The bound on a whole write that must finish once its attempt has happened (the ledger row of a paid call, the
+    audit row of a refusal), on a pool with settings: its checkout, the statements it may run, each allowed its whole
+    statement_timeout (which already includes the statement's lock waits), and SETTLE_S of room for its COMMIT. It is
+    larger than every wait inside it, so a pool, lock or statement timeout inside the write ends as itself, retryable
+    where it is anywhere else, and a slow but healthy write is not cut. Only a write that runs past all of them, such
+    as a COMMIT that takes longer than SETTLE_S after statements that used their whole statement_timeout, ends at the
+    bound, and its row is lost: the caller logs it."""
+    return settings.checkout_timeout_s + statements * settings.statement_timeout_s + SETTLE_S
+
+
+async def finish_shielded(write: Callable[[], Awaitable[None]], *, bound_s: float, what: str) -> None:
+    """Run write to its end although the caller is cancelled meanwhile, within bound_s; a cancel is delivered at the
+    caller's next await afterwards. For a row that records an attempt that already happened, which a cancel must not
+    lose. A write that does not finish within bound_s is cancelled there: a COMMIT under way through Session.commit
+    gets SETTLE_S more so its outcome is known, the connection is rolled back, or closed, and given back to the pool
+    by pooled, and it raises a StoreUnavailableError that is not retryable, since a COMMIT already sent may have gone
+    through. So a stalled database holds the caller for at most about bound_s + SETTLE_S, plus however long the
+    pool's own lock is held. A cancel of the caller that is already pending then wins over that error. The caller
+    logs the failure: it knows what the row was for."""
+    with anyio.move_on_after(bound_s, shield=True):
+        await write()
+        return
+    await anyio.lowlevel.checkpoint()
+    raise StoreUnavailableError(f"{what} did not finish within {bound_s} s", retryable=False)
 
 
 async def begin(conn: AsyncConnection, mode: TxMode) -> None:

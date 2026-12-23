@@ -1,5 +1,5 @@
 """pooled, the one step that checks a connection out, translates driver errors and gives the connection back, used
-directly as the token lookup and the ledger sink will use it (#122): outside a Session, with nothing else rolling back.
+directly as the token lookup and the ledger sink use it: outside a Session, with nothing else rolling back.
 """
 
 from collections.abc import AsyncIterator

@@ -10,7 +10,7 @@ from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import IssuedToken, Role, Scope, TokenKind
 from dure_mem.errors import ErrorCode
-from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRejection
+from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRefusal, EntryRejection
 from dure_mem.ports.tokens import TokenMatch, TokenRecord
 
 READ_ONLY: frozenset[Scope] = frozenset({"memory:read"})
@@ -25,7 +25,7 @@ class MemoryTokenStore:
         self._tokens: dict[bytes, TokenRecord] = {}
         self._principals: dict[tuple[str, str], PrincipalRecord] = {}
 
-    def find_token(self, token_hash: bytes) -> TokenMatch | None:
+    async def find_token(self, token_hash: bytes) -> TokenMatch | None:
         token = self._tokens.get(token_hash)
         if token is None:
             return None
@@ -61,9 +61,7 @@ class AuditRow:
 class MemoryAudit:
     rows: list[AuditRow] = field(default_factory=list)
 
-    async def record_entry_rejection(
-        self, caller: CallerPrincipal, tool: str, result: EntryRejection, error_code: ErrorCode
-    ) -> None:
+    async def __call__(self, caller: CallerPrincipal, tool: str, refusal: EntryRefusal) -> None:
         self.rows.append(
             AuditRow(
                 org_id=caller.org_id,
@@ -72,8 +70,8 @@ class MemoryAudit:
                 tool=tool,
                 target_kind=ENTRY_TARGET_KIND,
                 target_id=ENTRY_TARGET_ID,
-                result=result,
-                error_code=error_code,
+                result=refusal.result,
+                error_code=refusal.error_code,
             )
         )
 
@@ -85,7 +83,7 @@ class World:
         self.now = NOW
         self.store = MemoryTokenStore()
         self.store.add_principal("org-1", PrincipalRecord("alice", "team-a", "reviewer"))
-        self.verifier = TokenVerifier(self.store, clock=lambda: self.now)
+        self.verifier = TokenVerifier(self.store.find_token, clock=lambda: self.now)
         self._ids = itertools.count(1)
         self._token_ids: dict[str, str] = {}  # plaintext -> token id
 

@@ -24,11 +24,10 @@ from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.time_limit import RequestTimeLimitMiddleware
 from dure_mem.config import APP_URL_ENV, DbSettings, PoolSettings, ServerSettings
 from dure_mem.errors import DbConnectError, DbRoleError
-from dure_mem.infra.postgres.entry_audit import PgEntryAudit
+from dure_mem.infra.postgres.entry_audit import pg_entry_audit
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool, open_pool
-from dure_mem.infra.postgres.role_check import verify_pool_role
-from dure_mem.infra.postgres.sync_pool import SyncPool, open_sync_pool  # noqa: TID251 - Temporary: see main. Removed by #122.
-from dure_mem.infra.postgres.token_store import PgTokenStore
+from dure_mem.infra.postgres.role_check import check_app_role
+from dure_mem.infra.postgres.token_store import pg_token_lookup
 from dure_mem.infra.postgres.uow import PgStore
 
 logger = logging.getLogger(__name__)
@@ -99,6 +98,12 @@ EXIT_SETUP = 2  # also argparse's own status for a usage error
 # succeed, as when the engine starts before the database after a reboot, so a service manager may restart on it.
 EXIT_DB_UNAVAILABLE = 3
 
+
+def _db_exit_status(error: DbConnectError) -> int:
+    """EXIT_SETUP for a database failure that starting again does not fix (DbConnectError.is_permanent), and
+    EXIT_DB_UNAVAILABLE for one it may."""
+    return EXIT_SETUP if error.is_permanent else EXIT_DB_UNAVAILABLE
+
 _DESCRIPTION = f"""Serve the engine over MCP Streamable HTTP, in one process, on 127.0.0.1 and DURE_PORT.
 
 environment:
@@ -108,7 +113,8 @@ environment:
 
 exit status:
   {EXIT_STOPPED}  stopped
-  {EXIT_SETUP}  usage error, a missing or invalid setting, or a role that is not dure_app; starting again does not help
+  {EXIT_SETUP}  usage error, a missing or invalid setting, a role that is not dure_app, or a role check the database
+     refused for good (sqlstate class 28 or 42); starting again does not help
   {EXIT_DB_UNAVAILABLE}  the database could not be reached, or the role check could not run; starting again later may
      succeed, but a wrong password or database name also ends here, so check the log if it keeps failing
 """
@@ -129,39 +135,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as e:
         print(f"dure-serve: {e}", file=sys.stderr)
         return EXIT_SETUP
-    # Temporary: two pools. The token lookup and the startup role check run on this sync pool, the store on the async
-    # pool _serve opens, so the process may hold up to twice max_size connections. Removed by #122.
+    # Before the event loop, on one connection of its own: the pool opens only for a role that passed.
     try:
-        sync_pool = open_sync_pool(db.app.text, pool_settings)
+        check_app_role(db.app.text, pool_settings)
+    except DbRoleError as e:
+        print(f"dure-serve: {e}", file=sys.stderr)
+        return EXIT_SETUP
     except DbConnectError as e:
         print(f"dure-serve: {e}", file=sys.stderr)
-        return EXIT_DB_UNAVAILABLE
+        return _db_exit_status(e)
     try:
-        try:
-            verify_pool_role(sync_pool, db.app.redacted())
-        except DbRoleError as e:
-            print(f"dure-serve: {e}", file=sys.stderr)
-            return EXIT_SETUP
-        except DbConnectError as e:
-            print(f"dure-serve: {e}", file=sys.stderr)
-            return EXIT_DB_UNAVAILABLE
-        try:
-            return anyio.run(_serve, db.app.text, sync_pool, pool_settings, settings)
-        except KeyboardInterrupt:
-            # Ctrl-C. uvicorn stops gracefully and then hands the signal on, which ends the event loop's run with
-            # KeyboardInterrupt once _serve has closed the store's pool: the server stopped as asked.
-            return EXIT_STOPPED
-    finally:
-        sync_pool.close()
+        return anyio.run(_serve, db.app.text, pool_settings, settings)
+    except KeyboardInterrupt:
+        # Ctrl-C. uvicorn stops gracefully and then hands the signal on, which ends the event loop's run with
+        # KeyboardInterrupt once _serve has closed the store's pool: the server stopped as asked.
+        return EXIT_STOPPED
 
 
-async def _serve(url: str, sync_pool: SyncPool, pool_settings: PoolSettings, settings: ServerSettings) -> int:
+async def _serve(url: str, pool_settings: PoolSettings, settings: ServerSettings) -> int:
     """Open the store's pool on this event loop and serve on it until the server stops."""
     try:
         pool = await open_pool(url, pool_settings)
     except DbConnectError as e:
         print(f"dure-serve: {e}", file=sys.stderr)
-        return EXIT_DB_UNAVAILABLE
+        return _db_exit_status(e)
     try:
         # One process. The LLM adapter keeps the cost budget and the per-key concurrency slots in process memory,
         # so a second worker would double the budget cap and the per-key call limit, and each process would open
@@ -170,14 +167,14 @@ async def _serve(url: str, sync_pool: SyncPool, pool_settings: PoolSettings, set
         # The proxy keeps the access log; uvicorn's would show query strings. No proxy headers are trusted:
         # identity comes from the token, and the proxy sends none.
         config = uvicorn.Config(
-            build_app(pool, sync_pool, pool_settings, settings),
+            build_app(pool, pool_settings, settings),
             host=settings.host,
             port=settings.port,
             access_log=False,
             proxy_headers=False,
             server_header=False,
             # Server.serve never reads workers, but without it uvicorn.Config parses WEB_CONCURRENCY, which some
-            # platforms set, with int(): an empty or non-numeric value would stop the server after its pools opened.
+            # platforms set, with int(): an empty or non-numeric value would stop the server after its pool opened.
             workers=1,
         )
         await uvicorn.Server(config).serve()
@@ -202,10 +199,10 @@ async def _close_out_of_reach_of_ctrl_c(pool: AsyncPool) -> None:
         raise interrupted
 
 
-def build_app(pool: AsyncPool, sync_pool: SyncPool, pool_settings: PoolSettings, settings: ServerSettings) -> FastAPI:
-    """The app on the Postgres store and audit log, on pool, and the token store, on sync_pool."""
+def build_app(pool: AsyncPool, pool_settings: PoolSettings, settings: ServerSettings) -> FastAPI:
+    """The app on the Postgres store, the token lookup and the entry audit, all on pool."""
     # The store reports each committed write to the entry, which then does not invite the caller to resend.
     store = PgStore(
         pool, transaction_timeout_s=pool_settings.transaction_timeout_s, write_committed=note_write_committed
     )
-    return create_app(TokenVerifier(PgTokenStore(sync_pool)), DureMCPServer(PgEntryAudit(store)), settings)
+    return create_app(TokenVerifier(pg_token_lookup(pool)), DureMCPServer(pg_entry_audit(store, pool_settings)), settings)
