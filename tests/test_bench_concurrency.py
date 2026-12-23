@@ -48,10 +48,13 @@ from scripts.bench_concurrency.report import (
     RunData,
     RunMetrics,
     Verdict,
+    broken_limits,
     call_events,
     call_row,
     cap_pairs,
     judge,
+    render,
+    repeats_that_broke_a_limit,
     run_metrics,
     stage_passes,
     work_after_504,
@@ -395,6 +398,15 @@ def test_the_model_call_split_leaves_out_refusals_and_reads_are_reported_on_thei
     assert m.refusal_p95_s == pytest.approx(0.0039, abs=1e-4)
 
 
+def test_throughput_counts_only_the_calls_the_model_answered() -> None:
+    """A call refused unsent for too little time, or a model failure, is an answer but not a model call answered."""
+    answered = call_row(_request("c1-0", "call", (0.0, 1.0), "ok"), NO_EVENTS, 0.0)
+    no_time = replace(answered, request_id="c1-1", llm="no_time")
+    failed = replace(answered, request_id="c1-2", llm="llm_error")
+    m = run_metrics(RunData([answered, no_time, failed], {}, [], [], [], [], (0.0, 10.0), math.nan, [], []))
+    assert (m.throughput, m.ok) == (0.1, 3)
+
+
 # ---- judging
 
 
@@ -510,6 +522,18 @@ def test_a_run_whose_process_failed_is_set_aside_and_run_again(tmp_path: Path, m
     assert out.with_name("r1.failed-1").is_dir()
 
 
+def test_a_failure_after_an_earlier_invocation_set_one_aside_takes_the_next_free_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run twice on a bench dir that fails every time: the second invocation must not rename onto r1.failed-1."""
+    _ = scripted_drives(monkeypatch, *[(1, 0, 0)] * 6)
+    for _invocation in range(2):
+        with pytest.raises(RuntimeError, match="no complete attempt"):
+            _ = run_one(RunSpec(tmp_path, LONG, 1, Window(), 0.0))
+    names = sorted(d.name for d in (tmp_path / "runs" / LONG.name).iterdir())
+    assert names == [f"r1.failed-{k}" for k in range(1, 7)]
+
+
 def test_a_run_that_never_completes_is_reported_not_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _ = scripted_drives(monkeypatch, (0, 1, 0), (0, 0, 2), (1, 0, 0))
     with pytest.raises(RuntimeError, match="no complete attempt"):
@@ -534,6 +558,17 @@ def test_a_recorded_run_made_with_the_same_settings_is_kept(tmp_path: Path, monk
     driven = scripted_drives(monkeypatch, (0, 0, 0))
     first = run_one(RunSpec(tmp_path, LONG, 1, Window(), 0.0))
     assert (run_one(RunSpec(tmp_path, LONG, 1, Window(), 0.0)), len(driven)) == (first, 1)
+
+
+def test_the_repeat_that_broke_a_limit_is_named_with_the_limit() -> None:
+    """The tables show the median, which hides a failure in one repeat; the pass table names it."""
+    runs = {"r1": _metrics(), "r2": _metrics(), "r3": _metrics(http_500=40.0, peak_rss_mb=2048.0)}
+    assert repeats_that_broke_a_limit(LONG, runs) == "r3: 40 500s, 0 503s, 0 other failed answers; RSS 2048 MB"
+    assert repeats_that_broke_a_limit(LONG, {"r1": _metrics()}) == "-"
+    stuck = _metrics(http_504=30.0, work_after_504_max_s=math.inf, drain_after_load_s=math.nan)
+    assert broken_limits(TIME_LIMIT_RUN, stuck) == ["did not drain", "work inf s after a 504"]
+    report = render({LONG: runs})
+    assert "**FAIL** | r3: 40 500s" in report
 
 
 PASS = Verdict(True, True, True, True, True)
@@ -613,7 +648,9 @@ async def test_counted_slots_give_the_slot_back_when_the_call_raises(tmp_path: P
 class AnswersAt:
     """An HttpTransport stand-in that answers at once."""
 
-    async def __call__(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float, *, on_sent: object) -> HttpResponse:  # fmt: skip
+    async def __call__(
+        self, url: str, headers: Mapping[str, str], body: bytes, timeout: float, *, on_sent: object
+    ) -> HttpResponse:
         return HttpResponse(200, {}, b"{}")
 
 

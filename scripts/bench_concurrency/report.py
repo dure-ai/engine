@@ -6,16 +6,20 @@ A model call's latency (bench_call) is split into the time it waited for a CallS
 (from send to answer, as the engine sees it, summed over its attempts), and the rest: the time the stack adds. Slot
 wait is the intended back-pressure, so it is reported but not judged. The stub time as the engine sees it, less the
 stub's own time for the same call, is the engine's wait for a connection to the provider; it is reported on its own and
-left inside the stub time, so "stack adds" keeps #69's definition and its numbers compare. A read (bench_read) has no slot wait and no
-stub time, so its whole latency is the stack's; it is reported and judged on its own, to show a read does not wait
-behind the calls that hold the model slots.
+left inside the stub time, so "stack adds" keeps #69's definition and its numbers compare. Throughput counts the model
+calls the model answered: not refusals, not calls refused unsent for too little time, not model failures. A read
+(bench_read) has no slot wait and no stub time, so its whole latency is the stack's; it is reported and judged on its
+own, to show a read does not wait behind the calls that hold the model slots.
 
 A combination with more clients than the request cap is over the cap by design: its 503s are the cap at work, so they
 are reported and not judged.
 
 The tables show the median of the repeats, as #69 reports them. The latency criteria are judged on that median; the
 hard limits (no failed answer, no 504 where none is expected, memory, work after a 504, back to idle) on every repeat,
-so one bad repeat fails its combination.
+so one bad repeat fails its combination, and the pass table names the repeat and the limit it broke. In the time-limit
+run a cut call that took a model slot and never gave it back counts as still running, and a run that never came back
+to idle fails. The report reads only the runs that were recorded complete (run.json); runs.csv has every run's own
+metrics.
 
     uv run python -m scripts.bench_concurrency.report --bench-dir /tmp/bench > results.md
 """
@@ -71,8 +75,8 @@ class CallRow:
 @dataclass(frozen=True)
 class RunMetrics:
     """The latency split, the stage breakdown and the after-504 measures are over the model calls that were not
-    refused with a 503; throughput over the model calls answered ok; the read_ fields over the reads; the answer counts
-    over both."""
+    refused with a 503; throughput over the model calls the model answered (llm ok); the read_ fields over the reads;
+    the answer counts over both."""
 
     calls: float
     throughput: float
@@ -347,7 +351,7 @@ def run_metrics(data: RunData) -> RunMetrics:
 
     return RunMetrics(
         calls=len(answers),
-        throughput=sum(1 for r in rows if r.outcome == "ok") / (data.window[1] - data.window[0]),
+        throughput=sum(1 for r in rows if r.outcome == "ok" and r.llm == "ok") / (data.window[1] - data.window[0]),
         total_p50_s=_p((r.total for r in rows), 50),
         total_p95_s=_p((r.total for r in rows), 95),
         total_p99_s=_p((r.total for r in rows), 99),
@@ -436,6 +440,31 @@ def _no_failed_answer(combo: Combination, m: RunMetrics) -> bool:
     return m.http_500 == 0 and refused == 0 and m.other_errors == 0
 
 
+def broken_limits(combo: Combination, m: RunMetrics) -> list[str]:
+    """The hard limits one repeat broke, each with what broke it, so a failure the median tables hide can be named."""
+    if combo.is_time_limit_run:
+        broken = [] if not math.isnan(m.drain_after_load_s) else ["did not drain"]
+        if m.http_504 > 0 and not m.work_after_504_max_s <= BACK_TO_IDLE_LIMIT_S:
+            broken.append(f"work {fmt(m.work_after_504_max_s)} s after a 504")
+        return broken
+    broken: list[str] = []
+    if not _no_failed_answer(combo, m):
+        refused = 0 if combo.over_cap else m.http_503
+        broken.append(f"{m.http_500:.0f} 500s, {refused:.0f} 503s, {m.other_errors:.0f} other failed answers")
+    if m.http_504 > 0:
+        broken.append(f"{m.http_504:.0f} 504s")
+    if m.peak_rss_mb * 1024**2 > RSS_LIMIT_BYTES:
+        broken.append(f"RSS {m.peak_rss_mb:.0f} MB")
+    return broken
+
+
+def repeats_that_broke_a_limit(combo: Combination, runs: Mapping[str, RunMetrics]) -> str:
+    """Which repeats broke a hard limit and how, such as "r3: 40 500s, 0 503s, 0 other failed answers"; "-" when
+    none."""
+    failures = [f"{name}: {'; '.join(broken)}" for name, m in runs.items() if (broken := broken_limits(combo, m))]
+    return " / ".join(failures) or "-"
+
+
 def _back_to_idle(m: RunMetrics) -> bool:
     """The run drained (a run that never came back to idle has no drain time), and no call's work went on more than
     BACK_TO_IDLE_LIMIT_S after its 504."""
@@ -451,16 +480,21 @@ def stage_passes(stage: Stage, verdicts: Mapping[Combination, Verdict]) -> bool 
     return all(verdicts[c].passed for c in combos)
 
 
-def load(bench_dir: Path) -> dict[Combination, list[RunMetrics]]:
-    """Every completed run's metrics; also writes each run's joined per-call rows to its calls.csv."""
-    found: dict[Combination, list[RunMetrics]] = {}
+# Each combination's completed runs, by their directory name (r1, r2, ...).
+type Found = Mapping[Combination, Mapping[str, RunMetrics]]
+
+
+def load(bench_dir: Path) -> dict[Combination, dict[str, RunMetrics]]:
+    """Every completed run's metrics, by combination and run name; also writes each run's joined per-call rows to its
+    calls.csv."""
+    found: dict[Combination, dict[str, RunMetrics]] = {}
     for combos in MATRIX.values():
         for combo in combos:
             runs = [r for r in sorted((bench_dir / "runs" / combo.name).glob("r[0-9]")) if (r / "run.json").exists()]
             for run in runs:
                 data = load_run(run)
                 write_call_rows(data.rows, run / "calls.csv")
-                found.setdefault(combo, []).append(run_metrics(data))
+                found.setdefault(combo, {})[run.name] = run_metrics(data)
     return found
 
 
@@ -476,9 +510,9 @@ def table(header: Sequence[str], rows: Iterable[Sequence[str]]) -> list[str]:
     return ["| " + " | ".join(header) + " |", "|" + "---|" * len(header), *("| " + " | ".join(r) + " |" for r in rows)]
 
 
-def render(found: Mapping[Combination, list[RunMetrics]], note: str = "") -> str:
-    medians = {combo: median_metrics(runs) for combo, runs in found.items()}
-    verdicts = {combo: judge(combo, runs) for combo, runs in found.items()}
+def render(found: Found, note: str = "") -> str:
+    medians = {combo: median_metrics(list(runs.values())) for combo, runs in found.items()}
+    verdicts = {combo: judge(combo, list(runs.values())) for combo, runs in found.items()}
     lines = ["## Model calls: latency split (median of repeats, seconds; calls/s counts model calls answered ok)", ""]
     lines += table(
         ["combination", "runs", "calls/s", "total p50", "p95", "p99", "stack adds p50", "p95", "p99",
@@ -545,9 +579,9 @@ def render(found: Mapping[Combination, list[RunMetrics]], note: str = "") -> str
     lines += ["", "## Pass criteria (latency on the median; the other limits on every repeat)", ""]
     lines += table(
         ["combination", "stack adds p95 <= 1 s", "read p95 <= 1 s", "no 500/503/other", "no 504", "RSS <= 1 GB",
-         "work ends <= 10 s after its 504, drained", "result"],
+         "work ends <= 10 s after its 504, drained", "result", "repeats that broke a limit (see runs.csv)"],
         ([c.name, mark(v.stack_ok), mark(v.read_ok), mark(v.errors_ok), mark(v.no_504_ok), mark(v.rss_ok),
-          mark(v.back_to_idle_ok), f"**{mark(v.passed)}**"]
+          mark(v.back_to_idle_ok), f"**{mark(v.passed)}**", repeats_that_broke_a_limit(c, found[c])]
          for c, v in verdicts.items()),
     )  # fmt: skip
     lines += ["", "## Stages", ""]
@@ -595,19 +629,20 @@ def stage_text(result: bool | None) -> str:
     return "incomplete" if result is None else mark(result)
 
 
-def write_runs_csv(found: Mapping[Combination, list[RunMetrics]], path: Path) -> None:
+def write_runs_csv(found: Found, path: Path) -> None:
+    """One row per run, named as its directory (r1, r2, ...), with every metric before the median."""
     with path.open("w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
         writer.writerow(["combination", "run", *(f.name for f in fields(RunMetrics))])
         for combo, runs in found.items():
-            for index, m in enumerate(runs, 1):
-                writer.writerow([combo.name, index, *astuple(m)])
+            for name, m in runs.items():
+                writer.writerow([combo.name, name, *astuple(m)])
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="bench-report", description=__doc__)
     parser.add_argument("--bench-dir", type=Path, required=True)
-    parser.add_argument("--note", default="", help="a line added under the decision, such as the repeats run")
+    parser.add_argument("--note", default="", help="a line added under the stages, such as the repeats run")
     args = parser.parse_args(argv)
     found = load(args.bench_dir)
     write_runs_csv(found, args.bench_dir / "runs.csv")

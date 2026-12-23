@@ -1,8 +1,11 @@
 """Runs combinations: for each one, starts the stub and the bench server, runs the load generator through warm-up
 and the measured window, waits until the server's work has drained, stops both and records the run.
 
-A run whose run.json exists is skipped, so an interrupted matrix continues where it stopped. A run during which the
-machine slept is set aside and run again.
+A run is recorded (run.json) only when it is complete: the load generator, the server and the stub all exited 0, and
+the machine did not sleep. An attempt that is not complete is set aside as r<n>.failed-<k> or r<n>.slept-<k> (the
+first free k) and run again. A recorded run is not run again, so an interrupted matrix continues where it stopped,
+but only when it was made with the window and 429 rate asked for now: otherwise the runner stops with a RuntimeError,
+so run smoke tests with a shorter window in another bench dir.
 
     caffeinate -dims uv run python -m scripts.bench_concurrency.run matrix --bench-dir /tmp/bench --repeats 3
     uv run python -m scripts.bench_concurrency.run one --bench-dir /tmp/bench --combo stage1-short-k8-p10-c20-cap128
@@ -128,7 +131,7 @@ def run_one(spec: RunSpec) -> Path:
     already recorded is kept only when it was made with the window and 429 rate asked for now; otherwise this refuses,
     so a short smoke run cannot stand in for a measured one."""
     out = spec.out
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    for _ in range(MAX_ATTEMPTS):
         if (out / "run.json").exists():
             _check_recorded(spec)
             return out
@@ -137,8 +140,16 @@ def run_one(spec: RunSpec) -> Path:
             return out
         kind, reason = problem
         print(f"{spec.combo.name} r{spec.repeat}: {reason}; running it again", flush=True)
-        _ = out.rename(out.with_name(f"{out.name}.{kind}-{attempt}"))
+        _ = out.rename(set_aside_name(out, kind))
     raise RuntimeError(f"{spec.combo.name} r{spec.repeat}: no complete attempt in {MAX_ATTEMPTS}")
+
+
+def set_aside_name(out: Path, kind: str) -> Path:
+    """The first free r<n>.<kind>-<k> beside out: attempts set aside by an earlier invocation keep their names."""
+    k = 1
+    while (candidate := out.with_name(f"{out.name}.{kind}-{k}")).exists():
+        k += 1
+    return candidate
 
 
 def _check_recorded(spec: RunSpec) -> None:
@@ -248,9 +259,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--stage2-repeats", type=int, help="matrix: repeats for stage 2; default: --repeats")
-    parser.add_argument("--warmup", type=float, default=Window.warmup_s)
-    parser.add_argument("--measure", type=float, default=Window.measure_s)
-    parser.add_argument("--rate-429", type=float, default=0.0)
+    same = "; a recorded run made with another value is refused, so use another bench dir for smoke runs"
+    parser.add_argument("--warmup", type=float, default=Window.warmup_s, help="seconds discarded" + same)
+    parser.add_argument("--measure", type=float, default=Window.measure_s, help="seconds measured" + same)
+    parser.add_argument("--rate-429", type=float, default=0.0, help="share of stub answers that are 429" + same)
     args = parser.parse_args(argv)
     window = Window(args.warmup, args.measure)
     if args.command == "one":
