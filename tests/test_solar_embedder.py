@@ -448,7 +448,7 @@ def test_an_answer_from_another_model_is_recorded_under_that_model_and_warned_on
     assert [r.model for r in rows] == [other] * 2
     assert meta.model == other
     assert [r.getMessage() for r in caplog.records if other in r.getMessage()] == [
-        f"Embedder answered with model {other}, not the pinned {PASSAGE}"
+        f"Embedder answered with model {other!r}, not the pinned {PASSAGE!r}"
     ]
 
 

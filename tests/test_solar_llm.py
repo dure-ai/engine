@@ -407,8 +407,19 @@ def test_a_returned_model_id_other_than_the_pinned_one_is_logged_once(caplog: py
         llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
         llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     assert [r.getMessage() for r in caplog.records].count(
-        "LLM answered with model solar-mini-4-5-999999, not the pinned solar-mini-4-5-261203"
+        "LLM answered with model 'solar-mini-4-5-999999', not the pinned 'solar-mini-4-5-261203'"
     ) == 1
+
+
+def test_a_returned_model_id_with_a_newline_stays_on_one_log_line(caplog: pytest.LogCaptureFixture):
+    forged = "solar-mini-4-5-999999\nERROR forged line"
+    with caplog.at_level(logging.WARNING):
+        ModelIdWarnings("solar-mini-4-5-261203").note(forged)
+    [record] = caplog.records
+    assert "\n" not in record.getMessage()
+    assert record.getMessage() == (
+        "LLM answered with model 'solar-mini-4-5-999999\\nERROR forged line', not the pinned 'solar-mini-4-5-261203'"
+    )
 
 
 @pytest.mark.parametrize("model", [None, "", 5], ids=["missing", "empty", "not-a-string"])
@@ -424,8 +435,8 @@ def test_model_id_warnings_log_each_unexpected_id_once(caplog: pytest.LogCapture
         for model_id in ["solar-mini-4-5-999999", "solar-mini-4-5-888888", "solar-mini-4-5-999999"]:
             warnings.note(model_id)
     assert [r.getMessage() for r in caplog.records] == [
-        "LLM answered with model solar-mini-4-5-999999, not the pinned solar-mini-4-5-261203",
-        "LLM answered with model solar-mini-4-5-888888, not the pinned solar-mini-4-5-261203",
+        "LLM answered with model 'solar-mini-4-5-999999', not the pinned 'solar-mini-4-5-261203'",
+        "LLM answered with model 'solar-mini-4-5-888888', not the pinned 'solar-mini-4-5-261203'",
     ]
 
 

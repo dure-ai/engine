@@ -22,4 +22,5 @@ class ModelIdWarnings:
             first = model_id not in self._seen
             self._seen.add(model_id)
         if first:
-            log.warning("%s answered with model %s, not the pinned %s", self._client, model_id, self._pinned)
+            # %r: the model id is the provider's string, so a newline in it must not start a second log line.
+            log.warning("%s answered with model %r, not the pinned %r", self._client, model_id, self._pinned)

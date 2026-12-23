@@ -138,7 +138,8 @@ def _record_may_be_gone(error: psycopg.Error, row: LedgerRow) -> bool:
 def _log_without_record(row: LedgerRow, error: psycopg.Error) -> None:
     # The cost is kept; the link to the record is not, so say which call lost it. Never the HMAC.
     logger.warning(
-        "ledger row written without its record: record_id=%s model=%s purpose=%s (%s, sqlstate %s)",
+        # %r for the model: it is the provider's string, so a newline in it must not start a second log line.
+        "ledger row written without its record: record_id=%s model=%r purpose=%s (%s, sqlstate %s)",
         row.record_id,
         row.model,
         row.purpose,

@@ -210,10 +210,25 @@ async def test_a_row_whose_record_is_gone_is_kept_without_it(
     assert row["input_tokens"] == 1000
     [record] = caplog.records
     assert record.getMessage() == (
-        f"ledger row written without its record: record_id={record_id} model=solar-mini-4-5-261203 purpose=judge"
+        f"ledger row written without its record: record_id={record_id} model='solar-mini-4-5-261203' purpose=judge"
         " (ForeignKeyViolation, sqlstate 23503)"
     )
     assert HMAC_START not in record.getMessage()
+
+
+async def test_a_model_id_with_a_newline_stays_on_one_log_line(
+    pool: AsyncPool, fresh_db: DbUnderTest, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The model id is the provider's string; written as it is, a newline in it would start a forged log line."""
+    caplog.set_level(logging.WARNING, logger="dure_mem.infra.postgres.usage_ledger")
+    record_id = raw_record(fresh_db)
+    delete_record(fresh_db, record_id)
+
+    await pg_ledger_sink(pool, TEST_SETTINGS)(replace(ROW, record_id=record_id, model="solar\nERROR forged line"))
+
+    [record] = caplog.records
+    assert "\n" not in record.getMessage()
+    assert "model='solar\\nERROR forged line'" in record.getMessage()
 
 
 async def test_a_row_with_no_record_that_waits_out_lock_timeout_is_not_inserted_again(
