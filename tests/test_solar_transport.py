@@ -230,6 +230,13 @@ async def test_a_redirect_is_returned_and_not_followed(no_proxy_settings: pytest
 # How many connections the client holds
 
 
+class _WideBacklogServer(http.server.ThreadingHTTPServer):
+    """ThreadingHTTPServer listens with a backlog of 5. Over a hundred connects at once overflow it, and Linux resets
+    the ones it drops, so the test would fail for the server's sake, not the client's."""
+
+    request_queue_size = 512
+
+
 class HoldingServer:
     """A local HTTP/1.1 server that holds every request until release is set, and counts the requests it holds at once
     and the connections it accepted."""
@@ -267,7 +274,7 @@ class HoldingServer:
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Holding)
+        self.server = _WideBacklogServer(("127.0.0.1", 0), Holding)
         self.server.daemon_threads = True
 
     @property
