@@ -30,6 +30,11 @@ def test_texts_without_the_secret_pass() -> None:
     assert_hidden("cannot connect to dure_app@db.internal:5432/dure", "")
 
 
+def test_a_check_of_no_texts_fails_instead_of_passing_unseen() -> None:
+    with pytest.raises(AssertionError):
+        assert_hidden()
+
+
 def test_a_text_that_holds_the_secret_fails() -> None:
     with pytest.raises(AssertionError):
         assert_hidden("clean", f"password={SECRET}")

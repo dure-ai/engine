@@ -24,24 +24,22 @@ from dure_mem.adapters.mcp.time_limit import RequestTimeLimitMiddleware
 from dure_mem.config import ServerSettings
 from dure_mem.ports.tokens import TokenMatch
 from tests.auth_world import MemoryAudit, World
-from tests.blocking import Blocker
+from tests.blocking import WAIT_S, Blocker
 from tests.mcp_http_client import BASE_URL, HEADERS, apost, rpc
 
 pytestmark = pytest.mark.anyio
 
-# Long enough that a request which should be held is still held when the test looks; short enough to fail fast.
-WAIT_S = 5.0
 # The time limit of the cases that need one to fire; the others keep the default, so a loaded machine cannot cut them.
 SHORT_LIMIT_S = 0.3
 BODY_LIMIT = 4096
 
 
 class Hold:
-    """The hold tool waits at blocker; entered counts the calls that reached the tool."""
+    """The hold tool waits at blocker; calls counts the calls that reached the tool."""
 
     def __init__(self) -> None:
         self.blocker: Blocker = Blocker()
-        self.entered: int = 0
+        self.calls: int = 0
 
 
 class CountingLookup:
@@ -61,7 +59,7 @@ def cap_mcp(hold: Hold) -> DureMCPServer:
 
     @mcp.tool(name="hold")
     async def hold_tool(ctx: Context) -> dict[str, str]:
-        hold.entered += 1
+        hold.calls += 1
         await hold.blocker.hold()
         return {}
 
@@ -112,9 +110,9 @@ async def call(client: AsyncClient, token: str, name: str, **headers: str) -> Re
     return await apost(client, rpc("tools/call", {"name": name, "arguments": {}}), token, **headers)
 
 
-async def entered(hold: Hold, count: int) -> None:
+async def reached(hold: Hold, count: int) -> None:
     with anyio.fail_after(WAIT_S):
-        while hold.entered < count:
+        while hold.calls < count:
             await anyio.sleep(0.01)
 
 
@@ -124,7 +122,7 @@ async def holding(client: AsyncClient, token: str, hold: Hold, places: int) -> A
     their responses are in the list."""
     responses: list[Response] = []
     hold.blocker = Blocker()
-    target = hold.entered + places
+    target = hold.calls + places
 
     async def one() -> None:
         responses.append(await call(client, token, "hold"))
@@ -132,7 +130,7 @@ async def holding(client: AsyncClient, token: str, hold: Hold, places: int) -> A
     async with anyio.create_task_group() as tg:
         for _ in range(places):
             tg.start_soon(one)
-        await entered(hold, target)
+        await reached(hold, target)
         try:
             yield responses
         finally:
@@ -170,7 +168,7 @@ async def test_a_request_over_the_cap_looks_up_no_token_and_runs_no_tool(world: 
     async with capped(world, hold, cap=1, lookup=lookup) as client, holding(client, token, hold, places=1):
         lookups_before = lookup.calls
         response = await call(client, token, "hold")
-        assert (response.status_code, lookup.calls, hold.entered) == (503, lookups_before, 1)
+        assert (response.status_code, lookup.calls, hold.calls) == (503, lookups_before, 1)
 
 
 class Arrivals:
@@ -420,7 +418,7 @@ async def ends_cancelled(client: AsyncClient, token: str, hold: Hold) -> int:
     """The request's task is cancelled while it is in the tool, which unwinds a cancel through the cap."""
     async with anyio.create_task_group() as tg:
         tg.start_soon(call, client, token, "hold")
-        await entered(hold, 1)
+        await reached(hold, 1)
         tg.cancel_scope.cancel()
     return 0
 
@@ -475,7 +473,7 @@ async def test_of_two_requests_sent_together_at_a_cap_of_one_one_is_served_and_t
                 while len(statuses) < 1:
                     await anyio.sleep(0.01)
             hold.blocker.release()
-    assert (sorted(statuses), hold.entered) == ([200, 503], 1)
+    assert (sorted(statuses), hold.calls) == ([200, 503], 1)
 
 
 def test_the_middleware_order_is_the_cap_the_time_limit_then_the_bearer_check(world: World) -> None:

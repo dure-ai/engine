@@ -477,11 +477,15 @@ async def test_a_slow_audit_write_does_not_hold_up_other_requests(world: World) 
 
         async def call_refused() -> None:
             body = rpc("tools/call", {"name": "memory_policy", "arguments": {}}, 3)
-            refused.append(json_object((await apost(client, body, token)).json()["result"]))
+            response = await apost(client, body, token)
+            assert response.status_code == 200
+            refused.append(json_object(response.json()["result"]))
 
         tg.start_soon(call_refused)
         await audit.blocker.entered()
         await assert_healthz_answers(client)
+        await anyio.wait_all_tasks_blocked()
+        assert refused == []  # the call is still held in the audit write
         audit.blocker.release()
     assert [envelope(result)["error_code"] for result in refused] == ["INSUFFICIENT_SCOPE"]
     assert [row.result for row in audit.rows] == ["rejected_scope"]

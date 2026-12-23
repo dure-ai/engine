@@ -337,6 +337,8 @@ async def test_a_slow_token_store_does_not_hold_up_other_requests(world: World):
         tg.start_soon(call_slow)
         await store.blocker.entered()
         await assert_healthz_answers(client)
+        await anyio.wait_all_tasks_blocked()
+        assert slow == []  # the call is still held in the lookup
         store.blocker.release()
     assert slow == [401]
 

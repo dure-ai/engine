@@ -96,7 +96,7 @@ async def test_the_healthz_check_fails_for_another_status() -> None:
             await assert_healthz_answers(client)
 
 
-async def test_the_healthz_check_fails_when_the_answer_takes_over_a_second() -> None:
-    async with serving(app_whose_healthz(200, takes_s=1.5)) as client:
+async def test_the_healthz_check_fails_when_the_answer_takes_longer_than_allowed() -> None:
+    async with serving(app_whose_healthz(200, takes_s=0.5)) as client:
         with pytest.raises(TimeoutError):
-            await assert_healthz_answers(client)
+            await assert_healthz_answers(client, within_s=0.05)

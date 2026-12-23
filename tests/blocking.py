@@ -42,8 +42,8 @@ class Blocker:
         return self._released.is_set()
 
 
-async def assert_healthz_answers(client: AsyncClient) -> None:
-    """/healthz answers 200 within HEALTHZ_WITHIN_S, so the request a test is holding does not hold up the others."""
-    with anyio.fail_after(HEALTHZ_WITHIN_S):
+async def assert_healthz_answers(client: AsyncClient, *, within_s: float = HEALTHZ_WITHIN_S) -> None:
+    """/healthz answers 200 within within_s, so the request a test is holding does not hold up the others."""
+    with anyio.fail_after(within_s):
         response = await client.get("/healthz")
     assert response.status_code == 200
