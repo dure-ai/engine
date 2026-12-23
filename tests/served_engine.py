@@ -105,10 +105,10 @@ def issued_tokens(
 async def served_engine(db: DbUnderTest, settings: ServerSettings, stub: SolarStub) -> AsyncGenerator[AsyncClient]:
     """server.build_app on db, with memory_record on the Solar client pointed at stub, served on a real socket; yields
     a client for it by IP."""
-    transport = HttpTransport()
-    try:
-        async with served(stub.app()) as stub_port, open_store(db.app_url) as (_, pool):
-            llm_settings = LlmSettings(API_KEY, budget_usd=None, base_url=f"http://127.0.0.1:{stub_port}/v1")
+    async with served(stub.app()) as stub_port, open_store(db.app_url) as (_, pool):
+        llm_settings = LlmSettings(API_KEY, budget_usd=None, base_url=f"http://127.0.0.1:{stub_port}/v1")
+        transport = HttpTransport.from_settings(llm_settings)
+        try:
             ledger = pg_ledger_sink(pool, TEST_SETTINGS)
             calls = PaidCalls.from_settings(llm_settings, ledger=ledger, transport=transport)
             llm = SolarLlm(llm_settings, calls=calls, prompt_hmac=hmac_sha256(b"prompt-key"))
@@ -119,8 +119,8 @@ async def served_engine(db: DbUnderTest, settings: ServerSettings, stub: SolarSt
             app = build_app(pool, TEST_SETTINGS, settings, register_record_tool)
             async with served(app) as port, AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
                 yield client
-    finally:
-        await transport.aclose()
+        finally:
+            await transport.aclose()
 
 
 async def record(client: AsyncClient, token: str) -> Response:
