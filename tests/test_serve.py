@@ -218,23 +218,23 @@ def test_serve_warns_at_startup_of_a_request_time_limit_that_leaves_a_chat_call_
     env.setenv("DURE_DB_URL", "postgresql://dure_app@127.0.0.1:1/dure?connect_timeout=1")
     env.setenv("DURE_REQUEST_TIME_LIMIT_S", "4")
     with caplog.at_level(logging.WARNING, logger="dure_mem.adapters.mcp.server"):
-        assert server.main([]) == 3
+        assert server.main([]) == 5
     (warning,) = [r.getMessage() for r in caplog.records if r.name == "dure_mem.adapters.mcp.server"]
     assert warning.startswith("DURE_REQUEST_TIME_LIMIT_S=4.0 is not above the 5.0 s a chat call needs")
 
 
-def test_serve_stops_with_exit_3_when_the_database_cannot_be_reached(
+def test_serve_stops_with_exit_5_when_the_database_cannot_be_reached(
     env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
 ) -> None:
     env.setenv("DURE_DB_URL", "postgresql://dure_app:s3cret-pw@127.0.0.1:1/dure?connect_timeout=1")
-    assert server.main([]) == 3
+    assert server.main([]) == 5
     err = capsys.readouterr().err
     assert "cannot connect" in err
     assert "s3cret-pw" not in err
     assert fake_uvicorn.configs == []
 
 
-def test_serve_stops_with_exit_3_when_the_role_check_cannot_run(
+def test_serve_stops_with_exit_5_when_the_role_check_cannot_run(
     fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
 ) -> None:
     failure = psycopg.OperationalError("server closed the connection: host secret-detail")
@@ -244,7 +244,7 @@ def test_serve_stops_with_exit_3_when_the_role_check_cannot_run(
 
     env.setenv("DURE_DB_URL", fresh_db.app_url)
     env.setattr(role_check, "verify_db_role", fail)
-    assert server.main([]) == 3
+    assert server.main([]) == 5
     err = capsys.readouterr().err
     assert "cannot check the database role on dure_app@" in err
     assert "(OperationalError, sqlstate None)" in err
@@ -279,31 +279,22 @@ def test_serve_stops_with_exit_2_on_a_role_that_is_not_dure_app(
     assert fake_uvicorn.configs == []
 
 
-def test_serve_help_lists_each_exit_status(capsys: pytest.CaptureFixture[str]) -> None:
-    with pytest.raises(SystemExit):
-        _ = server.main(["--help"])
-    out = capsys.readouterr().out
-    assert "  0  stopped" in out
-    assert "  2  usage error, a missing or invalid setting, a role that is not dure_app, or a role check" in out
-    assert "  3  the database could not be reached, or the role check could not run" in out
-
-
 def test_serve_has_no_option_to_start_more_processes(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         _ = server.main(["--workers", "2"])
     assert "unrecognized arguments: --workers 2" in capsys.readouterr().err
 
 
-def test_serve_stops_with_exit_3_when_the_store_pool_cannot_open(
+def test_serve_stops_with_exit_5_when_the_store_pool_cannot_open(
     fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # The role check passes on its own connection; the store's pool, opened on the serving loop, does not.
     async def unreachable(url: str, settings: PoolSettings, *, open_wait_s: float | None = None) -> object:
-        raise DbConnectError("cannot connect to dure_app@db.example: no connection within 5.0 s")
+        raise DbConnectError("cannot connect to dure_app@db.example: no connection within 5.0 s", retryable=True)
 
     env.setenv("DURE_DB_URL", fresh_db.app_url)
     env.setattr(server, "open_pool", unreachable)
-    assert server.main([]) == 3
+    assert server.main([]) == 5
     assert "cannot connect to dure_app@db.example" in capsys.readouterr().err
     assert fake_uvicorn.configs == []
 

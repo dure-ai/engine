@@ -41,14 +41,26 @@ class NotMigrationRoleError(Exception):
     """The connection's database role is not the migration role, so no operator command may run on it."""
 
 
+class OperatorDatabaseError(Exception):
+    """A database failure no operator command expects. The message holds the SQLSTATE and the server's primary
+    message, which usually names the failed constraint or object, so the operator can act on it. That message is the
+    server's own text and is not filtered. The driver's full text is left out, because its DETAIL and CONTEXT lines
+    can quote row values, and so is the driver exception."""
+
+    def __init__(self, sqlstate: str | None, reason: str) -> None:
+        super().__init__(f"unexpected database error ({sqlstate or 'no sqlstate'}): {reason}")
+        self.sqlstate: str | None = sqlstate
+
+
 # How long a command waits for any lock it needs (the org's lock, or a row another session is writing) before
 # it gives up. Operator commands take milliseconds, so a longer hold is a stuck command or an open session, and
 # waiting on would only hang.
 LOCK_WAIT = timedelta(seconds=10)
 
 
-class OrgBusyError(Exception):
-    """Another session held a lock the command needs for longer than LOCK_WAIT. Nothing was written."""
+class OrgBusyError(OperatorError):
+    """Another session held a lock the command needs for longer than LOCK_WAIT. Nothing was written, as for any
+    OperatorError; unlike the others, the same command may simply be run again."""
 
     def __init__(self, org_id: str, waited: timedelta) -> None:
         super().__init__(
@@ -307,9 +319,12 @@ class OrgOperator:
 
     @contextmanager
     def _locked(self) -> Generator[None]:
-        self._check_connection()
+        """One command: the connection check, then the command's block in one transaction under the org's lock.
+        Every driver error of the command leaves as one of the operator's own errors, from the check, the block or
+        the commit alike. They are caught outside the transaction, so it has been rolled back by then."""
         wait = LOCK_WAIT
         try:
+            self._check_connection()
             with self.conn.transaction():
                 # READ COMMITTED whatever the connection's or server's default: each statement after the lock must
                 # see what the previous holder committed. Under REPEATABLE READ the snapshot is taken by the lock
@@ -319,9 +334,12 @@ class OrgOperator:
                 self._lock_org()
                 yield
         except psycopg.errors.LockNotAvailable:
-            # Any lock wait in the command, the org lock or a row lock after it. Caught outside the transaction,
-            # so the transaction has been rolled back by the time the caller sees this.
+            # Any lock wait in the command, the org lock or a row lock after it.
             raise OrgBusyError(self.org_id, wait) from None
+        except psycopg.errors.InsufficientPrivilege:
+            raise NotMigrationRoleError("the connection's role lacks a privilege the command needs") from None
+        except psycopg.Error as e:
+            raise OperatorDatabaseError(e.sqlstate, e.diag.message_primary or type(e).__name__) from None
 
     def _check_connection(self) -> None:
         # Checked per command rather than once when the operator is built, because a caller can open a

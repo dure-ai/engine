@@ -8,8 +8,17 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import assert_never
 
-import psycopg
-
+from dure_mem.adapters.exit_status import (
+    BUSY,
+    DATABASE,
+    DB_UNAVAILABLE,
+    OK,
+    REFUSED,
+    SETUP,
+    ExitStatus,
+    db_connect_status,
+    help_text,
+)
 from dure_mem.config import MIGRATOR_URL_ENV, OperatorSettings
 from dure_mem.domain.principals import (
     MEMBER_SEPARATOR,
@@ -35,18 +44,14 @@ from dure_mem.errors import DbConnectError
 from dure_mem.infra.postgres import operator_registry
 from dure_mem.infra.postgres.connection import connect
 
-EXIT_REFUSED = 1
-EXIT_SETUP = 2  # also argparse's own status for a usage error
-EXIT_DATABASE = 3
-EXIT_BUSY = 4
-
-_EXIT_STATUS = f"""exit status:
-  0  done
-  {EXIT_REFUSED}  request refused; nothing was written
-  {EXIT_SETUP}  usage error, {MIGRATOR_URL_ENV} not set, a failed connection, or a role that is not the migration role
-  {EXIT_DATABASE}  unexpected database error
-  {EXIT_BUSY}  another session held a lock the command needs for too long; nothing was written, run it again
-"""
+# The status of each error a command can end with, first match first. OrgBusyError is an OperatorError, so its row
+# comes before the row of the other refusals.
+_STATUS_OF: tuple[tuple[tuple[type[Exception], ...], ExitStatus], ...] = (
+    ((operator_registry.OrgBusyError,), BUSY),
+    ((OperatorError, ScopeError), REFUSED),
+    ((operator_registry.OperatorDatabaseError,), DATABASE),
+)
+_COMMAND_ERRORS: tuple[type[Exception], ...] = tuple(error for errors, _ in _STATUS_OF for error in errors)
 
 
 @dataclass(frozen=True)
@@ -303,7 +308,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dure",
         description="dure operator commands",
-        epilog=_EXIT_STATUS,
+        epilog=help_text((OK, REFUSED, SETUP, DATABASE, BUSY, DB_UNAVAILABLE)),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         suggest_on_error=True,
     )
@@ -328,38 +333,31 @@ def parse_command(argv: Sequence[str] | None) -> Command:
         parser.error(str(e))
 
 
-# One return per exit code the operator can act on (EXIT_*), each after its own message.
-def main(argv: Sequence[str] | None = None) -> int:  # noqa: PLR0911
+def _stop(status: ExitStatus, message: object) -> int:
+    print(f"dure: {message}", file=sys.stderr)
+    return status.code
+
+
+def _command_error_status(error: Exception) -> ExitStatus:
+    return next(status for errors, status in _STATUS_OF if isinstance(error, errors))
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     command = parse_command(argv)
     try:
         settings = OperatorSettings.from_env()
     except ValueError as e:
-        print(f"dure: {e}", file=sys.stderr)
-        return EXIT_SETUP
+        return _stop(SETUP, e)
     try:
         with connect(settings.migrator_url, autocommit=True) as conn:
             _run(command, operator_registry.OrgOperator(conn, command.org_id))
-    except (OperatorError, ScopeError) as e:
-        print(f"dure: {e}", file=sys.stderr)
-        return EXIT_REFUSED
     except DbConnectError as e:
-        print(f"dure: {e}", file=sys.stderr)
-        return EXIT_SETUP
-    except operator_registry.OrgBusyError as e:
-        print(f"dure: {e}", file=sys.stderr)
-        return EXIT_BUSY
-    except (operator_registry.NotMigrationRoleError, psycopg.errors.InsufficientPrivilege):
-        print(f"dure: permission denied; {MIGRATOR_URL_ENV} must be the migration role", file=sys.stderr)
-        return EXIT_SETUP
-    except psycopg.Error as e:
-        # Prints the SQLSTATE and the server's primary message, which usually names the failed constraint or
-        # object, so the operator can act on it. That message is the server's own text and is not filtered here.
-        # The driver's full text is left out, because its DETAIL and CONTEXT lines can quote row values, and so
-        # is the exception chain.
-        reason = e.diag.message_primary or type(e).__name__
-        print(f"dure: unexpected database error ({e.sqlstate or 'no sqlstate'}): {reason}", file=sys.stderr)
-        return EXIT_DATABASE
-    return 0
+        return _stop(db_connect_status(e), e)
+    except operator_registry.NotMigrationRoleError:
+        return _stop(SETUP, f"permission denied; {MIGRATOR_URL_ENV} must be the migration role")
+    except _COMMAND_ERRORS as e:
+        return _stop(_command_error_status(e), e)
+    return OK.code
 
 
 if __name__ == "__main__":
