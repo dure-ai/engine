@@ -14,7 +14,7 @@ import anyio
 import httpx2
 import pytest
 
-from dure_mem.config import CHAT_MIN_SECONDS_LEFT, LlmSettings
+from dure_mem.config import CHAT_MIN_SECONDS_LEFT, LlmSettings, UpstageEndpoint
 from dure_mem.domain.gates import quote_span
 from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import LlmUnavailableError, NoTimeForCallError
@@ -127,18 +127,24 @@ def json_schema(sent: Sent) -> JsonObject:
     return json_object(json_object(sent.body["response_format"])["json_schema"])
 
 
-def solar(r: Rig, **settings: object) -> SolarLlm:
-    """A SolarLlm on r's PaidCalls; settings are LlmSettings fields other than the key."""
-    return SolarLlm(replace(LlmSettings(API_KEY, budget_usd=None), **settings), calls=r.calls, prompt_hmac=PROMPT_HMAC)
+def solar(r: Rig, *, base_url: str = "https://api.upstage.ai/v1", **settings: object) -> SolarLlm:
+    """A SolarLlm on r's PaidCalls; settings are LlmSettings fields other than the endpoint."""
+    defaults = LlmSettings(UpstageEndpoint(API_KEY, base_url=base_url), budget_usd=None)
+    return SolarLlm(replace(defaults, **settings), calls=r.calls, prompt_hmac=PROMPT_HMAC)
 
 
 def client(
-    script: Transport, *, budget: float | None = None, now: datetime = NOW, **settings: object
+    script: Transport,
+    *,
+    budget: float | None = None,
+    now: datetime = NOW,
+    base_url: str = "https://api.upstage.ai/v1",
+    **settings: object,
 ) -> tuple[SolarLlm, Rig]:
     """A SolarLlm on script, and the rig whose ledger rows, sleeps and budget a test reads; settings are LlmSettings
-    fields other than the key and the cap."""
+    fields other than the endpoint and the cap."""
     r = rig(script, now=now, cap=budget)
-    return solar(r, **settings), r
+    return solar(r, base_url=base_url, **settings), r
 
 
 # Request shape
@@ -480,7 +486,7 @@ async def test_the_reservation_is_released_when_a_call_fails(response: HttpRespo
 async def test_a_price_table_that_does_not_cover_the_start_time_fails_at_construction():
     ended = PriceBand("ended", None, datetime(2026, 1, 1, tzinfo=UTC), 0.01, 0.04, 0.001)
     with pytest.raises(LookupError, match="no price band"):
-        SolarLlm(LlmSettings(API_KEY, budget_usd=None), calls=rig(Script(), now=NOW).calls, prompt_hmac=PROMPT_HMAC, prices=(ended,))
+        SolarLlm(LlmSettings(UpstageEndpoint(API_KEY), budget_usd=None), calls=rig(Script(), now=NOW).calls, prompt_hmac=PROMPT_HMAC, prices=(ended,))
 
 
 # 429 and retries
@@ -697,7 +703,7 @@ def with_failing_ledger(response: HttpResponse | Exception) -> tuple[SolarLlm, R
         raise ConnectionError(f"DETAIL: Failing row contains ({row.prompt_hmac!r})")
 
     r = rig(Script(response), now=NOW, ledger=failing_ledger)
-    return SolarLlm(LlmSettings("test-key", budget_usd=None), calls=r.calls, prompt_hmac=lambda b: b"keyed-hash"), r
+    return SolarLlm(LlmSettings(UpstageEndpoint("test-key"), budget_usd=None), calls=r.calls, prompt_hmac=lambda b: b"keyed-hash"), r
 
 
 async def test_a_failing_ledger_keeps_a_paid_answer_and_logs_the_row_without_the_hmac(caplog: pytest.LogCaptureFixture):
@@ -1179,7 +1185,7 @@ async def test_a_failing_prompt_hmac_fails_before_anything_is_sent():
 
     script = Script(ok(judge()))
     r = rig(script, now=NOW, cap=1.0)
-    llm = SolarLlm(LlmSettings(API_KEY, budget_usd=None), calls=r.calls, prompt_hmac=failing_hmac)
+    llm = SolarLlm(LlmSettings(UpstageEndpoint(API_KEY), budget_usd=None), calls=r.calls, prompt_hmac=failing_hmac)
     with pytest.raises(RuntimeError):
         await llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     assert script.sent == []

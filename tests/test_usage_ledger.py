@@ -15,7 +15,7 @@ import pytest
 from psycopg import sql
 from psycopg.rows import dict_row
 
-from dure_mem.config import LlmSettings, PoolSettings
+from dure_mem.config import LlmSettings, PoolSettings, UpstageEndpoint
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import LockTimeoutError, StoreError, StoreUnavailableError
@@ -500,7 +500,7 @@ async def test_a_solar_call_writes_its_row_through_the_sink(pool: AsyncPool, fre
     """The client awaits the sink the entry point will pass it; the scope it was called for lands in the row."""
     script = Script(judge_answer())
     key = b"test-hmac-key"
-    settings = LlmSettings("test-key", budget_usd=1.0)
+    settings = LlmSettings(UpstageEndpoint("test-key"), budget_usd=1.0)
     calls = PaidCalls.from_settings(
         settings, ledger=pg_ledger_sink(pool, TEST_SETTINGS), transport=script, clock=lambda: datetime(2026, 12, 20, tzinfo=UTC)
     )
@@ -525,7 +525,7 @@ async def test_a_solar_call_writes_its_row_through_the_sink(pool: AsyncPool, fre
 async def test_a_solar_call_cut_off_with_its_request_out_keeps_its_row(pool: AsyncPool, fresh_db: DbUnderTest) -> None:
     """The request's limit cancels the call once its body is out. The call is charged its reservation, and its row is
     written through the shielded sink with the cancel already pending; the cancel goes on once the row is in."""
-    settings = LlmSettings("test-key", budget_usd=1.0)
+    settings = LlmSettings(UpstageEndpoint("test-key"), budget_usd=1.0)
     calls = PaidCalls.from_settings(
         settings,
         ledger=pg_ledger_sink(pool, TEST_SETTINGS),

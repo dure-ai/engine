@@ -16,7 +16,7 @@ from psycopg import sql
 
 from dure_mem.app import ingest_service
 from dure_mem.app.ingest_service import Admitted, IngestService, LeaseHold, RecordOutcome
-from dure_mem.config import LlmSettings, PoolSettings
+from dure_mem.config import LlmSettings, PoolSettings, UpstageEndpoint
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac
 from dure_mem.domain.tokens import Scope
@@ -552,7 +552,7 @@ async def test_the_same_text_after_an_llm_failure_answers_with_the_same_reason(s
 def solar_on(script: Script) -> SolarLlm:
     """The real chat client on script, so a time refusal is the one PaidCalls makes."""
     calls = rig(script, now=datetime(2026, 12, 20, tzinfo=UTC)).calls
-    return SolarLlm(LlmSettings(API_KEY, budget_usd=None), calls=calls, prompt_hmac=PROMPT_HMAC)
+    return SolarLlm(LlmSettings(UpstageEndpoint(API_KEY), budget_usd=None), calls=calls, prompt_hmac=PROMPT_HMAC)
 
 
 def extracted(quote: str) -> HttpResponse:

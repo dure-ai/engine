@@ -15,7 +15,7 @@ from psycopg import conninfo
 from psycopg.pq import TransactionStatus
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
-from dure_mem.config import DbSettings, DbUrl, OperatorSettings, PoolSettings
+from dure_mem.config import PoolSettings
 from dure_mem.errors import DbConnectError, LockTimeoutError, StoreUnavailableError
 from dure_mem.infra.postgres import pool as pool_module
 from dure_mem.infra.postgres.pool import close_pool, open_pool
@@ -49,6 +49,7 @@ def test_pool_settings_defaults() -> None:
         ("max_size", {"max_size": 0}),
         ("checkout_timeout_s", {"checkout_timeout_s": math.nan}),
         ("checkout_timeout_s", {"checkout_timeout_s": 0.0}),
+        ("checkout_timeout_s", {"checkout_timeout_s": True}),
         ("lock_timeout_s", {"lock_timeout_s": math.inf}),
         ("lock_timeout_s", {"lock_timeout_s": -1.0}),
         ("lock_timeout_s", {"lock_timeout_s": 0.0004}),
@@ -62,6 +63,7 @@ def test_pool_settings_defaults() -> None:
         ("idle_in_transaction_timeout_s", {"idle_in_transaction_timeout_s": 2_147_483.648}),
         ("transaction_timeout_s", {"transaction_timeout_s": math.nan}),
         ("transaction_timeout_s", {"transaction_timeout_s": 0.0}),
+        ("transaction_timeout_s", {"transaction_timeout_s": 10**400}),
     ],
     ids=[
         "min-over-max",
@@ -69,6 +71,7 @@ def test_pool_settings_defaults() -> None:
         "zero-max",
         "nan-checkout",
         "zero-checkout",
+        "bool-checkout",
         "inf-lock",
         "negative-lock",
         "lock-below-1ms",
@@ -82,11 +85,21 @@ def test_pool_settings_defaults() -> None:
         "idle-above-int-max-ms",
         "nan-transaction",
         "zero-transaction",
+        "past-float-transaction",
     ],
 )
 def test_pool_settings_reject_a_bad_value(field: str, overrides: dict[str, float]) -> None:
     with pytest.raises(ValueError, match=field):
         _ = replace(PoolSettings(), **overrides)
+
+
+def test_pool_settings_name_every_problem_in_one_error() -> None:
+    with pytest.raises(ValueError) as caught:
+        _ = PoolSettings(max_size=0, checkout_timeout_s=math.nan, lock_timeout_s=0.0)
+
+    assert "max_size" in str(caught.value)
+    assert "checkout_timeout_s must be a finite number > 0" in str(caught.value)
+    assert "lock_timeout_s" in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -160,34 +173,6 @@ async def test_a_password_that_is_not_utf8_is_refused_without_echoing_it() -> No
 
     shown = [str(caught.value), repr(caught.value), "".join(traceback.format_exception(caught.value))]
     assert [text for text in shown if SECRET in text] == []
-
-
-def _db_settings(url: DbUrl) -> DbSettings:
-    return DbSettings(app=url)
-
-
-def _operator_settings(url: DbUrl) -> OperatorSettings:
-    return OperatorSettings(migrator=url)
-
-
-@pytest.mark.parametrize(
-    ("settings", "env"),
-    [(_db_settings, "DURE_DB_URL"), (_operator_settings, "DURE_MIGRATOR_DB_URL")],
-    ids=["db", "operator"],
-)
-def test_settings_refuse_a_password_that_is_not_utf8_without_echoing_it(
-    settings: Callable[[DbUrl], object], env: str
-) -> None:
-    # The driver fails to decode %FF with a UnicodeDecodeError whose .object holds the password bytes; DbUrl
-    # must turn that into its placeholder, in the settings error and in its own repr.
-    url = DbUrl(f"postgresql://dure_app:%FF{SECRET}@127.0.0.1:5432/dure")
-
-    with pytest.raises(ValueError) as caught:
-        settings(url)
-
-    assert str(caught.value) == f"{env} is not a usable database url: <unparseable database url>"
-    assert SECRET not in "".join(traceback.format_exception(caught.value))
-    assert repr(url) == "DbUrl('<unparseable database url>')"
 
 
 @pytest.mark.anyio

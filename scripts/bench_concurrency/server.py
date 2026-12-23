@@ -41,7 +41,7 @@ from dure_mem.adapters.mcp.auth import TokenVerifier
 from dure_mem.adapters.mcp.call_writes import note_write_committed
 from dure_mem.adapters.mcp.entry import READ, TOOL_RULES, DureMCPServer, tool_caller
 from dure_mem.adapters.mcp.server import create_app
-from dure_mem.config import DbSettings, LlmSettings, PoolSettings, ServerSettings
+from dure_mem.config import DbSettings, LlmSettings, PoolSettings, ServerSettings, UpstageEndpoint
 from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import DbConnectError, DbRoleError, LlmUnavailableError, NoTimeForCallError
@@ -210,9 +210,8 @@ def llm_settings(options: BenchOptions) -> LlmSettings:
     """The model client's settings for a run. The connection limit is left to its default, the per-key limit, as a
     deployment leaves it; the transport is built from these settings."""
     return LlmSettings(
-        api_key=BENCH_API_KEY,
+        UpstageEndpoint(BENCH_API_KEY, base_url=options.stub_url),
         budget_usd=BENCH_BUDGET_USD,
-        base_url=options.stub_url,
         max_concurrent_per_org=options.per_org,
         max_concurrent_per_key=options.per_key,
     )
@@ -226,7 +225,7 @@ def build_app(pool: AsyncPool, pool_settings: PoolSettings, transport: HttpTrans
     )
     settings = llm_settings(options)
     calls = PaidCalls(
-        api_key=settings.api_key,
+        api_key=settings.endpoint.api_key,
         budget=BudgetGuard(settings.budget_usd),
         slots=CountedCallSlots(per_org=options.per_org, per_key=options.per_key, probes=probes),
         ledger=marking_ledger(pg_ledger_sink(pool, pool_settings), probes),

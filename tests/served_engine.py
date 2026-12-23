@@ -22,7 +22,7 @@ from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.record_tool import add_record_tool
 from dure_mem.adapters.mcp.server import build_app
 from dure_mem.app.ingest_service import IngestService
-from dure_mem.config import MIGRATOR_URL_ENV, LlmSettings, ServerSettings
+from dure_mem.config import MIGRATOR_URL_ENV, LlmSettings, ServerSettings, UpstageEndpoint
 from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.uow import PgStore
@@ -107,7 +107,8 @@ async def served_engine(db: DbUnderTest, settings: ServerSettings, stub: SolarSt
     """server.build_app on db, with memory_record on the Solar client pointed at stub, served on a real socket; yields
     a client for it by IP."""
     async with served(stub.app()) as stub_port, open_store(db.app_url) as (_, pool):
-        llm_settings = LlmSettings(API_KEY, budget_usd=None, base_url=f"http://127.0.0.1:{stub_port}/v1")
+        endpoint = UpstageEndpoint(API_KEY, base_url=f"http://127.0.0.1:{stub_port}/v1")
+        llm_settings = LlmSettings(endpoint, budget_usd=None)
         transport = HttpTransport.from_settings(llm_settings)
         try:
             ledger = pg_ledger_sink(pool, TEST_SETTINGS)
