@@ -13,9 +13,30 @@ SQL_DIR = Path(__file__).resolve().parents[1] / "sql"
 
 @dataclass(frozen=True)
 class DbUnderTest:
+    """One test's database, with the URL of each role, and the one-statement queries a test checks or arranges it
+    with."""
+
     name: str
     migrator_url: str
     app_url: str
+
+    def query(self, statement: str | sql.Composable, *params: object) -> list[tuple[object, ...]]:
+        """The rows of one statement, run as the migration role in a session of its own and committed."""
+        with self._migrator_session() as conn:
+            return conn.execute(self._query_text(statement), params).fetchall()
+
+    def execute(self, statement: str | sql.Composable, *params: object) -> None:
+        """query, for a statement that returns no rows."""
+        with self._migrator_session() as conn:
+            _ = conn.execute(self._query_text(statement), params)
+
+    def _migrator_session(self) -> psycopg.Connection:
+        return psycopg.connect(self.migrator_url, autocommit=True)
+
+    @staticmethod
+    def _query_text(statement: str | sql.Composable) -> bytes | sql.Composable:
+        # psycopg types query text as LiteralString; a statement a test builds is any str, so it goes as bytes.
+        return statement.encode() if isinstance(statement, str) else statement
 
 
 def with_db(url: str, dbname: str, **override: str) -> str:
