@@ -431,12 +431,15 @@ class IngestService:
             if renewed is None:
                 return _taken_over(lease.record_id)
             hold.note(renewed)
-            for one, vector in left:
+            by_key = {embed_text_hmac(self._key.secret, _passage(one.candidate.draft)): vector for one, vector in left}
+            # In the order of the keys, not of the candidates: two requests that cache the same passages wait for
+            # each other's rows, and in one order neither holds a row the other waits for.
+            for key in sorted(by_key):
                 _ = await uow.embed_cache.put(
                     scope,
                     self._embedder.passage_model,
-                    embed_text_hmac(self._key.secret, _passage(one.candidate.draft)),
-                    vector,
+                    key,
+                    by_key[key],
                     lineage=[LineageInput("record", str(lease.record_id))],
                 )
         candidates = tuple(one for one, _ in left)

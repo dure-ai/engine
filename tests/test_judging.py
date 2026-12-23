@@ -17,7 +17,7 @@ from dure_mem.domain.text_norm import embed_text_hmac
 from dure_mem.domain.tokens import Scope
 from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError, NoTimeForCallError
 from dure_mem.infra.hash_embedder import HASH_MODEL, HashEmbedder
-from dure_mem.infra.postgres.repos import PgRecords
+from dure_mem.infra.postgres.repos import PgEmbedCache, PgRecords
 from dure_mem.infra.postgres.uow import PgStore, PgUnitOfWork
 from dure_mem.infra.upstage.fake import FakeLlm
 from dure_mem.ports.embedder import EmbeddedPassages, EmbeddedQuery
@@ -35,7 +35,17 @@ from dure_mem.ports.llm import (
 from dure_mem.ports.store import Lease
 from tests.auth_world import MemoryAudit
 from tests.knowledge_db import add_knowledge, index_seeded, passage_of
-from tests.store_db import Seeded, caller, callers, current_release, slow_commits_of
+from tests.store_db import (
+    TEST_SETTINGS,
+    Seeded,
+    app_backends_waiting_on_a_lock,
+    caller,
+    callers,
+    current_release,
+    open_store,
+    slow_commits_of,
+    wait_for,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -694,6 +704,52 @@ async def test_a_request_whose_record_was_taken_over_writes_nothing(
     assert result == RecordOutcome("queued_for_judging", admitted.record_id)
     assert nothing_written(seeded, revision)
     assert record_states(seeded) == [("collected", None, {})]
+
+
+# Two records judged at once
+
+
+async def test_two_records_that_cache_the_same_passages_in_opposite_orders_both_end(
+    seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Were the passages cached in the order of the candidates, each request would hold the row the other waits
+    for. After its first row, each request here waits until the other has written its first or waits for a lock."""
+    real = PgEmbedCache.put
+    wrote_first: set[object] = set()
+
+    async def put_and_meet(self: PgEmbedCache, *args: object, **kwargs: object) -> bool:
+        stored = await real(self, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+        task = anyio.get_current_task().id
+        if task not in wrote_first:
+            wrote_first.add(task)
+            await wait_for(lambda: len(wrote_first) == 2 or app_backends_waiting_on_a_lock(seeded.db) > 0)
+        return stored
+
+    monkeypatch.setattr(PgEmbedCache, "put", put_and_meet)
+    freeze, lunch = claim(), claim(LUNCH, LUNCH_CLAIM)
+    judged: dict[str, RecordOutcome | Judged] = {}
+
+    async def send(name: str, store: PgStore, text: str, claims: Sequence[ExtractedClaimDraft]) -> None:
+        service = ingest(store, Judge(claims))
+        admitted = await service.record(writer(), text)
+        assert isinstance(admitted, Admitted)
+        judged[name] = await judge_admitted(service, admitted)
+
+    # A lock wait long enough for the request that waits for the other's row to get it.
+    async with open_store(seeded.db.app_url, replace(TEST_SETTINGS, lock_timeout_s=5.0)) as (store, _):
+        with anyio.fail_after(20):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(send, "one", store, TEXT, [freeze, lunch])
+                tasks.start_soon(send, "other", store, f"{LUNCH} {FREEZE}", [lunch, freeze])
+
+    # Each request hands its candidates on in the order it judged them; only the cache is written in key order.
+    assert {
+        name: [c.candidate.draft.claim_text for c in proposal(result).candidates] for name, result in judged.items()
+    } == {
+        "one": [FREEZE_CLAIM, LUNCH_CLAIM],
+        "other": [LUNCH_CLAIM, FREEZE_CLAIM],
+    }
+    assert len(cached(seeded)) == 2
 
 
 # A request cancelled while judging
