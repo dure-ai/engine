@@ -37,6 +37,8 @@ from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import ALL_SCOPES, Role, Scope
 from dure_mem.errors import (
+    RETRYABLE,
+    RETRYABLE_BY_CAUSE,
     ConnectionLostError,
     DureError,
     ErrorCode,
@@ -656,6 +658,11 @@ def test_each_error_code_says_whether_it_is_retryable(code: ErrorCode, retryable
 
 def test_the_retryable_table_covers_every_error_code() -> None:
     assert set(get_args(ErrorCode)) == set(EXPECTED_RETRYABLE) | {"EMBEDDING_UNAVAILABLE"}
+
+
+def test_a_code_is_retryable_by_its_cause_or_by_the_fixed_table_never_both() -> None:
+    assert RETRYABLE.isdisjoint(RETRYABLE_BY_CAUSE)
+    assert {"EMBEDDING_UNAVAILABLE"} == RETRYABLE_BY_CAUSE
 
 
 @pytest.mark.parametrize("retryable", [True, False])

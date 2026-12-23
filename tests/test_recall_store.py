@@ -9,7 +9,7 @@ import pytest
 from psycopg import sql
 
 from dure_mem.domain.access import can_see_scope
-from dure_mem.domain.models import CallerPrincipal, ScopeRef, ScopeType
+from dure_mem.domain.models import CallerPrincipal, Condition, ScopeRef, ScopeType
 from dure_mem.domain.terms import index_terms
 from dure_mem.errors import StoreError
 from dure_mem.infra.hash_embedder import HASH_MODEL, hash_vector
@@ -17,42 +17,61 @@ from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.session import Query, Session
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.embedder import Vector
-from dure_mem.ports.llm import Condition
 from dure_mem.ports.store import KeywordHit, RecalledRevision
-from tests.recall_db import add_passage, confirm, confirmed, delete, hold, new_release, publish, retract
-from tests.store_db import ONE_CONNECTION, Seeded, buckets, caller, callers, open_store
+from tests.recall_db import (
+    ACME,
+    BOB_PERSONAL,
+    CAROL_PERSONAL,
+    GLOBEX_ORG,
+    TEAM_A,
+    TEAM_B,
+    add_passage,
+    confirm,
+    confirmed,
+    delete,
+    hold,
+    in_every_bucket,
+    publish,
+    retract,
+)
+from tests.store_db import ONE_CONNECTION, Seeded, add_release, buckets, caller, caller_id, callers, open_store
 
 pytestmark = pytest.mark.anyio
 
 BOB = caller()  # acme-org, team-a, member
-BOB_PERSONAL = ScopeRef("acme-org", "personal", "bob")
-TEAM_A = ScopeRef("acme-org", "team", "team-a")
-TEAM_B = ScopeRef("acme-org", "team", "team-b")
-ACME = ScopeRef("acme-org", "org", "*")
-GLOBEX_ORG = ScopeRef("globex-org", "org", "*")
-CAROL_PERSONAL = ScopeRef("acme-org", "personal", "carol")
+ADMIN = next(c for c in callers() if c.org_id == "acme-org" and c.role == "admin")
 DEPTH = 50
 
 
-async def keyword(
-    store: PgStore, who: CallerPrincipal, query: str, *, scope_type: ScopeType | None = None
+async def keyword(  # noqa: PLR0913 - the search's own arguments, and who runs it how
+    store: PgStore,
+    who: CallerPrincipal,
+    query: str,
+    *,
+    scope_type: ScopeType | None = None,
+    k: int = DEPTH,
+    admin_review: bool = False,
 ) -> list[KeywordHit]:
-    async with store.read_tx(who) as uow:
+    async with store.read_tx(who, admin_review=admin_review) as uow:
         release = await uow.releases.current_id()
-        return await uow.revision_search.by_terms(
-            sorted(index_terms(query)), release, scope_type=scope_type, limit=DEPTH
+        return await uow.revision_search.by_terms(list(index_terms(query)), release, scope_type=scope_type, k=k)
+
+
+async def nearest(
+    store: PgStore, who: CallerPrincipal, query: str, *, scope_type: ScopeType | None = None, admin_review: bool = False
+) -> list[int]:
+    async with store.read_tx(who, admin_review=admin_review) as uow:
+        release = await uow.releases.current_id()
+        found = await uow.revision_search.nearest(
+            hash_vector(query), release, model=HASH_MODEL, k=DEPTH, scope_type=scope_type
         )
-
-
-async def nearest(store: PgStore, who: CallerPrincipal, query: str) -> list[int]:
-    async with store.read_tx(who) as uow:
-        release = await uow.releases.current_id()
-        found = await uow.revision_search.nearest(hash_vector(query), release, model=HASH_MODEL, k=DEPTH)
         return [n.revision_id for n in found]
 
 
-async def recalled(store: PgStore, who: CallerPrincipal, ids: list[int]) -> list[RecalledRevision]:
-    async with store.read_tx(who) as uow:
+async def recalled(
+    store: PgStore, who: CallerPrincipal, ids: list[int], *, admin_review: bool = False
+) -> list[RecalledRevision]:
+    async with store.read_tx(who, admin_review=admin_review) as uow:
         return await uow.knowledge.recalled(ids, await uow.releases.current_id())
 
 
@@ -102,7 +121,7 @@ def _other_org(conn: Connection) -> None:
     _ = confirmed(conn, GLOBEX_ORG, "deploy friday")
     # Release ids are global: acme's pointer moves past the other org's release, so only the org condition keeps the
     # row out.
-    publish(conn, "acme-org", new_release(conn, "acme-org", "hold"))
+    publish(conn, "acme-org", add_release(conn, "acme-org", "hold"))
 
 
 def _other_personal(conn: Connection) -> None:
@@ -112,6 +131,14 @@ def _other_personal(conn: Connection) -> None:
 def _newer_release(conn: Connection) -> None:
     """Visible scope, but added by a release the pointer has not reached."""
     _ = add_passage(conn, TEAM_A, "deploy deploy deploy friday", release=confirm(conn, TEAM_A))
+
+
+def _superseded(conn: Connection) -> None:
+    """Visible scope, but closed by a release the pointer has reached."""
+    revision = confirmed(conn, TEAM_A, "deploy deploy friday")
+    release = confirm(conn, TEAM_A)
+    _ = conn.execute("UPDATE knowledge_revisions SET to_release_id = %s WHERE revision_id = %s", (release, revision))
+    publish(conn, "acme-org", release)
 
 
 def _retracted(conn: Connection) -> None:
@@ -126,7 +153,16 @@ def _deleted(conn: Connection) -> None:
     delete(conn, confirmed(conn, BOB_PERSONAL, "deploy friday"))
 
 
-INVISIBLE: list[Callable[[Connection], None]] = [_other_team, _other_org, _other_personal, _newer_release, _retracted, _held, _deleted]
+INVISIBLE: list[Callable[[Connection], None]] = [
+    _other_team,
+    _other_org,
+    _other_personal,
+    _newer_release,
+    _superseded,
+    _retracted,
+    _held,
+    _deleted,
+]
 
 
 @pytest.mark.parametrize("add", INVISIBLE, ids=[f.__name__.lstrip("_") for f in INVISIBLE])
@@ -159,6 +195,40 @@ async def test_scores_with_a_scope_type_use_only_that_scope(store: PgStore, corp
     assert hits[0].score == pytest.approx(2 * math.log(4 / 3), rel=1e-12)
 
 
+async def test_k_keeps_the_best_keyword_hits(store: PgStore, corpus: dict[str, int]) -> None:
+    assert [hit.revision_id for hit in await keyword(store, BOB, "deploy friday", k=2)] == [corpus["a"], corpus["c"]]
+
+
+async def test_equal_keyword_scores_are_ordered_by_revision_id(store: PgStore, seeded: Seeded) -> None:
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        first, second = (confirmed(conn, TEAM_A, "deploy freeze") for _ in range(2))
+    hits = await keyword(store, BOB, "deploy")
+
+    assert hits[0].score == hits[1].score
+    assert [hit.revision_id for hit in hits] == [first, second]
+    assert [hit.revision_id for hit in await keyword(store, BOB, "deploy", k=1)] == [first]
+
+
+@pytest.mark.parametrize(
+    ("terms", "arguments", "error"),
+    [
+        ("deploy", {}, TypeError),
+        ([""], {}, ValueError),
+        (["deploy"], {"k": 0}, ValueError),
+        (["deploy"], {"scope_type": "all"}, ValueError),
+        ([], {"k": 0}, ValueError),
+    ],
+    ids=["one-string", "empty-term", "k-0", "unknown-scope-type", "no-terms-k-0"],
+)
+async def test_keyword_search_refuses_bad_arguments(
+    store: PgStore, terms: object, arguments: dict[str, object], error: type[Exception]
+) -> None:
+    with pytest.raises(error):
+        async with store.read_tx(BOB) as uow:
+            release = await uow.releases.current_id()
+            _ = await uow.revision_search.by_terms(terms, release, **{"k": DEPTH, **arguments})  # pyright: ignore[reportArgumentType]
+
+
 # Exact vector search
 
 
@@ -174,6 +244,14 @@ async def test_vector_candidates_match_brute_force_cosine(store: PgStore, seeded
     expected = sorted(ids, key=lambda i: (_cosine(query, hash_vector(ids[i])), i))
 
     assert await nearest(store, BOB, "deploy on friday") == expected
+
+
+async def test_vector_candidates_with_a_scope_type_come_from_that_scope_only(store: PgStore, seeded: Seeded) -> None:
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        mine = confirmed(conn, BOB_PERSONAL, "deploy window")
+        _ = [confirmed(conn, scope, "deploy window") for scope in (TEAM_A, ACME)]
+
+    assert await nearest(store, BOB, "deploy window", scope_type="personal") == [mine]
 
 
 async def test_the_vector_query_does_not_use_the_optional_hnsw_index(
@@ -193,12 +271,14 @@ async def test_the_vector_query_does_not_use_the_optional_hnsw_index(
         seen.append((query, params))
         return await original(self, query, params, row_type)
 
-    monkeypatch.setattr(Session, "rows", spy)
-    _ = await nearest(store, BOB, "deploy")
-    monkeypatch.undo()
+    with monkeypatch.context() as patched:
+        patched.setattr(Session, "rows", spy)
+        _ = await nearest(store, BOB, "deploy")
     query, params = seen[-1]
     with psycopg.connect(seeded.db.migrator_url) as conn:
+        # With both off, the planner takes the index whenever the query can use it, rather than a scan and a sort.
         _ = conn.execute("SET enable_seqscan = off")
+        _ = conn.execute("SET enable_sort = off")
         plan = "\n".join(str(row[0]) for row in conn.execute(sql.SQL("EXPLAIN {}").format(query), params))
 
     assert "knowledge_revisions_emb_hnsw_idx" not in plan
@@ -212,16 +292,12 @@ SHARED = "shared rollout checklist"
 
 @pytest.fixture
 def everywhere(seeded: Seeded) -> dict[int, ScopeRef]:
-    """One indexed passage with the same text in each of the 14 buckets; each org's pointer ends after all of them."""
     with psycopg.connect(seeded.db.migrator_url) as conn:
-        made = {add_passage(conn, scope, SHARED, release=confirm(conn, scope)): scope for scope in buckets()}
-        for org in ("acme-org", "globex-org"):
-            publish(conn, org, new_release(conn, org, "hold"))
-    return made
+        return in_every_bucket(conn, SHARED)
 
 
 CALLERS = callers()
-CALLER_IDS = [f"{c.org_id}-{c.principal_id}-{c.role}" for c in CALLERS]
+CALLER_IDS = [caller_id(c) for c in CALLERS]
 
 
 @pytest.mark.parametrize("who", CALLERS, ids=CALLER_IDS)
@@ -268,6 +344,16 @@ async def test_out_of_scope_rows_take_no_keyword_slot(store: PgStore, crowded: l
 
 async def test_out_of_scope_rows_take_no_vector_slot(store: PgStore, crowded: list[int]) -> None:
     assert sorted(await nearest(store, BOB, "deploy deploy friday")) == sorted(crowded)
+
+
+async def test_admin_review_does_not_widen_the_recall_reads(store: PgStore, everywhere: dict[int, ScopeRef]) -> None:
+    """Recall never opens admin review; if a caller did, its reads would still stay in its own scopes."""
+    own = {scope for scope in buckets() if can_see_scope(ADMIN, scope)}
+
+    assert {everywhere[hit.revision_id] for hit in await keyword(store, ADMIN, SHARED, admin_review=True)} == own
+    assert {everywhere[i] for i in await nearest(store, ADMIN, SHARED, admin_review=True)} == own
+    assert {row.scope for row in await recalled(store, ADMIN, list(everywhere), admin_review=True)} == own
+    assert len(own) == 3
 
 
 # Release and status at the final read
@@ -333,7 +419,8 @@ async def test_a_human_decision_is_read_as_human(store: PgStore, seeded: Seeded)
 
 
 async def test_a_live_revision_without_a_decision_record_fails_the_read(store: PgStore, seeded: Seeded) -> None:
-    """Only a confirm release adds a revision, and it cannot commit without its decision record."""
+    """A confirm release cannot commit without its decision record, so a revision without one was added by another
+    release: a data error, not an answer."""
     revision = seeded.revisions[TEAM_A]  # the seed adds it at a release that is not a confirm
 
     with pytest.raises(StoreError, match="no decision record"):

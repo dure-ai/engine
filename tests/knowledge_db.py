@@ -6,11 +6,10 @@ from collections.abc import Sequence
 
 import psycopg
 
-from dure_mem.domain.models import ScopeRef
+from dure_mem.domain.models import Condition, ScopeRef
 from dure_mem.domain.terms import passage_text
 from dure_mem.infra.hash_embedder import HASH_MODEL, hash_vector
 from dure_mem.ports.embedder import Vector
-from dure_mem.ports.llm import Condition
 from tests.db import DbUnderTest
 from tests.store_db import current_release
 

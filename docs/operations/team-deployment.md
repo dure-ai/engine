@@ -62,6 +62,12 @@ loopback address the MCP SDK accepts only loopback `Host` headers, to protect ag
   `memory_record` then answers `NOT_ENOUGH_TIME`, which the client may send again: the text is stored, and the same
   call sent again takes its record over at once. `memory_recall` answers `NOT_ENOUGH_TIME` too, before it has read
   anything, when its query embedding is refused this way.
+- When its query embedding fails for another reason, `memory_recall` answers `EMBEDDING_UNAVAILABLE`, again before
+  it has read anything. It is retryable after a rate limit or any other provider error, including a 4xx such as a
+  revoked key, which a retry does not fix. It is not retryable when the embedding was refused by the cost cap or the
+  provider's answer was unusable. The cost cap counts what this process has spent since it started, so once spending
+  reaches it, every recall fails this way until the engine restarts; `memory_record` meanwhile answers
+  `queued_for_judging`.
 - A slow token lookup is cancelled at the limit too. The 504 is sent once its database connection is rolled back,
   or closed, within 5 seconds, and given back to the pool.
 
@@ -179,8 +185,9 @@ limits, so raise them if the whole team comes through one address.
 `DURE_MAX_CONCURRENT_REQUESTS` limits how many are admitted: a request waiting for a database connection or for a
 model call's slot holds its place, its body and its task while it waits. A request over the cap is refused before its
 token check, so it costs no database work, and it does not wait for a place: the client sends it again after
-`Retry-After`. The cap does not tell a search from a model call, so while it has room a search runs at once, and when
-it is full a search is refused like any request. The cap protects the engine, not each client's share of it:
+`Retry-After`. The cap does not tell a search from a model call, and a search is a model call too: `memory_recall`
+embeds its query first, so it waits for a model slot like `memory_record` before it reads anything. When the cap is
+full a search is refused like any request. The cap protects the engine, not each client's share of it:
 
 - **Without a valid token, a client cannot hold places.** The bearer check reads only the headers, so a request
   without a valid token is answered 401 before its body arrives, and gives its place back at once.

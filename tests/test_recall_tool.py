@@ -1,6 +1,7 @@
 """The memory_recall tool over MCP Streamable HTTP: its schema, its answer and its errors, on the database."""
 
 from collections.abc import AsyncIterator
+from functools import partial
 
 import psycopg
 import pytest
@@ -10,16 +11,15 @@ from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.recall_tool import add_recall_tool
 from dure_mem.adapters.mcp.server import create_app
 from dure_mem.app.recall_service import RecallService
-from dure_mem.domain.models import ScopeRef
+from dure_mem.domain.models import Condition, ScopeRef
 from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.uow import PgStore
-from dure_mem.ports.llm import Condition
 from tests.auth_world import MemoryAudit, World
 from tests.db import DbUnderTest
-from tests.mcp_http_client import apost, rpc, serving
+from tests.mcp_http_client import answer, apost, call_tool, rpc, serving, tool_error
 from tests.recall_db import add_passage, confirm, confirmed, publish, start_org
 from tests.store_db import open_store
-from tests.untyped import JsonObject, json_list, json_object
+from tests.untyped import json_list, json_object
 
 pytestmark = pytest.mark.anyio
 
@@ -92,20 +92,7 @@ async def client(world: World, audit: MemoryAudit, pg_store: PgStore) -> AsyncIt
         yield c
 
 
-async def call(client: AsyncClient, token: str, arguments: dict[str, object]) -> JsonObject:
-    response = await apost(client, rpc("tools/call", {"name": "memory_recall", "arguments": arguments}, 3), token)
-    assert response.status_code == 200
-    return json_object(response.json()["result"])
-
-
-def answer(result: JsonObject) -> JsonObject:
-    assert result.get("isError") is not True, result
-    return json_object(result["structuredContent"])
-
-
-def error(result: JsonObject) -> JsonObject:
-    assert result["isError"] is True
-    return json_object(result["structuredContent"])
+call = partial(call_tool, "memory_recall")
 
 
 async def test_the_tool_takes_query_scope_and_k(client: AsyncClient, world: World) -> None:
@@ -138,6 +125,15 @@ async def test_a_member_gets_only_their_visible_scopes_with_every_field(
     assert (result["abstained"], type(result["release_id"])) == (False, int)
 
 
+@pytest.mark.parametrize("scope", ["personal", "team", "org"])
+async def test_scope_narrows_the_search_to_the_callers_scope_of_that_type(
+    client: AsyncClient, world: World, visible: dict[str, int], scope: str
+) -> None:
+    result = answer(await call(client, world.issue(), {"query": "deploy freeze friday", "scope": scope}))
+
+    assert [json_object(item)["revision_id"] for item in json_list(result["items"])] == [visible[scope]]
+
+
 async def test_k_defaults_to_six(client: AsyncClient, world: World, fresh_db: DbUnderTest) -> None:
     with psycopg.connect(fresh_db.migrator_url) as conn:
         _ = start_org(conn, ORG)
@@ -167,15 +163,16 @@ async def test_nothing_to_find_abstains(client: AsyncClient, world: World, fresh
         ({"query": "deploy", "k": "6"}, "k"),
         ({"query": "deploy", "k": True}, "k"),
         ({"query": "deploy", "scope": "all"}, "scope"),
+        ({"query": "deploy \x00"}, "query"),
         ({"query": "deploy", "release_id": 1}, "release_id"),
         ({"query": "deploy", "owner_id": "zed"}, "owner_id"),
     ],
-    ids=["empty", "blank", "too-long", "k-0", "k-51", "k-string", "k-bool", "scope", "release-id", "owner-id"],
+    ids=["empty", "blank", "too-long", "k-0", "k-51", "k-string", "k-bool", "scope", "nul", "release-id", "owner-id"],
 )
 async def test_invalid_arguments_are_refused(
     client: AsyncClient, world: World, visible: dict[str, int], arguments: dict[str, object], field: str
 ) -> None:
-    refused = error(await call(client, world.issue(), arguments))
+    refused = tool_error(await call(client, world.issue(), arguments))
 
     assert (refused["error_code"], json_object(refused["details"])["field"]) == ("INVALID_ARGUMENT", field)
 
@@ -189,7 +186,7 @@ async def test_a_query_of_the_longest_length_is_taken(
 async def test_a_token_without_read_is_refused_and_audited(
     client: AsyncClient, world: World, audit: MemoryAudit, visible: dict[str, int]
 ) -> None:
-    refused = error(await call(client, world.issue(scopes=frozenset({"memory:write:team"})), {"query": "deploy"}))
+    refused = tool_error(await call(client, world.issue(scopes=frozenset({"memory:write:team"})), {"query": "deploy"}))
 
     assert refused["error_code"] == "INSUFFICIENT_SCOPE"
     assert [(row.tool, row.result) for row in audit.rows] == [("memory_recall", "rejected_scope")]
@@ -209,6 +206,6 @@ async def test_an_embedding_failure_reaches_the_caller_as_an_envelope(
     mcp = DureMCPServer(audit)
     add_recall_tool(mcp, RecallService(pg_store, HashEmbedder(fail_with="llm_rate_limited")))
     async with serving(create_app(world.verifier, mcp)) as c:
-        refused = error(await call(c, world.issue(), {"query": "deploy"}))
+        refused = tool_error(await call(c, world.issue(), {"query": "deploy"}))
 
     assert (refused["error_code"], refused["retryable"]) == ("EMBEDDING_UNAVAILABLE", True)

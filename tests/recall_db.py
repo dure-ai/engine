@@ -7,18 +7,22 @@ search both find a passage that shares words with the query.
 
 import json
 from collections.abc import Sequence
-from typing import Literal
 
 from psycopg.types.json import Jsonb
 
-from dure_mem.domain.models import ScopeRef
+from dure_mem.domain.models import Condition, ScopeRef
 from dure_mem.domain.terms import index_terms, passage_text
 from dure_mem.infra.hash_embedder import HASH_MODEL, hash_vector
 from dure_mem.infra.postgres.connection_type import Connection
-from dure_mem.ports.llm import Condition
+from dure_mem.ports.store import DecisionMode
+from tests.store_db import ORGS, add_release, buckets, first_int
 
-type DecisionMode = Literal["auto", "human"]
-type ReleaseAction = Literal["init", "confirm", "retract", "hold", "delete"]
+BOB_PERSONAL = ScopeRef("acme-org", "personal", "bob")
+CAROL_PERSONAL = ScopeRef("acme-org", "personal", "carol")
+TEAM_A = ScopeRef("acme-org", "team", "team-a")
+TEAM_B = ScopeRef("acme-org", "team", "team-b")
+ACME = ScopeRef("acme-org", "org", "*")
+GLOBEX_ORG = ScopeRef("globex-org", "org", "*")
 
 _POLICY: dict[str, object] = {
     "require_human_on_contradict": True,
@@ -38,31 +42,9 @@ _JUDGMENT: dict[str, object] = {
 _GATES: dict[str, object] = {"quote_match": True, "conditions_preserved": True, "scope_write_allowed": True, "values_unchanged": True}
 
 
-def _one_int(row: tuple[object, ...] | None) -> int:
-    assert row is not None
-    value = row[0]
-    assert isinstance(value, int)
-    return value
-
-
-def new_release(conn: Connection, org: str, action: ReleaseAction) -> int:
-    """The org's next release, on top of its last one. The pointer is not moved."""
-    last = conn.execute(
-        "SELECT release_id, release_seq FROM releases WHERE org_id = %s ORDER BY release_seq DESC LIMIT 1", (org,)
-    ).fetchone()
-    parent, seq = (None, 0) if last is None else (_one_int(last), _one_int((last[1],)) + 1)
-    return _one_int(
-        conn.execute(
-            "INSERT INTO releases (org_id, release_seq, parent_release_id, change_set_id, release_action, decided_by)"
-            " VALUES (%s, %s, %s, %s, %s, 'engine') RETURNING release_id",
-            (org, seq, parent, 0 if action == "confirm" else None, action),
-        ).fetchone()
-    )
-
-
 def start_org(conn: Connection, org: str) -> int:
     """An org's init release and its pointer, for a database without the store seed."""
-    init = new_release(conn, org, "init")
+    init = add_release(conn, org, "init")
     _ = conn.execute("INSERT INTO release_pointers (org_id, current_release_id) VALUES (%s, %s)", (org, init))
     return init
 
@@ -70,7 +52,7 @@ def start_org(conn: Connection, org: str) -> int:
 def confirm(conn: Connection, scope: ScopeRef, *, mode: DecisionMode = "human") -> int:
     """A confirm release in scope's org with its decision record in scope, as one decision writes them. The pointer
     is not moved."""
-    release = new_release(conn, scope.org_id, "confirm")
+    release = add_release(conn, scope.org_id, "confirm")
     auto = mode == "auto"
     _ = conn.execute(
         "INSERT INTO decision_records (release_id, org_id, scope_type, owner_id, change_set_id, decision_mode, method,"
@@ -115,7 +97,7 @@ def add_passage(  # noqa: PLR0913 - each is a different column of the revision
     text = passage_text(claim, [(c.key, c.value) for c in conditions])
     terms = index_terms(text)
     vector = "[" + ",".join(repr(v) for v in hash_vector(text)) + "]"
-    revision = _one_int(
+    revision = first_int(
         conn.execute(
             "INSERT INTO knowledge_revisions (knowledge_id, rev_no, org_id, scope_type, owner_id, claim_text,"
             " quote_text, quote_norm_hmac, conditions, source_record_ids, external_source_ids, from_release_id,"
@@ -129,7 +111,7 @@ def add_passage(  # noqa: PLR0913 - each is a different column of the revision
                 claim,
                 claim,
                 claim.encode(),
-                json.dumps([{"key": c.key, "value": c.value, "quote_text": c.quote_text} for c in conditions]),
+                json.dumps([c.to_json() for c in conditions]),
                 list(records),
                 list(external),
                 release,
@@ -172,31 +154,44 @@ def org_of(conn: Connection, revision: int) -> str:
 
 
 def retract(conn: Connection, revision: int) -> None:
-    release = new_release(conn, org_of(conn, revision), "retract")
+    org = org_of(conn, revision)
+    release = add_release(conn, org, "retract")
     _ = conn.execute(
         "UPDATE knowledge_revisions SET status = 'retracted', to_release_id = %s WHERE revision_id = %s",
         (release, revision),
     )
-    publish(conn, org_of(conn, revision), release)
+    publish(conn, org, release)
 
 
 def hold(conn: Connection, revision: int) -> None:
     """Held because its quote is gone: the body stays, the revision leaves every read path."""
-    release = new_release(conn, org_of(conn, revision), "hold")
+    org = org_of(conn, revision)
+    release = add_release(conn, org, "hold")
     _ = conn.execute(
         "UPDATE knowledge_revisions SET status = 'held', hold_reason = 'quote_lost' WHERE revision_id = %s",
         (revision,),
     )
-    publish(conn, org_of(conn, revision), release)
+    publish(conn, org, release)
 
 
 def delete(conn: Connection, revision: int) -> None:
     """Deleted as the deletion cascade leaves it: no body, no vector, no terms."""
-    release = new_release(conn, org_of(conn, revision), "delete")
+    org = org_of(conn, revision)
+    release = add_release(conn, org, "delete")
     _ = conn.execute(
         "UPDATE knowledge_revisions SET status = 'deleted', claim_text = NULL, quote_text = NULL, emb = NULL,"
         " emb_model = NULL, doc_len = 0, to_release_id = %s WHERE revision_id = %s",
         (release, revision),
     )
     _ = conn.execute("DELETE FROM revision_terms WHERE revision_id = %s", (revision,))
-    publish(conn, org_of(conn, revision), release)
+    publish(conn, org, release)
+
+
+def in_every_bucket(conn: Connection, claim: str) -> dict[int, ScopeRef]:
+    """One indexed passage of claim in each of the 14 buckets, each confirmed by a release of its own. Each org's
+    pointer then moves to a release after all of them, so the revisions of both orgs are live at both pointers and
+    only the scope filter keeps another org's out. Returns each revision's scope."""
+    made = {add_passage(conn, scope, claim, release=confirm(conn, scope)): scope for scope in buckets()}
+    for org in ORGS:
+        publish(conn, org, add_release(conn, org, "hold"))
+    return made

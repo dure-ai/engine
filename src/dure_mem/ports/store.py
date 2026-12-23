@@ -13,6 +13,7 @@ from typing import Literal, Protocol
 from dure_mem.domain.access import Admission
 from dure_mem.domain.models import (
     CallerPrincipal,
+    Condition,
     HmacKey,
     InternalCapability,
     KnowledgeRevision,
@@ -21,7 +22,7 @@ from dure_mem.domain.models import (
 )
 from dure_mem.errors import LlmFailureReason
 from dure_mem.ports.embedder import Vector
-from dure_mem.ports.llm import Condition, ExistingKnowledgeBrief
+from dure_mem.ports.llm import ExistingKnowledgeBrief
 
 # The raw_records.ingest_status values of a record that a new submission of the same text answers with, rather
 # than storing the text again. A discarded record is judged again when its text comes back, and a tombstoned one
@@ -76,8 +77,9 @@ class RecalledRevision:
 
 class ReleaseReader(Protocol):
     async def current_id(self) -> int:
-        """The caller's org release that the request pins. Read it once at the start of a request and pass it
-        to every query of that request."""
+        """The caller's org release that the request pins. Read it once per request, as the first statement of the
+        transaction the request reads in, and pass it to every query of that request. A request may do work that
+        reads nothing before it, such as embedding a query."""
         ...
 
 
@@ -91,10 +93,13 @@ class KnowledgeReader(Protocol):
         ...
 
     async def recalled(self, revision_ids: Collection[int], release_id: int) -> list[RecalledRevision]:
-        """Those of revision_ids that are still active, live at release_id and visible to the caller, in no particular
-        order; an id that is not is left out. memory_recall builds its answer from this read only, and makes it last,
-        so a revision retracted, held or deleted after its search is not answered. Raises StoreError for a live
-        revision with no decision record: every revision is added by a confirm, which cannot commit without one."""
+        """Those of revision_ids that are still active, live at release_id and in the caller's own scopes, in no
+        particular order; an id that is not is left out. Admin review does not widen it. memory_recall builds its answer from this read only, and makes it last,
+        so a revision retracted, held or deleted after its search is not answered.
+
+        Raises StoreError for a returned revision whose adding release has no decision record. The schema requires
+        one for every confirm release, so such a revision was added by some other release, which is a data error. It
+        fails the whole read, even when the revision is a candidate the answer would not have kept."""
         ...
 
 
@@ -255,25 +260,26 @@ class RevisionIndex(Protocol):
 
 
 class RevisionSearch(Protocol):
-    """Search over the indexed revisions the caller may see. scope_type narrows a search to the caller's own scope of
-    that type; it never names a scope, so it cannot widen one. Both searches apply the caller's scopes, scope_type and
-    the release before they rank or limit, so a row the caller may not see neither takes a place nor moves a score."""
+    """Search over the indexed revisions in the caller's own scopes: its personal scope, its team's and its org's.
+    Admin review does not widen a search. scope_type narrows a search to the caller's own scope of that type; it never
+    names a scope, so it cannot widen one. Both searches apply the caller's scopes, scope_type and the release before
+    they rank or limit, so a row the caller may not see neither takes a place nor moves a score."""
 
     async def by_terms(
-        self, terms: Collection[str], release_id: int, *, scope_type: ScopeType | None = None, limit: int
+        self, terms: Collection[str], release_id: int, *, scope_type: ScopeType | None = None, k: int
     ) -> list[KeywordHit]:
-        """The limit revisions with the best BM25 score for terms, best first, by revision_id on a tie: active, live
-        at release_id, visible to the caller, indexed, and of scope_type when it is given. The document count, the
+        """The k revisions with the best BM25 score for terms, best first, by revision_id on a tie: active, live
+        at release_id, in the caller's own scopes, indexed, and of scope_type when it is given. The document count, the
         average length and each term's document frequency are counted over exactly those revisions, at the same
         moment, so adding or removing a row outside them changes no score. Each distinct term counts once. No terms
-        give no hits."""
+        give no hits. Raises TypeError for a single str, which would otherwise be read as its letters."""
         ...
 
     async def nearest(
         self, emb: Vector, release_id: int, *, model: str, k: int, scope_type: ScopeType | None = None
     ) -> list[Neighbour]:
-        """The k active revisions live at release_id, visible to the caller, embedded by model and of scope_type when
-        it is given, closest to emb by cosine distance, closest first, and by revision_id on a tie. The search is
+        """The k active revisions live at release_id, in the caller's own scopes, embedded by model and of scope_type
+        when it is given, closest to emb by cosine distance, closest first, and by revision_id on a tie. The search is
         exact.
 
         Raises ValueError for a query vector the store cannot compare, a zero vector included: its distance to

@@ -76,6 +76,11 @@ def callers() -> list[CallerPrincipal]:
     ]
 
 
+def caller_id(who: CallerPrincipal) -> str:
+    """A test id for a caller case."""
+    return f"{who.org_id}-{who.principal_id}-{who.role}"
+
+
 def caller(org: str = "acme-org", principal: str = "bob") -> CallerPrincipal:
     return next(c for c in callers() if c.org_id == org and c.principal_id == principal)
 
@@ -111,30 +116,32 @@ def _int(value: object) -> int:
     return value
 
 
-def _first_int(row: tuple[object, ...] | None) -> int:
+def first_int(row: tuple[object, ...] | None) -> int:
     assert row is not None
     return _int(row[0])
 
 
 def current_release(conn: Connection, org: str) -> int:
-    return _first_int(
+    return first_int(
         conn.execute("SELECT current_release_id FROM release_pointers WHERE org_id = %s", (org,)).fetchone()
     )
 
 
-def add_release(conn: Connection, org: str) -> int:
-    """The org's next release: init when it has none, otherwise a hold release on top of the last one.
-    The pointer is not moved."""
+def add_release(conn: Connection, org: str, action: str | None = None) -> int:
+    """The org's next release: action on top of its last one, by default init when it has none and otherwise a hold.
+    A confirm release gets change_set_id 0 and no decision record; recall_db.confirm adds one. The pointer is not
+    moved."""
     last = conn.execute(
         "SELECT release_id, release_seq FROM releases WHERE org_id = %s ORDER BY release_seq DESC LIMIT 1", (org,)
     ).fetchone()
-    parent, seq, action = (None, 0, "init") if last is None else (_int(last[0]), _int(last[1]) + 1, "hold")
+    parent, seq = (None, 0) if last is None else (_int(last[0]), _int(last[1]) + 1)
+    chosen = action if action is not None else "init" if last is None else "hold"
     row = conn.execute(
-        "INSERT INTO releases (org_id, release_seq, parent_release_id, release_action, decided_by)"
-        " VALUES (%s, %s, %s, %s, 'engine') RETURNING release_id",
-        (org, seq, parent, action),
+        "INSERT INTO releases (org_id, release_seq, parent_release_id, change_set_id, release_action, decided_by)"
+        " VALUES (%s, %s, %s, %s, %s, 'engine') RETURNING release_id",
+        (org, seq, parent, 0 if chosen == "confirm" else None, chosen),
     ).fetchone()
-    return _first_int(row)
+    return first_int(row)
 
 
 def add_org(conn: Connection, org: str) -> int:
@@ -160,7 +167,7 @@ def add_revision(
         " VALUES (nextval('knowledge_id_seq'), 1, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING revision_id",
         (scope.org_id, scope.scope_type, scope.owner_id, text, text, text.encode(), status, from_release, to_release),
     ).fetchone()
-    return _first_int(row)
+    return first_int(row)
 
 
 async def open_test_pool(app_url: str, settings: PoolSettings) -> AsyncPool:

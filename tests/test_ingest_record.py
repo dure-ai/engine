@@ -17,7 +17,7 @@ from psycopg import sql
 from dure_mem.app import ingest_service
 from dure_mem.app.ingest_service import Admitted, IngestService, LeaseHold, RecordOutcome
 from dure_mem.config import LlmSettings, PoolSettings, UpstageEndpoint
-from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
+from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac
 from dure_mem.domain.tokens import Scope
 from dure_mem.errors import DureError, LlmFailureReason, NoTimeForCallError, StoreAccessError, StoreError
@@ -29,7 +29,7 @@ from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.transport import HttpResponse
 from dure_mem.ports.deadline import REQUEST_DEADLINE
 from dure_mem.ports.ledger import LedgerPurpose
-from dure_mem.ports.llm import Condition, ExtractedClaimDraft, Extraction, LlmPort
+from dure_mem.ports.llm import ExtractedClaimDraft, Extraction, LlmPort
 from dure_mem.ports.store import Lease, LiveRecord, NewRecord, RecordWriter
 from tests.async_barrier import Barrier
 from tests.auth_world import MemoryAudit

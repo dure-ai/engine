@@ -1,14 +1,14 @@
 """The memory_record MCP tool: its arguments, its answer and the order of its steps, storing, judging and proposing."""
 
 from collections.abc import Awaitable, Callable
-from typing import Annotated, Literal
+from typing import Annotated
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from dure_mem.adapters.mcp.entry import DureMCPServer, tool_caller
 from dure_mem.app.ingest_service import MAX_TEXT_CHARS, TOOL, IngestService, Judged, RecordOutcome
-from dure_mem.domain.models import CallerPrincipal
+from dure_mem.domain.models import CallerPrincipal, ScopeType
 
 # Makes the proposal of a judged record's candidates and ends its judging.
 Propose = Callable[[CallerPrincipal, Judged], Awaitable[RecordOutcome]]
@@ -27,7 +27,7 @@ def add_record_tool(mcp: DureMCPServer, ingest: IngestService, propose: Propose)
     async def memory_record(
         ctx: Context,
         text: Annotated[str, Field(min_length=1, max_length=MAX_TEXT_CHARS)],
-        scope: Literal["personal", "team", "org"] = "team",
+        scope: ScopeType = "team",
         external_doc_id: Annotated[str | None, Field(min_length=1, max_length=512)] = None,
     ) -> dict[str, object]:
         caller = tool_caller(ctx)

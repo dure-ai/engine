@@ -19,7 +19,7 @@ from typing import get_args
 from psycopg import sql
 
 from dure_mem.domain.access import Admission
-from dure_mem.domain.models import HmacKey, KnowledgeRevision, ScopeRef, ScopeType
+from dure_mem.domain.models import Condition, HmacKey, KnowledgeRevision, ScopeRef, ScopeType
 from dure_mem.domain.terms import doc_len, passage_terms
 from dure_mem.domain.text_norm import embed_text_hmac
 from dure_mem.errors import (
@@ -42,7 +42,6 @@ from dure_mem.infra.postgres.session import Query, Session
 from dure_mem.infra.postgres.vector_ops import check_model, parse_vector, vector_literal
 from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRefusal
 from dure_mem.ports.embedder import Vector
-from dure_mem.ports.llm import Condition
 from dure_mem.ports.store import (
     DecisionMode,
     Lease,
@@ -150,20 +149,20 @@ class _RecalledRow:
 
 
 def _condition(revision_id: int, item: object) -> Condition:
-    match item:
-        case {"key": str(key), "value": str(value), "quote_text": str(quote)}:
-            return Condition(key, value, quote)
-        case _:
-            raise StoreError(f"a condition of revision {revision_id} is not {{key, value, quote_text}}")
+    try:
+        return Condition.from_json(item)
+    except ValueError as e:
+        raise StoreError(f"revision {revision_id}: {e}") from e
 
 
-# The final read of a recall joins each revision to the decision record of the release that added it. The filters
-# are applied inside, on knowledge_revisions alone, where their column names are not shared with decision_records.
+# The final read of a recall: the revision columns every read returns, the ones only recall answers with, and the
+# decision mode of the release that added the revision. The decision record is read in a subquery, so the filters and
+# the columns of the outer query name knowledge_revisions alone, though decision_records has an org and scope too.
 _RECALLED = sql.SQL(
-    "SELECT k.revision_id, k.knowledge_id, k.org_id, k.scope_type, k.owner_id, k.claim_text, k.quote_text,"
-    + " k.conditions, k.source_record_ids, k.external_source_ids, d.decision_mode"
-    + " FROM (SELECT * FROM knowledge_revisions WHERE revision_id = ANY(%(ids)s) AND {scope} AND {live}) AS k"
-    + " LEFT JOIN decision_records AS d ON d.release_id = k.from_release_id"
+    "SELECT {columns}, conditions, source_record_ids, external_source_ids,"
+    + " (SELECT d.decision_mode FROM decision_records AS d"
+    + "   WHERE d.release_id = k.from_release_id AND d.org_id = k.org_id) AS decision_mode"
+    + " FROM knowledge_revisions AS k WHERE revision_id = ANY(%(ids)s::bigint[]) AND {scope} AND {live}"
 )
 
 
@@ -177,8 +176,9 @@ class PgKnowledge:
             wanted = list(revision_ids)
             if not wanted:
                 return []
-            scope, params = scope_filter(self._admission)
-            query = _RECALLED.format(scope=scope, live=LIVE_AT)
+            # The caller's own scopes, as for the searches: admin review does not widen a recall.
+            scope, params = own_scope_filter(self._admission)
+            query = _RECALLED.format(columns=_REVISION_COLUMNS, scope=scope, live=LIVE_AT)
             rows = await self._session.rows(query, {**params, "release_id": release_id, "ids": wanted}, _RecalledRow)
             return [row.to_recalled() for row in rows]
 

@@ -12,8 +12,8 @@ from dure_mem.domain.access import can_see_scope
 from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.uow import PgStore
-from tests.recall_db import add_passage, confirm, new_release, publish
-from tests.store_db import ORGS, Seeded, buckets, caller, callers
+from tests.recall_db import in_every_bucket
+from tests.store_db import Seeded, buckets, caller, caller_id, callers
 
 pytestmark = pytest.mark.anyio
 
@@ -85,15 +85,11 @@ RECALL_CALLERS = callers()
 
 @pytest.fixture
 def indexed(seeded: Seeded) -> dict[int, ScopeRef]:
-    """One indexed passage with the same text in every bucket, live at each org's pointer."""
     with psycopg.connect(seeded.db.migrator_url) as conn:
-        made = {add_passage(conn, b, "shared rollout plan", release=confirm(conn, b)): b for b in buckets()}
-        for org in ORGS:
-            publish(conn, org, new_release(conn, org, "hold"))
-    return made
+        return in_every_bucket(conn, "shared rollout plan")
 
 
-@pytest.mark.parametrize("who", RECALL_CALLERS, ids=[f"{c.org_id}-{c.principal_id}-{c.role}" for c in RECALL_CALLERS])
+@pytest.mark.parametrize("who", RECALL_CALLERS, ids=[caller_id(c) for c in RECALL_CALLERS])
 async def test_recall_matches_the_oracle(store: PgStore, indexed: dict[int, ScopeRef], who: CallerPrincipal) -> None:
     recall = await RecallService(store, HashEmbedder()).recall(who, "shared rollout plan", k=50)
 

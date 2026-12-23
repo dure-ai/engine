@@ -2,8 +2,13 @@
 candidates by exact cosine distance over knowledge_revisions.emb, and the nearest revisions in one scope that judging
 compares a claim with.
 
-Both put the caller's scopes, the optional scope type and the pinned release in the WHERE clause of the rows they
-rank, so a row the caller may not see takes no place in a list and adds nothing to a statistic."""
+Both put the caller's own scopes, the optional scope type and the pinned release in the WHERE clause of the rows they
+rank, so a row the caller may not see takes no place in a list and adds nothing to a statistic. Admin review does not
+widen a search: it opens other scopes only to the tools that review them.
+
+A revision is searched once it is indexed, which keyword search tells by emb_model being set (indexing writes the
+vector and the terms together) and vector search by emb_model being the query's model, since vectors of two models
+cannot be compared."""
 
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
@@ -12,13 +17,13 @@ from typing import get_args
 from psycopg import sql
 
 from dure_mem.domain.access import Admission
-from dure_mem.domain.models import ScopeRef, ScopeType
+from dure_mem.domain.models import Condition, ScopeRef, ScopeType
 from dure_mem.errors import StoreError
-from dure_mem.infra.postgres.scope_sql import LIVE_AT, SAME_SCOPE, check_visible, scope_filter, scope_params
+from dure_mem.infra.postgres.scope_sql import LIVE_AT, SAME_SCOPE, check_visible, own_scope_filter, scope_params
 from dure_mem.infra.postgres.session import Session
 from dure_mem.infra.postgres.vector_ops import check_model, vector_literal
 from dure_mem.ports.embedder import Vector
-from dure_mem.ports.llm import Condition, ExistingKnowledgeBrief
+from dure_mem.ports.llm import ExistingKnowledgeBrief
 from dure_mem.ports.store import KeywordHit, Neighbour
 
 # BM25's usual parameters: k1 sets how fast a repeated term stops adding, b how much a long passage is discounted.
@@ -29,7 +34,8 @@ BM25_B = 0.75
 # covers; N, the average length and each term's document frequency are counted over it alone. hits repeats the scope
 # filters on revision_terms, whose own scope columns let the lookup stay within the caller's rows. The idf is the
 # form that is never negative, ln(1 + (N - df + 0.5) / (df + 0.5)). Each revision's sum runs in term order, so the
-# same rows always add up to the same float.
+# same rows always add up to the same float. A row in hits has a term, so its doc_len is at least 1 and the average
+# over the corpus that holds it is above 0: the length division needs no guard.
 _BM25 = sql.SQL(
     """WITH corpus AS (
          SELECT revision_id, doc_len FROM knowledge_revisions
@@ -44,12 +50,12 @@ _BM25 = sql.SQL(
        df AS (SELECT term, count(*)::float8 AS df FROM hits GROUP BY term)
        SELECT h.revision_id,
               sum(ln(1 + (s.n - df.df + 0.5) / (df.df + 0.5)) * h.tf * (%(k1)s + 1)
-                  / (h.tf + %(k1)s * (1 - %(b)s + %(b)s * c.doc_len / NULLIF(s.avgdl, 0)))
+                  / (h.tf + %(k1)s * (1 - %(b)s + %(b)s * c.doc_len / s.avgdl))
                   ORDER BY h.term) AS score
        FROM hits AS h JOIN df USING (term) JOIN corpus AS c USING (revision_id) CROSS JOIN stats AS s
        GROUP BY h.revision_id
        ORDER BY score DESC, h.revision_id
-       LIMIT %(limit)s"""
+       LIMIT %(k)s"""
 )
 
 # Ordering on the plain column keeps the search exact: the optional HNSW index in 001 is on a halfvec expression,
@@ -74,6 +80,16 @@ def _narrowed(scope_type: ScopeType | None) -> tuple[sql.SQL, dict[str, str]]:
 def _check_count(name: str, value: int) -> None:
     if value < 1:
         raise ValueError(f"{name} must be at least 1, got {value}")
+
+
+def _distinct_terms(terms: Collection[str]) -> list[str]:
+    """terms once each, in the order given. A str is a Collection[str] of its letters, so one is refused."""
+    if isinstance(terms, str):
+        raise TypeError("terms must be a collection of terms, not one string")
+    wanted = list(dict.fromkeys(terms))
+    if any(not isinstance(term, str) or not term for term in wanted):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueError("every term must be a non-empty string")
+    return wanted
 
 
 def _conditions(stored: object) -> tuple[Condition, ...]:
@@ -108,34 +124,26 @@ class _ScopeNeighbourRow:
 
 @dataclass(frozen=True)
 class PgRevisionSearch:
-    """Search over the indexed revisions the caller may see."""
+    """Search over the indexed revisions in the caller's own scopes."""
 
     _session: Session
     _admission: Admission
 
     async def by_terms(
-        self, terms: Collection[str], release_id: int, *, scope_type: ScopeType | None = None, limit: int
+        self, terms: Collection[str], release_id: int, *, scope_type: ScopeType | None = None, k: int
     ) -> list[KeywordHit]:
         with self._session.guarded():
-            _check_count("limit", limit)
-            wanted = list(dict.fromkeys(terms))
-            if any(not isinstance(term, str) or not term for term in wanted):  # pyright: ignore[reportUnnecessaryIsInstance]
-                raise ValueError("every term must be a non-empty string")
+            # Every argument is checked before the empty-terms answer, so a bad call fails the same way with or
+            # without terms.
+            _check_count("k", k)
+            wanted = _distinct_terms(terms)
             narrow, narrow_params = _narrowed(scope_type)
             if not wanted:
                 return []
-            scope, params = scope_filter(self._admission)
+            scope, params = own_scope_filter(self._admission)
             query = _BM25.format(scope=scope, narrow=narrow, live=LIVE_AT)
-            params = {
-                **params,
-                **narrow_params,
-                "release_id": release_id,
-                "terms": wanted,
-                "k1": BM25_K1,
-                "b": BM25_B,
-                "limit": limit,
-            }
-            return await self._session.rows(query, params, KeywordHit)
+            params = {**params, **narrow_params, "release_id": release_id, "terms": wanted, "k1": BM25_K1, "b": BM25_B}
+            return await self._session.rows(query, {**params, "k": k}, KeywordHit)
 
     async def nearest(
         self, emb: Vector, release_id: int, *, model: str, k: int, scope_type: ScopeType | None = None
@@ -145,7 +153,7 @@ class PgRevisionSearch:
             check_model(model)
             literal = vector_literal(emb)
             narrow, narrow_params = _narrowed(scope_type)
-            scope, params = scope_filter(self._admission)
+            scope, params = own_scope_filter(self._admission)
             query = _NEAREST.format(scope=scope, narrow=narrow, live=LIVE_AT)
             params = {**params, **narrow_params, "release_id": release_id, "model": model, "query": literal, "k": k}
             return await self._session.rows(query, params, Neighbour)

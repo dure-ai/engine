@@ -2,46 +2,41 @@
 final read returns and checks every item's scope before it leaves."""
 
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
-from typing import override
+from typing import get_args, override
 
 import psycopg
 import pytest
 
-from dure_mem.app.recall_service import Recall, RecallService
+from dure_mem.app.recall_service import MAX_K, MAX_QUERY_CHARS, Recall, RecallService
 from dure_mem.domain.models import ScopeRef
+from dure_mem.domain.terms import index_terms
 from dure_mem.errors import (
     DureError,
     LlmFailureReason,
     LlmUnavailableError,
     NoTimeForCallError,
-    StoreAccessError,
+    StoreError,
+    StoreUnavailableError,
 )
 from dure_mem.infra.hash_embedder import HashEmbedder
-from dure_mem.infra.postgres.repos import PgKnowledge
+from dure_mem.infra.postgres.repos import PgKnowledge, PgReleases
 from dure_mem.infra.postgres.search_repo import PgRevisionSearch
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.embedder import EmbeddedPassages, EmbeddedQuery
 from dure_mem.ports.store import KeywordHit, RecalledRevision
-from tests.recall_db import confirmed, retract, supersede
-from tests.store_db import Seeded, caller
+from tests.recall_db import ACME, BOB_PERSONAL, TEAM_A, confirmed, retract, supersede
+from tests.store_db import Seeded, caller, current_release, terminate_app_connections
 
 pytestmark = pytest.mark.anyio
 
 BOB = caller()
-TEAM_A = ScopeRef("acme-org", "team", "team-a")
-BOB_PERSONAL = ScopeRef("acme-org", "personal", "bob")
-ACME = ScopeRef("acme-org", "org", "*")
 
 
-def current_release(seeded: Seeded) -> int:
+def acme_release(seeded: Seeded) -> int:
     with psycopg.connect(seeded.db.migrator_url) as conn:
-        row = conn.execute("SELECT current_release_id FROM release_pointers WHERE org_id = 'acme-org'").fetchone()
-    assert row is not None
-    value = row[0]
-    assert isinstance(value, int)
-    return value
+        return current_release(conn, "acme-org")
 
 
 def ids(recall: Recall) -> list[int]:
@@ -68,7 +63,7 @@ async def test_the_answer_carries_the_release_it_read(
 ) -> None:
     recall = await service.recall(BOB, "deploy friday", k=6)
 
-    assert recall.release_id == current_release(seeded)
+    assert recall.release_id == acme_release(seeded)
 
 
 async def test_the_best_match_comes_first_and_k_limits_the_items(
@@ -117,7 +112,7 @@ async def test_an_nfd_query_is_searched_by_its_nfc_terms(
     monkeypatch.setattr(PgRevisionSearch, "by_terms", spy)
     recall = await service.recall(BOB, unicodedata.normalize("NFD", "배포 일정"), k=6)
 
-    assert [sorted(terms) for terms in seen] == [["배포", "일정"]]
+    assert [sorted(terms) for terms in seen] == [sorted(index_terms("배포 일정"))]
     assert ids(recall) == [revision]
 
 
@@ -127,7 +122,7 @@ async def test_an_nfd_query_is_searched_by_its_nfc_terms(
 async def test_a_release_published_between_the_searches_is_not_seen(
     service: RecallService, seeded: Seeded, passages: dict[str, int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pinned = current_release(seeded)
+    pinned = acme_release(seeded)
     published: dict[str, int] = {}
     original = PgRevisionSearch.nearest
 
@@ -147,9 +142,11 @@ async def test_a_release_published_between_the_searches_is_not_seen(
     assert published["revision"] not in ids(recall)
 
 
-async def test_a_revision_retracted_after_the_searches_is_not_answered(
-    service: RecallService, seeded: Seeded, passages: dict[str, int], monkeypatch: pytest.MonkeyPatch
+@pytest.fixture
+def freeze_retracted_before_the_final_read(
+    seeded: Seeded, passages: dict[str, int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Retract "freeze" after both searches have run, just before the final read."""
     original = PgKnowledge.recalled
 
     async def retract_first(self: PgKnowledge, *args: object, **kw: object) -> object:
@@ -158,23 +155,22 @@ async def test_a_revision_retracted_after_the_searches_is_not_answered(
         return await original(self, *args, **kw)  # pyright: ignore[reportArgumentType]
 
     monkeypatch.setattr(PgKnowledge, "recalled", retract_first)
+
+
+@pytest.mark.usefixtures("freeze_retracted_before_the_final_read")
+async def test_a_revision_retracted_after_the_searches_is_not_answered(
+    service: RecallService, passages: dict[str, int]
+) -> None:
     recall = await service.recall(BOB, "deploy freeze friday", k=6)
 
     assert passages["freeze"] not in ids(recall)
     assert passages["window"] in ids(recall)
 
 
+@pytest.mark.usefixtures("freeze_retracted_before_the_final_read")
 async def test_items_dropped_by_the_final_read_leave_room_for_the_next_candidates(
-    service: RecallService, seeded: Seeded, passages: dict[str, int], monkeypatch: pytest.MonkeyPatch
+    service: RecallService, passages: dict[str, int]
 ) -> None:
-    original = PgKnowledge.recalled
-
-    async def retract_first(self: PgKnowledge, *args: object, **kw: object) -> object:
-        with psycopg.connect(seeded.db.migrator_url) as conn:
-            retract(conn, passages["freeze"])
-        return await original(self, *args, **kw)  # pyright: ignore[reportArgumentType]
-
-    monkeypatch.setattr(PgKnowledge, "recalled", retract_first)
     recall = await service.recall(BOB, "deploy freeze friday", k=2)
 
     assert ids(recall) == [passages["window"], passages["lunch"]]
@@ -195,7 +191,7 @@ async def test_an_item_outside_the_callers_scopes_fails_the_call(
 
     monkeypatch.setattr(PgKnowledge, "recalled", leaking)
 
-    with pytest.raises(StoreAccessError, match="outside the caller's scopes"):
+    with pytest.raises(StoreError, match="outside the caller's scopes"):
         _ = await service.recall(BOB, "deploy friday", k=6)
 
 
@@ -248,6 +244,10 @@ EMBED_RETRYABLE: dict[LlmFailureReason, bool] = {
 }
 
 
+def test_every_embedding_failure_reason_has_an_answer() -> None:
+    assert set(EMBED_RETRYABLE) == set(get_args(LlmFailureReason))
+
+
 @pytest.mark.parametrize(("reason", "retryable"), EMBED_RETRYABLE.items())
 async def test_an_embedding_failure_answers_embedding_unavailable(
     store: PgStore, reason: LlmFailureReason, retryable: bool
@@ -261,6 +261,7 @@ async def test_an_embedding_failure_answers_embedding_unavailable(
         None,
     )
     assert isinstance(e.value.__cause__, LlmUnavailableError)
+    assert e.value.message == f"the query could not be embedded ({reason})"
 
 
 async def test_an_unusable_query_embedding_fails_before_the_search(
@@ -294,3 +295,118 @@ async def test_the_query_embedding_is_charged_to_the_callers_personal_scope(stor
     _ = await RecallService(store, Recording()).recall(BOB, "deploy", k=6)
 
     assert scopes == [BOB_PERSONAL]
+
+
+# Arguments are checked before the query is paid for
+
+
+INVALID: list[tuple[str, dict[str, object], str]] = [
+    ("deploy \x00", {}, "query"),
+    # U+FB2C has a canonical decomposition of three code points, so NFC makes this query three times as long.
+    ("\ufb2c" * (MAX_QUERY_CHARS // 2), {}, "query"),
+    ("deploy", {"k": 0}, "k"),
+    ("deploy", {"k": -1}, "k"),
+    ("deploy", {"k": MAX_K + 1}, "k"),
+    ("deploy", {"k": True}, "k"),
+    ("deploy", {"scope_type": "all"}, "scope"),
+]
+
+
+@pytest.mark.parametrize(
+    ("query", "arguments", "field"), INVALID, ids=["nul", "longer-in-nfc", "k-0", "k-negative", "k-51", "k-true", "scope"]
+)
+async def test_an_invalid_argument_is_refused_before_the_query_is_embedded(
+    store: PgStore, query: str, arguments: dict[str, object], field: str
+) -> None:
+    embedder = HashEmbedder()
+
+    with pytest.raises(DureError) as e:
+        _ = await RecallService(store, embedder).recall(BOB, query, **{"k": 6, **arguments})  # pyright: ignore[reportArgumentType]
+
+    assert (e.value.error_code, e.value.field) == ("INVALID_ARGUMENT", field)
+    assert embedder.calls == []
+
+
+async def test_a_query_of_the_longest_length_in_nfc_is_taken(service: RecallService) -> None:
+    recall = await service.recall(BOB, "a" * MAX_QUERY_CHARS, k=6)
+
+    assert recall.abstained is True
+
+
+@pytest.mark.parametrize("k", [1, 2, MAX_K])
+async def test_k_is_the_most_items_and_fewer_matches_give_fewer(
+    service: RecallService, passages: dict[str, int], k: int
+) -> None:
+    recall = await service.recall(BOB, "deploy freeze friday", k=k)
+
+    assert len(recall.items) == min(k, len(passages))
+
+
+# One release per request, read once; a lost read runs again without a second embedding
+
+
+async def test_the_release_is_read_once_by_the_first_statement_of_the_only_read(
+    service: RecallService, passages: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def recorded[**P, R](name: str, method: Callable[P, R]) -> Callable[P, R]:
+        def wrapper(*args: P.args, **kw: P.kwargs) -> R:
+            calls.append(name)
+            return method(*args, **kw)
+
+        return wrapper
+
+    monkeypatch.setattr(PgStore, "read", recorded("read", PgStore.read))
+    monkeypatch.setattr(PgReleases, "current_id", recorded("current_id", PgReleases.current_id))
+    monkeypatch.setattr(PgRevisionSearch, "by_terms", recorded("by_terms", PgRevisionSearch.by_terms))
+    monkeypatch.setattr(PgRevisionSearch, "nearest", recorded("nearest", PgRevisionSearch.nearest))
+    monkeypatch.setattr(PgKnowledge, "recalled", recorded("recalled", PgKnowledge.recalled))
+
+    _ = await service.recall(BOB, "deploy friday", k=6)
+
+    assert calls == ["read", "current_id", "by_terms", "nearest", "recalled"]
+
+
+async def test_a_lost_read_runs_again_at_the_release_current_then_without_a_second_embedding(
+    store: PgStore, seeded: Seeded, passages: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    embedder = HashEmbedder()
+    published: dict[str, int] = {}
+    original = PgRevisionSearch.nearest
+
+    async def lose_first(self: PgRevisionSearch, *args: object, **kw: object) -> object:
+        if not published:
+            with psycopg.connect(seeded.db.migrator_url) as conn:
+                published["release"], published["revision"] = supersede(
+                    conn, passages["freeze"], TEAM_A, "deploy freeze on friday afternoons"
+                )
+            terminate_app_connections(seeded.db.migrator_url, seeded.db.name)
+        return await original(self, *args, **kw)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(PgRevisionSearch, "nearest", lose_first)
+    recall = await RecallService(store, embedder).recall(BOB, "deploy freeze on friday afternoons", k=6)
+
+    assert recall.release_id == published["release"]
+    assert published["revision"] in ids(recall)
+    assert passages["freeze"] not in ids(recall)
+    assert embedder.calls == [("query", 1)]
+
+
+async def test_a_read_lost_twice_is_store_unavailable_and_retryable(
+    store: PgStore, seeded: Seeded, passages: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    embedder = HashEmbedder()
+    original = PgRevisionSearch.nearest
+
+    async def lose_every_time(self: PgRevisionSearch, *args: object, **kw: object) -> object:
+        terminate_app_connections(seeded.db.migrator_url, seeded.db.name)
+        return await original(self, *args, **kw)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(PgRevisionSearch, "nearest", lose_every_time)
+
+    with pytest.raises(StoreUnavailableError) as e:
+        _ = await RecallService(store, embedder).recall(BOB, "deploy", k=6)
+
+    assert e.value.retryable is True
+    assert embedder.calls == [("query", 1)]

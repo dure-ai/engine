@@ -10,8 +10,8 @@ once more against the caller before the answer leaves.
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import partial
 from types import MappingProxyType
+from typing import get_args
 
 from dure_mem.domain.access import can_see_scope, own_scope
 from dure_mem.domain.models import CallerPrincipal, ScopeType
@@ -23,7 +23,7 @@ from dure_mem.errors import (
     LlmFailureReason,
     LlmUnavailableError,
     NoTimeForCallError,
-    StoreAccessError,
+    StoreError,
 )
 from dure_mem.ports.embedder import EmbedderPort, Vector
 from dure_mem.ports.store import RecalledRevision, StorePort, UnitOfWork
@@ -38,8 +38,11 @@ DEFAULT_K = 6
 # larger one.
 CANDIDATE_DEPTH = MAX_K
 
-# Whether a caller may send a recall again after its query embedding failed for this reason. A rate limit or a
-# provider error may pass on a later try; the cost cap and an unusable answer fail the same way again.
+# Whether a caller may send a recall again after its query embedding failed for this reason. A rate limit may pass on
+# a later try. llm_error is every other provider status, so it covers a 5xx, which may pass, and a 4xx such as a
+# revoked key, which will not; the embedder does not tell the two apart yet. The cost cap counts what this process has
+# spent since it started, so a refused call is refused again until a restart, except for the part of the cap held by
+# calls still running. An unusable answer to the same text is likely to come again.
 _EMBEDDING_RETRYABLE: Mapping[LlmFailureReason, bool] = MappingProxyType(
     {"llm_rate_limited": True, "llm_error": True, "budget_exceeded": False, "invalid_response": False}
 )
@@ -73,32 +76,12 @@ def _item_json(item: RecalledRevision) -> dict[str, object]:
         "quote_text": item.quote_text,
         # The type only: the owner of a visible scope is the caller, the caller's team or the whole org.
         "scope": item.scope.scope_type,
-        "conditions": [{"key": c.key, "value": c.value, "quote_text": c.quote_text} for c in item.conditions],
+        "conditions": [c.to_json() for c in item.conditions],
         "source_record_ids": list(item.source_record_ids),
         "external_source_ids": list(item.external_source_ids),
         "decision_mode": item.decision_mode,
         "canon_ahead": None,  # set only by the canon path, which the engine does not run yet
     }
-
-
-async def _search(  # noqa: PLR0913 - each is a different part of one search
-    uow: UnitOfWork,
-    *,
-    terms: tuple[str, ...],
-    vector: Vector,
-    model: str,
-    scope_type: ScopeType | None,
-    k: int,
-) -> Recall:
-    """One read at one release. It writes nothing, so the store may run it again on a new connection; a second run
-    pins the release again and keeps nothing from the first."""
-    release = await uow.releases.current_id()
-    keyword = await uow.revision_search.by_terms(terms, release, scope_type=scope_type, limit=CANDIDATE_DEPTH)
-    nearest = await uow.revision_search.nearest(vector, release, model=model, k=CANDIDATE_DEPTH, scope_type=scope_type)
-    order = fuse([hit.revision_id for hit in keyword], [hit.revision_id for hit in nearest])
-    # The final read covers every candidate, so one dropped since the searches leaves its place to the next.
-    found = {row.revision_id: row for row in await uow.knowledge.recalled(order, release)}
-    return Recall(release, tuple(found[i] for i in order if i in found)[:k])
 
 
 class RecallService:
@@ -110,18 +93,31 @@ class RecallService:
         self, caller: CallerPrincipal, query: str, *, scope_type: ScopeType | None = None, k: int = DEFAULT_K
     ) -> Recall:
         """The items caller may see that best match query, at most k, from caller's own scope of scope_type when it
-        is given. Raises DureError: INVALID_ARGUMENT for a blank query, NOT_ENOUGH_TIME when the request's time limit
-        leaves the query embedding too little time, EMBEDDING_UNAVAILABLE when the embedding fails."""
+        is given. Every argument is checked before the query is embedded, since the embedding is paid for. Raises
+        DureError: INVALID_ARGUMENT for a query that is blank, not valid Unicode, holds a NUL or is longer than
+        MAX_QUERY_CHARS in NFC, for an unknown scope_type and for a k outside 1..MAX_K; NOT_ENOUGH_TIME when the
+        request's time limit leaves the query embedding too little time; EMBEDDING_UNAVAILABLE when the embedding
+        fails."""
         text = _checked_query(query)
+        _check_scope_type(scope_type)
+        _check_k(k)
         vector = await self._embed(caller, text)
-        search = partial(
-            _search,
-            terms=tuple(sorted(index_terms(text))),
-            vector=vector,
-            model=self._embedder.passage_model,
-            scope_type=scope_type,
-            k=k,
-        )
+        terms = tuple(index_terms(text))
+        model = self._embedder.passage_model
+
+        async def search(uow: UnitOfWork) -> Recall:
+            # It writes nothing, so the store may run it again on a new connection; a second run pins the release
+            # again and keeps nothing from the first. The release is read by its first statement.
+            release = await uow.releases.current_id()
+            keyword = await uow.revision_search.by_terms(terms, release, scope_type=scope_type, k=CANDIDATE_DEPTH)
+            nearest = await uow.revision_search.nearest(
+                vector, release, model=model, k=CANDIDATE_DEPTH, scope_type=scope_type
+            )
+            order = fuse([hit.revision_id for hit in keyword], [hit.revision_id for hit in nearest])
+            # The final read covers every candidate, so one dropped since the searches leaves its place to the next.
+            found = {row.revision_id: row for row in await uow.knowledge.recalled(order, release)}
+            return Recall(release, tuple(found[i] for i in order if i in found)[:k])
+
         return _exported(caller, await self._store.read(caller, search))
 
     async def _embed(self, caller: CallerPrincipal, text: str) -> Vector:
@@ -140,14 +136,30 @@ class RecallService:
 
 
 def _checked_query(query: str) -> str:
-    """The query in NFC, or INVALID_ARGUMENT when it cannot be encoded or has nothing but white space."""
+    """The query in NFC, as it is embedded and split into terms, or INVALID_ARGUMENT. The length is counted in NFC,
+    since that is the text that is paid for and can be longer than what was sent."""
     try:
         text = nfc(query)
     except SurrogateError:
         raise DureError("INVALID_ARGUMENT", "the query is not valid Unicode text", field="query") from None
-    if fold_whitespace(text).strip() == "":
+    if not fold_whitespace(text):
         raise DureError("INVALID_ARGUMENT", "the query is blank", field="query")
+    if "\x00" in text:
+        raise DureError("INVALID_ARGUMENT", "the query contains a NUL character", field="query")
+    if len(text) > MAX_QUERY_CHARS:
+        raise DureError("INVALID_ARGUMENT", f"the query is longer than {MAX_QUERY_CHARS} characters", field="query")
     return text
+
+
+def _check_scope_type(scope_type: str | None) -> None:
+    if scope_type is not None and scope_type not in get_args(ScopeType):
+        raise DureError("INVALID_ARGUMENT", f"scope must be one of {get_args(ScopeType)}", field="scope")
+
+
+def _check_k(k: int) -> None:
+    # bool is an int in Python; True is not a count.
+    if isinstance(k, bool) or not 1 <= k <= MAX_K:
+        raise DureError("INVALID_ARGUMENT", f"k must be a whole number from 1 to {MAX_K}", field="k")
 
 
 def _exported(caller: CallerPrincipal, recall: Recall) -> Recall:
@@ -157,5 +169,5 @@ def _exported(caller: CallerPrincipal, recall: Recall) -> Recall:
     leaked = [item.revision_id for item in recall.items if not can_see_scope(caller, item.scope)]
     if leaked:
         logger.error("recall: the store returned revisions %s outside the caller's scopes", leaked)
-        raise StoreAccessError("the store returned a revision outside the caller's scopes")
+        raise StoreError("the store returned a revision outside the caller's scopes")
     return recall
