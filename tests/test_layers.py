@@ -204,7 +204,7 @@ SYNC_POOL_IMPORT = "from psycopg_pool import ConnectionPool\n"
 
 def _ruff_on(path: str, source: str) -> subprocess.CompletedProcess[str]:
     """ruff check on source as if it were the file at path, with the configuration that file gets."""
-    return subprocess.run(
+    return subprocess.run(  # noqa: S603 - this interpreter running ruff on text the test wrote
         [sys.executable, "-m", "ruff", "check", "--no-cache", "--stdin-filename", path, "-"],
         input=source,
         capture_output=True,
@@ -247,7 +247,7 @@ def test_no_module_in_src_is_excepted_from_the_sync_pool_rule() -> None:
     assert excepted == []
 
 
-# flake8-bandit (S) in pyproject.toml: on for the package, and for tests except what a test has to do.
+# flake8-bandit (S) in pyproject.toml: on for the package, and for tests except the rules listed there.
 SHELL_CALL = "import subprocess\n\nsubprocess.run('ls -l', shell=True, check=True)\n"
 ASSERTION = "def checked(value: int) -> None:\n    assert value\n"
 QUERY_FROM_A_VALUE = 'def query(table: str) -> str:\n    return f"SELECT * FROM {table}"\n'
@@ -272,16 +272,16 @@ def test_a_query_split_over_adjacent_literals_is_not_reported_in_src() -> None:
     assert result.stdout == "All checks passed!\n"
 
 
+def test_an_assertion_is_allowed_in_tests() -> None:
+    result = _ruff_on("tests/test_new.py", ASSERTION)
+
+    assert result.stdout == "All checks passed!\n"
+
+
 @pytest.mark.parametrize(
-    ("source", "rule"), [(ASSERTION, "S101"), (QUERY_FROM_A_VALUE, "S608")], ids=["assert", "query-from-a-value"]
+    ("source", "rule"), [(SHELL_CALL, "S602"), (QUERY_FROM_A_VALUE, "S608")], ids=["shell-call", "query-from-a-value"]
 )
-def test_what_a_test_has_to_do_is_allowed_in_tests(source: str, rule: str) -> None:
+def test_an_insecure_pattern_is_reported_in_tests_too(source: str, rule: str) -> None:
     result = _ruff_on("tests/test_new.py", source)
 
-    assert rule not in result.stdout
-
-
-def test_a_shell_call_is_reported_in_tests_too() -> None:
-    result = _ruff_on("tests/test_new.py", SHELL_CALL)
-
-    assert "S602" in result.stdout
+    assert rule in result.stdout

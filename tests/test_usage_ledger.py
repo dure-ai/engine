@@ -79,7 +79,7 @@ async def pool(fresh_db: DbUnderTest) -> AsyncIterator[AsyncPool]:
 
 def stored(db: DbUnderTest) -> list[dict[str, object]]:
     with psycopg.connect(db.migrator_url) as conn, conn.cursor(row_factory=dict_row) as cur:
-        return cur.execute(f"SELECT call_id, created_at, {STORED} FROM llm_usage_ledger ORDER BY call_id").fetchall()
+        return cur.execute(f"SELECT call_id, created_at, {STORED} FROM llm_usage_ledger ORDER BY call_id").fetchall()  # noqa: S608 - column names from the STORED constant
 
 
 def raw_record(db: DbUnderTest) -> int:
@@ -315,7 +315,7 @@ async def test_a_refused_row_does_not_reach_the_error_text(pool: AsyncPool, fres
     # is exercised.
     placeholders = ", ".join(f"%({name})s" for name in COLUMNS)
     with psycopg.connect(fresh_db.app_url) as conn, pytest.raises(psycopg.errors.CheckViolation) as driver:
-        _ = conn.execute(f"INSERT INTO llm_usage_ledger ({STORED}) VALUES ({placeholders})", ledger_params(refused))
+        _ = conn.execute(f"INSERT INTO llm_usage_ledger ({STORED}) VALUES ({placeholders})", ledger_params(refused))  # noqa: S608 - column names from the STORED and COLUMNS constants
     assert HMAC_START in str(driver.value)
 
     with pytest.raises(StoreError) as caught:

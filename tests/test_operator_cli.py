@@ -76,7 +76,7 @@ def execute(db: DbUnderTest, sql: str, *params: object) -> None:
 
 def snapshot(db: DbUnderTest) -> dict[str, list[tuple[object, ...]]]:
     """Every row the operator commands write, sorted, so "nothing changed" compares contents, not counts."""
-    return {table: query(db, f"SELECT * FROM {table} ORDER BY 1, 2") for table in TABLES}
+    return {table: query(db, f"SELECT * FROM {table} ORDER BY 1, 2") for table in TABLES}  # noqa: S608 - table names from the TABLES constant
 
 
 def issue(capsys: pytest.CaptureFixture[str], principal: str, *scopes: str) -> str:

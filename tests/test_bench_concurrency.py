@@ -737,7 +737,7 @@ print(hooks.to_thread_calls, hooks.executor_calls, hooks.slow_callbacks)
 
 def test_the_loop_hooks_count_hand_offs_and_slow_callbacks() -> None:
     """In a process of its own, since the hooks stay installed for the life of the process."""
-    out = subprocess.run(
+    out = subprocess.run(  # noqa: S603 - this interpreter running a constant script
         [sys.executable, "-c", HOOKS_PROBE], capture_output=True, text=True, check=True, cwd=Path(__file__).parents[1]
     ).stdout
     assert out.split() == ["2", "1", "1"]
