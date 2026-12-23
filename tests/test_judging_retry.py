@@ -12,11 +12,12 @@ import pytest
 
 from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.server import create_app
-from dure_mem.app.ingest_service import Admitted, IngestService, RecordOutcome
+from dure_mem.app.ingest_service import Admitted, IngestService, Judged, RecordOutcome
 from dure_mem.app.judging_retry import JudgingRetry, RetrySettings, log_admin_notice
 from dure_mem.domain.models import CallerPrincipal, HmacKey, InternalCapability, ScopeRef, ScopeType
 from dure_mem.domain.tokens import Role, Scope
 from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError, NoTimeForCallError, StoreAccessError
+from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.pool import AsyncPool
 from dure_mem.infra.postgres.retry_queue import PgRetryQueue, author_caller
 from dure_mem.infra.postgres.uow import PgStore
@@ -81,14 +82,15 @@ class StepLlm(FakeLlm):
 
 @dataclass
 class Judging:
-    """A stand-in for judging that ends the record's judging as judging will: mark_judged under the lease it was given.
-    before, when set, runs first in each call (taken in order), to make the judge slow or fail."""
+    """A stand-in for the step that makes the proposal, which ends the record's judging as that step will: mark_judged
+    under the lease it was given. before, when set, runs first in each call (taken in order), to make it slow or
+    fail."""
 
     store: PgStore
     before: list[Before | None] = field(default_factory=list)
-    seen: list[tuple[CallerPrincipal, Admitted]] = field(default_factory=list)
+    seen: list[tuple[CallerPrincipal, Judged]] = field(default_factory=list)
 
-    async def __call__(self, who: CallerPrincipal, admitted: Admitted) -> RecordOutcome:
+    async def __call__(self, who: CallerPrincipal, admitted: Judged) -> RecordOutcome:
         self.seen.append((who, admitted))
         step = self.before.pop(0) if self.before else None
         if isinstance(step, Exception):
@@ -116,11 +118,17 @@ class Rig:
     pool: AsyncPool
     notices: Notices = field(default_factory=Notices)
 
-    def ingest(self, llm: FakeLlm) -> IngestService:
-        return IngestService(self.store, llm, MemoryAudit(), KEY)
+    def ingest(self, llm: FakeLlm, embedder: HashEmbedder | None = None) -> IngestService:
+        return IngestService(self.store, llm, embedder or HashEmbedder(), MemoryAudit(), KEY)
 
-    def job(self, llm: FakeLlm, judge: Judging, settings: RetrySettings | None = None) -> JudgingRetry:
-        return JudgingRetry(PgRetryQueue(self.pool), self.ingest(llm), judge, self.notices, settings)
+    def job(
+        self,
+        llm: FakeLlm,
+        judge: Judging,
+        settings: RetrySettings | None = None,
+        embedder: HashEmbedder | None = None,
+    ) -> JudgingRetry:
+        return JudgingRetry(PgRetryQueue(self.pool), self.ingest(llm, embedder), judge, self.notices, settings)
 
     async def waiting(
         self, failure: LlmFailureReason = "llm_error", who: CallerPrincipal | None = None, scope: ScopeType = "team"
@@ -284,6 +292,20 @@ async def test_an_invalid_response_on_a_retry_waits_for_an_admin(rig: Rig) -> No
     await rig.job(StepLlm("invalid_response"), Judging(rig.store)).visit("acme-org")
 
     assert (rig.state(record_id), rig.wait_minutes(record_id)) == (("judging_pending", "invalid_response", 1), None)
+
+
+async def test_a_judging_step_that_fails_on_a_retry_waits_its_next_timed_wait(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    judge = Judging(rig.store)
+
+    await rig.job(StepLlm(), judge, embedder=HashEmbedder(fail_with="llm_error")).visit("acme-org")
+
+    assert (judge.seen, rig.state(record_id), rig.wait_minutes(record_id)) == (
+        [],
+        ("judging_pending", "llm_error", 1),
+        10,
+    )
 
 
 # Records left by a request that stopped

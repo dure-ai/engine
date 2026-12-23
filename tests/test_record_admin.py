@@ -19,6 +19,7 @@ from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import Role, Scope
 from dure_mem.errors import DureError, LlmFailureReason, StoreAccessError
+from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.upstage.fake import FakeLlm
 from dure_mem.ports.llm import ExtractedClaimDraft
@@ -57,7 +58,7 @@ async def waiting_record(
     who: CallerPrincipal | None = None,
     scope: str = "team",
 ) -> int:
-    result = await IngestService(store, FakeLlm(fail_with=failure), MemoryAudit(), KEY).record(
+    result = await IngestService(store, FakeLlm(fail_with=failure), HashEmbedder(), MemoryAudit(), KEY).record(
         who or writer(), TEXT, scope_type=scope
     )
     if not isinstance(result, RecordOutcome) or result.outcome != "queued_for_judging":
@@ -112,7 +113,7 @@ async def test_a_listed_record_names_its_scope(store: PgStore) -> None:
 
 async def test_a_record_that_is_not_waiting_is_not_listed(store: PgStore) -> None:
     admitted = await IngestService(
-        store, FakeLlm(claims=[ExtractedClaimDraft("c", "Deploys stop on Thursdays.", ())]), MemoryAudit(), KEY
+        store, FakeLlm(claims=[ExtractedClaimDraft("c", "Deploys stop on Thursdays.", ())]), HashEmbedder(), MemoryAudit(), KEY
     ).record(writer(), TEXT)
     assert not isinstance(admitted, RecordOutcome)
 
@@ -180,7 +181,7 @@ async def test_the_same_text_sent_after_a_discard_makes_a_new_record(store: PgSt
 
 async def test_a_record_a_request_is_working_on_is_not_found(store: PgStore) -> None:
     admitted = await IngestService(
-        store, FakeLlm(claims=[ExtractedClaimDraft("c", "Deploys stop on Thursdays.", ())]), MemoryAudit(), KEY
+        store, FakeLlm(claims=[ExtractedClaimDraft("c", "Deploys stop on Thursdays.", ())]), HashEmbedder(), MemoryAudit(), KEY
     ).record(writer(), TEXT)
     assert not isinstance(admitted, RecordOutcome)
 
@@ -243,13 +244,14 @@ async def client(admin_world: World, fresh_db: DbUnderTest) -> AsyncIterator[Asy
     async with open_store(fresh_db.app_url) as (pg_store, _):
         audit = MemoryAudit()
         mcp = DureMCPServer(audit)
-        add_record_tool(mcp, IngestService(pg_store, FakeLlm(fail_with="invalid_response"), audit, KEY), _no_judging)
+        ingest = IngestService(pg_store, FakeLlm(fail_with="invalid_response"), HashEmbedder(), audit, KEY)
+        add_record_tool(mcp, ingest, _no_proposal)
         add_admin_tool(mcp, RecordAdmin(pg_store))
         async with serving(create_app(admin_world.verifier, mcp)) as c:
             yield c
 
 
-async def _no_judging(*_: object) -> RecordOutcome:
+async def _no_proposal(*_: object) -> RecordOutcome:
     raise AssertionError("no record is admitted in these tests")
 
 
