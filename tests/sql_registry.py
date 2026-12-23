@@ -155,4 +155,28 @@ REGISTRY: tuple[Entry, ...] = (
         allowed_callers=frozenset(),
         tests=("tests/test_embed_index.py",),
     ),
+    Entry(
+        path="infra/postgres/retry_queue.py",
+        allows=frozenset({"raw_sql", "construct:CallerPrincipal"}),
+        reason=(
+            "The judging retry job's queue. The job acts for no request, so there is no caller whose scopes could"
+            " filter its rows: each method takes the job's judging_retry capability and touches only that org's"
+            " memory_record rows (raw_records, record_blobs, and principals to rebuild the author). It builds the"
+            " record's author as a CallerPrincipal from the principals registry, with only the write scope the"
+            " record's scope needs and only while the author still writes to that scope, so the record's own work"
+            " runs through the store as the author's request would."
+        ),
+        allowed_callers=frozenset({"adapters/mcp/server.py"}),
+        tests=("tests/test_judging_retry.py",),
+    ),
+    Entry(
+        path="app/judging_retry.py",
+        allows=frozenset({"construct:InternalCapability"}),
+        reason=(
+            "The judging retry job builds its judging_retry capability for the org it visits, from the org ids the"
+            " queue lists. No request reaches it: the server starts it beside its routes."
+        ),
+        allowed_callers=frozenset({"adapters/mcp/server.py"}),
+        tests=("tests/test_judging_retry.py",),
+    ),
 )

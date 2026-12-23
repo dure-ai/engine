@@ -15,7 +15,7 @@ them as a Judged.
 
 import logging
 from collections import Counter
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import Literal, TypeIs, get_args
@@ -71,11 +71,17 @@ DecisionReason = Literal[
 DropReason = Literal["quote_not_found", "suppressed_quote"]
 
 # Read by a failure reason and by the code a record stores, which is plain text.
-_QUEUED_REASON: Mapping[str, QueuedReason] = {
+_QUEUED_REASON: Mapping[str, QueuedReason | None] = {
     "budget_exceeded": "budget_exceeded",
     "llm_rate_limited": "llm_rate_limited",
     "llm_error": "llm_unavailable",
     "invalid_response": "llm_unavailable",
+    # A record that waits for a reason the provider did not give (ports.retry.RetryCode) is answered with no reason:
+    # nothing is known to have failed there.
+    "abandoned": None,
+    "retry_time_limit": None,
+    "retry_error": None,
+    "author_unreachable": None,
 }
 
 
@@ -297,6 +303,10 @@ _NOTHING_TO_COMPARE = LlmComparisonResult("new", None, 1.0, None, True, "unrelat
 _REPLACES_TARGET: frozenset[Verdict] = frozenset({"update", "contradict", "same"})
 
 
+# Makes the proposal of a judged record's candidates and ends its judging, holding the record's lease.
+type Propose = Callable[[CallerPrincipal, Judged], Awaitable[RecordOutcome]]
+
+
 @dataclass
 class LeaseHold:
     """The leases one request may hold on its record, the newest first. A write that sets a lease (the claim, a
@@ -466,6 +476,15 @@ class IngestService:
         if not held:
             return _taken_over(lease.record_id)
         return RecordOutcome("queued_for_judging", lease.record_id, reason=_QUEUED_REASON[reason])
+
+    async def resume(self, caller: CallerPrincipal, lease: Lease, scope: ScopeRef, text: str) -> RecordOutcome | Admitted:
+        """Run a stored record that lease holds up to judging again, as record() does after its claim: the judging retry
+        job calls it as the record's author once it has leased a record that waits. It refuses and checks nothing that
+        record() checks before storing: the record is already stored, in caller's own scope, and its writes still go
+        through the store's own scope checks. A model call that fails puts the record back to wait, and one refused for
+        too little time raises NOT_ENOUGH_TIME with the lease ended, as for record()."""
+        async with self.holding(caller, lease) as hold:
+            return await self._extract_and_gate(caller, lease, scope, text, hold)
 
     @asynccontextmanager
     async def holding(self, caller: CallerPrincipal, lease: Lease | None = None) -> AsyncGenerator[LeaseHold]:
@@ -732,11 +751,10 @@ def _answer_for(existing: LiveRecord) -> RecordOutcome:
     """The answer to a text this scope already holds: the record's own state, not a second record."""
     match existing.status:
         case "judging_pending":
-            reason = _QUEUED_REASON.get(existing.last_error_code or "")
-            if reason is None:
+            code = existing.last_error_code or ""
+            if code not in _QUEUED_REASON:
                 logger.warning("record %d waits with an unknown code; answered as llm_unavailable", existing.record_id)
-                reason = "llm_unavailable"
-            return RecordOutcome("queued_for_judging", existing.record_id, reason=reason)
+            return RecordOutcome("queued_for_judging", existing.record_id, reason=_QUEUED_REASON.get(code, "llm_unavailable"))
         case "collected":
             # Another request holds its lease and is judging it now. Nothing has failed, so there is no reason.
             return RecordOutcome("queued_for_judging", existing.record_id)

@@ -1,0 +1,627 @@
+"""The judging retry job against the database: when a waiting record is retried, as whom, how its waits grow, when an
+admin is told, and what keeps two runs, other orgs and other requests apart."""
+
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from dataclasses import dataclass, field, replace
+from typing import override
+
+import anyio
+import psycopg
+import pytest
+
+from dure_mem.adapters.mcp.entry import DureMCPServer
+from dure_mem.adapters.mcp.server import create_app
+from dure_mem.app.ingest_service import Admitted, IngestService, RecordOutcome
+from dure_mem.app.judging_retry import JudgingRetry, RetrySettings, log_admin_notice
+from dure_mem.domain.models import CallerPrincipal, HmacKey, InternalCapability, ScopeRef, ScopeType
+from dure_mem.domain.tokens import Role, Scope
+from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError, NoTimeForCallError, StoreAccessError
+from dure_mem.infra.postgres.pool import AsyncPool
+from dure_mem.infra.postgres.retry_queue import PgRetryQueue, author_caller
+from dure_mem.infra.postgres.uow import PgStore
+from dure_mem.infra.upstage.fake import FakeLlm
+from dure_mem.ports.llm import ExtractedClaimDraft, Extraction
+from dure_mem.ports.retry import AdminNotice
+from tests.async_barrier import Barrier
+from tests.auth_world import MemoryAudit, World
+from tests.mcp_http_client import serving
+from tests.store_db import Seeded, caller, open_store
+
+KEY = HmacKey("test-key-1", b"k" * 32)
+TEXT = "Deploys stop on Thursdays. Hotfixes are the exception."
+QUOTE = "Deploys stop on Thursdays."
+ALL_WRITES: frozenset[Scope] = frozenset(
+    {"memory:read", "memory:write:personal", "memory:write:team", "memory:write:org"}
+)
+# The key the claim's advisory lock takes for acme-org.
+ACME_CLAIM_LOCK = '["judging_retry.claim", "acme-org"]'
+
+pytestmark = pytest.mark.anyio
+
+# One step of a scripted extraction: answer (None), fail with a model failure reason, or raise.
+type Step = LlmFailureReason | Exception | None
+# What a stand-in judge does before it ends judging: wait on something, or fail with an exception.
+type Before = Callable[[], Awaitable[None]] | Exception
+
+
+def writer(principal: str = "bob", org: str = "acme-org") -> CallerPrincipal:
+    return replace(caller(org=org, principal=principal), scopes=ALL_WRITES)
+
+
+def retry_capability(org: str = "acme-org") -> InternalCapability:
+    return InternalCapability("judging_retry", org, "test")
+
+
+class StepLlm(FakeLlm):
+    """Extracts one candidate whose quote is in TEXT, after the scripted steps: each call takes the next step, and once
+    they run out every call answers."""
+
+    def __init__(self, *steps: Step, claims: Sequence[ExtractedClaimDraft] | None = None) -> None:
+        super().__init__(claims=[ExtractedClaimDraft("No deploys on Thursday", QUOTE, ())] if claims is None else claims)
+        self._steps: list[Step] = list(steps)
+
+    @override
+    async def extract_claims(
+        self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
+    ) -> Extraction:
+        step = self._steps.pop(0) if self._steps else None
+        match step:
+            case None:
+                return await super().extract_claims(
+                    raw_text, previous_text=previous_text, scope=scope, record_id=record_id
+                )
+            case Exception():
+                self.calls.append(("extract", record_id))
+                raise step
+            case reason:
+                self.calls.append(("extract", record_id))
+                raise LlmUnavailableError(reason, "scripted")
+
+
+@dataclass
+class Judging:
+    """A stand-in for judging that ends the record's judging as judging will: mark_judged under the lease it was given.
+    before, when set, runs first in each call (taken in order), to make the judge slow or fail."""
+
+    store: PgStore
+    before: list[Before | None] = field(default_factory=list)
+    seen: list[tuple[CallerPrincipal, Admitted]] = field(default_factory=list)
+
+    async def __call__(self, who: CallerPrincipal, admitted: Admitted) -> RecordOutcome:
+        self.seen.append((who, admitted))
+        step = self.before.pop(0) if self.before else None
+        if isinstance(step, Exception):
+            raise step
+        if step is not None:
+            await step()
+        async with self.store.write_tx(who) as uow:
+            if not await uow.records.mark_judged(admitted.lease):
+                raise AssertionError("the judge lost its lease")
+        return RecordOutcome("no_change", admitted.record_id)
+
+
+@dataclass
+class Notices:
+    got: list[AdminNotice] = field(default_factory=list)
+
+    async def __call__(self, notice: AdminNotice) -> None:
+        self.got.append(notice)
+
+
+@dataclass
+class Rig:
+    seeded: Seeded
+    store: PgStore
+    pool: AsyncPool
+    notices: Notices = field(default_factory=Notices)
+
+    def ingest(self, llm: FakeLlm) -> IngestService:
+        return IngestService(self.store, llm, MemoryAudit(), KEY)
+
+    def job(self, llm: FakeLlm, judge: Judging, settings: RetrySettings | None = None) -> JudgingRetry:
+        return JudgingRetry(PgRetryQueue(self.pool), self.ingest(llm), judge, self.notices, settings)
+
+    async def waiting(
+        self, failure: LlmFailureReason = "llm_error", who: CallerPrincipal | None = None, scope: ScopeType = "team"
+    ) -> int:
+        """Record TEXT with an extraction that fails, so the record waits, and return its id."""
+        result = await self.ingest(StepLlm(failure)).record(who or writer(), TEXT, scope_type=scope)
+        if not isinstance(result, RecordOutcome) or result.outcome != "queued_for_judging":
+            raise AssertionError(f"the record does not wait: {result!r}")
+        return result.record_id
+
+    def sql(self, query: str, params: Sequence[object] = ()) -> list[tuple[object, ...]]:
+        with psycopg.connect(self.seeded.db.migrator_url) as conn:
+            return conn.execute(query, params).fetchall()  # pyright: ignore[reportArgumentType]
+
+    def make_due(self, *record_ids: int) -> None:
+        _ = self.sql(
+            "UPDATE raw_records SET next_retry_at = now() - interval '1 second' WHERE record_id = ANY(%s)"
+            " RETURNING record_id",
+            [list(record_ids)],
+        )
+
+    def abandon(self, record_id: int) -> None:
+        """Leave the record as a request that stopped leaves it: collected, its lease run out."""
+        _ = self.sql(
+            "UPDATE raw_records SET ingest_status = 'collected', last_error_code = NULL,"
+            " next_retry_at = now() - interval '1 second' WHERE record_id = %s RETURNING record_id",
+            [record_id],
+        )
+
+    def state(self, record_id: int) -> tuple[object, ...]:
+        [row] = self.sql(
+            "SELECT ingest_status, last_error_code, retry_count FROM raw_records WHERE record_id = %s", [record_id]
+        )
+        return row
+
+    def wait_minutes(self, record_id: int) -> int | None:
+        """How long until the record is due, in whole minutes; None when it waits for an admin."""
+        [(minutes,)] = self.sql(
+            "SELECT round(extract(epoch FROM next_retry_at - now()) / 60)::int FROM raw_records WHERE record_id = %s",
+            [record_id],
+        )
+        return None if minutes is None else int(str(minutes))
+
+
+@pytest.fixture
+async def rig(seeded: Seeded) -> AsyncIterator[Rig]:
+    async with open_store(seeded.db.app_url) as (store, pool):
+        yield Rig(seeded, store, pool)
+
+
+# When a record is retried
+
+
+async def test_a_due_record_is_judged_as_its_author(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    judge = Judging(rig.store)
+
+    await rig.job(StepLlm(), judge).visit("acme-org")
+
+    assert [(who.principal_id, admitted.record_id, admitted.scope) for who, admitted in judge.seen] == [
+        ("bob", record_id, ScopeRef("acme-org", "team", "team-a"))
+    ]
+
+
+async def test_a_judged_retry_leaves_the_record_judged_with_one_timed_retry(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+
+    await rig.job(StepLlm(), Judging(rig.store)).visit("acme-org")
+
+    assert rig.state(record_id) == ("judged", "llm_error", 1)
+
+
+async def test_a_record_that_is_not_due_yet_is_left_waiting(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    llm = StepLlm()
+
+    await rig.job(llm, Judging(rig.store)).visit("acme-org")
+
+    assert (llm.calls, rig.state(record_id)) == ([], ("judging_pending", "llm_error", 0))
+
+
+async def test_the_retry_runs_the_extraction_again_for_the_record(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    llm = StepLlm()
+
+    await rig.job(llm, Judging(rig.store)).visit("acme-org")
+
+    assert llm.calls == [("extract", record_id)]
+
+
+async def test_a_retry_whose_candidates_all_drop_ends_judged_without_judging(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    judge = Judging(rig.store)
+    llm = StepLlm(claims=[ExtractedClaimDraft("Nothing", "not in the text", ())])
+
+    await rig.job(llm, judge).visit("acme-org")
+
+    assert (judge.seen, rig.state(record_id)) == ([], ("judged", "llm_error", 1))
+
+
+# How long a record waits
+
+
+async def test_each_failed_retry_waits_longer_and_the_third_waits_for_an_admin(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    job = rig.job(StepLlm("llm_error", "llm_error", "llm_error"), Judging(rig.store))
+    waits = [rig.wait_minutes(record_id)]
+    for _ in range(3):
+        rig.make_due(record_id)
+        await job.visit("acme-org")
+        waits.append(rig.wait_minutes(record_id))
+
+    assert waits == [1, 10, 60, None]
+
+
+async def test_a_record_whose_timed_retries_are_spent_is_reported_to_an_admin(rig: Rig) -> None:
+    record_id = await rig.waiting("llm_rate_limited")
+    job = rig.job(StepLlm("llm_rate_limited", "llm_rate_limited", "llm_rate_limited"), Judging(rig.store))
+    for _ in range(3):
+        rig.make_due(record_id)
+        await job.visit("acme-org")
+
+    assert rig.notices.got == [AdminNotice("acme-org", record_id, "llm_rate_limited", 3)]
+
+
+async def test_a_record_waiting_for_an_admin_is_not_retried(rig: Rig) -> None:
+    record_id = await rig.waiting("invalid_response")
+    llm = StepLlm()
+
+    await rig.job(llm, Judging(rig.store)).visit("acme-org")
+
+    assert (llm.calls, rig.state(record_id)) == ([], ("judging_pending", "invalid_response", 0))
+
+
+async def test_an_invalid_response_is_reported_to_an_admin_at_the_next_visit(rig: Rig) -> None:
+    record_id = await rig.waiting("invalid_response")
+
+    await rig.job(StepLlm(), Judging(rig.store)).visit("acme-org")
+
+    assert rig.notices.got == [AdminNotice("acme-org", record_id, "invalid_response", 0)]
+
+
+async def test_a_record_is_reported_to_an_admin_once(rig: Rig) -> None:
+    _ = await rig.waiting("invalid_response")
+    job = rig.job(StepLlm(), Judging(rig.store))
+
+    await job.visit("acme-org")
+    await job.visit("acme-org")
+
+    assert len(rig.notices.got) == 1
+
+
+async def test_an_invalid_response_on_a_retry_waits_for_an_admin(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+
+    await rig.job(StepLlm("invalid_response"), Judging(rig.store)).visit("acme-org")
+
+    assert (rig.state(record_id), rig.wait_minutes(record_id)) == (("judging_pending", "invalid_response", 1), None)
+
+
+# Records left by a request that stopped
+
+
+async def test_a_record_left_by_a_request_refused_for_time_is_retried_without_counting(rig: Rig) -> None:
+    with pytest.raises(DureError, match="NOT_ENOUGH_TIME"):
+        _ = await rig.ingest(StepLlm(NoTimeForCallError("extract", "test"))).record(writer(), TEXT)
+    [(stored,)] = rig.sql("SELECT record_id FROM raw_records")
+    record_id = int(str(stored))
+    judge = Judging(rig.store)
+
+    await rig.job(StepLlm(), judge).visit("acme-org")
+
+    assert (len(judge.seen), rig.state(record_id)) == (1, ("judged", "abandoned", 0))
+
+
+async def test_a_record_whose_lease_ran_out_waits_as_abandoned_and_due_now(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.abandon(record_id)
+
+    swept = await PgRetryQueue(rig.pool).sweep(retry_capability())
+
+    assert (swept, rig.state(record_id), rig.wait_minutes(record_id)) == (1, ("judging_pending", "abandoned", 0), 0)
+
+
+async def test_an_abandoned_record_that_fails_again_waits_its_first_timed_wait(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.abandon(record_id)
+
+    await rig.job(StepLlm("llm_error"), Judging(rig.store)).visit("acme-org")
+
+    assert (rig.state(record_id), rig.wait_minutes(record_id)) == (("judging_pending", "llm_error", 0), 1)
+
+
+async def test_a_record_a_request_still_holds_is_not_swept(rig: Rig) -> None:
+    admitted = await rig.ingest(StepLlm()).record(writer(), TEXT)
+    assert isinstance(admitted, Admitted)
+
+    swept = await PgRetryQueue(rig.pool).sweep(retry_capability())
+
+    assert (swept, rig.state(admitted.record_id)) == (0, ("collected", None, 0))
+
+
+async def test_an_abandoned_record_sent_again_is_answered_with_no_reason(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.abandon(record_id)
+    _ = await PgRetryQueue(rig.pool).sweep(retry_capability())
+
+    again = await rig.ingest(StepLlm()).record(writer(), TEXT)
+
+    assert again == RecordOutcome("queued_for_judging", record_id)
+
+
+async def test_a_text_sent_again_while_its_retry_runs_waits_for_the_retry(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    answers: list[RecordOutcome | Admitted] = []
+    resend_llm = StepLlm()
+
+    async def resend() -> None:
+        answers.append(await rig.ingest(resend_llm).record(writer(), TEXT))
+
+    await rig.job(StepLlm(), Judging(rig.store, before=[resend])).visit("acme-org")
+
+    assert (answers, resend_llm.calls) == ([RecordOutcome("queued_for_judging", record_id)], [])
+
+
+# Failures of the retry itself
+
+
+async def test_a_retry_that_runs_out_of_time_waits_counted(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    judge = Judging(rig.store, before=[lambda: anyio.sleep(5)])
+
+    await rig.job(StepLlm(), judge, RetrySettings(time_limit_s=0.5)).visit("acme-org")
+
+    assert (rig.state(record_id), rig.wait_minutes(record_id)) == (("judging_pending", "retry_time_limit", 1), 10)
+
+
+async def test_a_model_call_refused_for_too_little_time_waits_counted(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+
+    await rig.job(StepLlm(NoTimeForCallError("extract", "test")), Judging(rig.store)).visit("acme-org")
+
+    assert (rig.state(record_id), rig.wait_minutes(record_id)) == (("judging_pending", "retry_time_limit", 1), 10)
+
+
+async def test_the_retry_gives_the_model_adapters_its_time_limit(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    left: list[float] = []
+
+    async def read_deadline() -> None:
+        from dure_mem.ports.deadline import REQUEST_DEADLINE  # noqa: PLC0415
+
+        left.append(REQUEST_DEADLINE.get() - anyio.current_time())
+
+    await rig.job(StepLlm(), Judging(rig.store, before=[read_deadline]), RetrySettings(time_limit_s=30)).visit(
+        "acme-org"
+    )
+
+    assert 0 < left[0] <= 30
+
+
+async def test_a_retry_that_fails_while_judging_waits_counted(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+
+    await rig.job(StepLlm(), Judging(rig.store, before=[RuntimeError("judging broke")])).visit("acme-org")
+
+    assert (rig.state(record_id), rig.wait_minutes(record_id)) == (("judging_pending", "retry_error", 1), 10)
+
+
+async def test_the_log_of_a_failed_retry_names_the_record_and_not_the_text(
+    rig: Rig, caplog: pytest.LogCaptureFixture
+) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+
+    with caplog.at_level(logging.ERROR):
+        await rig.job(StepLlm(), Judging(rig.store, before=[RuntimeError(TEXT)])).visit("acme-org")
+
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
+        f"memory_record failed on stored record {record_id}: RuntimeError",
+        f"judging retry of record {record_id} failed: RuntimeError",
+    ]
+
+
+async def test_one_failed_retry_does_not_stop_the_other_in_the_same_visit(rig: Rig) -> None:
+    team = await rig.waiting()
+    personal = await rig.waiting(scope="personal")
+    rig.make_due(team, personal)
+
+    await rig.job(StepLlm(), Judging(rig.store, before=[RuntimeError("first"), None])).visit("acme-org")
+
+    assert sorted(str(rig.state(r)[0]) for r in (team, personal)) == ["judged", "judging_pending"]
+
+
+# Who the retry runs as
+
+
+async def test_a_record_whose_author_moved_team_waits_for_an_admin(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    _ = rig.sql(
+        "UPDATE principals SET team_id = 'team-b' WHERE org_id = 'acme-org' AND principal_id = 'bob'"
+        " RETURNING principal_id"
+    )
+    judge = Judging(rig.store)
+
+    await rig.job(StepLlm(), judge).visit("acme-org")
+
+    assert (judge.seen, rig.state(record_id), rig.notices.got) == (
+        [],
+        ("judging_pending", "author_unreachable", 1),
+        [AdminNotice("acme-org", record_id, "author_unreachable", 1)],
+    )
+
+
+@pytest.mark.parametrize(
+    ("scope", "role", "allowed"),
+    [
+        (ScopeRef("acme-org", "team", "team-a"), "member", True),
+        (ScopeRef("acme-org", "team", "team-b"), "member", False),
+        (ScopeRef("acme-org", "personal", "bob"), "member", True),
+        (ScopeRef("acme-org", "personal", "alice"), "member", False),
+        (ScopeRef("acme-org", "org", "*"), "admin", True),
+        (ScopeRef("acme-org", "org", "*"), "reviewer", False),
+    ],
+)
+def test_the_author_is_rebuilt_only_for_a_scope_they_still_write_to(scope: ScopeRef, role: Role, allowed: bool) -> None:
+    rebuilt = author_caller("acme-org", "bob", "team-a", role, scope)
+
+    assert (rebuilt is not None) == allowed
+
+
+def test_the_rebuilt_author_holds_only_the_write_scope_of_the_record() -> None:
+    rebuilt = author_caller("acme-org", "bob", "team-a", "admin", ScopeRef("acme-org", "team", "team-a"))
+
+    assert rebuilt is not None
+    assert (rebuilt.scopes, rebuilt.token_kind) == (frozenset({"memory:write:team"}), "agent")
+
+
+# What keeps the job to one org and one run
+
+
+async def test_a_visit_to_one_org_leaves_another_orgs_records_alone(rig: Rig) -> None:
+    record_id = await rig.waiting(who=writer(org="globex-org"))
+    rig.make_due(record_id)
+
+    await rig.job(StepLlm(), Judging(rig.store)).visit("acme-org")
+
+    assert rig.state(record_id) == ("judging_pending", "llm_error", 0)
+
+
+async def test_no_claim_runs_while_another_claim_for_the_org_holds_its_lock(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    with psycopg.connect(rig.seeded.db.migrator_url) as conn:
+        _ = conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [ACME_CLAIM_LOCK])
+        claimed = await PgRetryQueue(rig.pool).claim_due(retry_capability(), limit=5)
+
+    assert (claimed, rig.state(record_id)) == ([], ("judging_pending", "llm_error", 0))
+
+
+async def test_a_claim_for_another_org_does_not_wait_for_that_lock(rig: Rig) -> None:
+    record_id = await rig.waiting(who=writer(org="globex-org"))
+    rig.make_due(record_id)
+    with psycopg.connect(rig.seeded.db.migrator_url) as conn:
+        _ = conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [ACME_CLAIM_LOCK])
+        claimed = await PgRetryQueue(rig.pool).claim_due(retry_capability("globex-org"), limit=5)
+
+    assert [r.record_id for r in claimed] == [record_id]
+
+
+async def test_a_record_another_transaction_has_locked_is_skipped(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    with psycopg.connect(rig.seeded.db.migrator_url) as conn:
+        _ = conn.execute("SELECT 1 FROM raw_records WHERE record_id = %s FOR UPDATE", [record_id])
+        claimed = await PgRetryQueue(rig.pool).claim_due(retry_capability(), limit=5)
+
+    assert claimed == []
+
+
+async def test_a_visit_leases_no_more_records_than_its_concurrency(rig: Rig) -> None:
+    ids = [
+        await rig.waiting(),
+        await rig.waiting(scope="personal"),
+        await rig.waiting(who=writer("alice"), scope="personal"),
+    ]
+    rig.make_due(*ids)
+    judge = Judging(rig.store)
+
+    await rig.job(StepLlm(), judge, RetrySettings(concurrency=2)).visit("acme-org")
+
+    assert len(judge.seen) == 2
+
+
+async def test_the_records_of_one_visit_are_retried_at_once(rig: Rig, barrier: Callable[[int], Barrier]) -> None:
+    ids = [await rig.waiting(), await rig.waiting(scope="personal")]
+    rig.make_due(*ids)
+    both = barrier(2)
+    judge = Judging(rig.store, before=[both.wait, both.wait])
+
+    await rig.job(StepLlm(), judge, RetrySettings(concurrency=2)).visit("acme-org")
+
+    assert sorted(str(rig.state(r)[0]) for r in ids) == ["judged", "judged"]
+
+
+@pytest.mark.parametrize("kind", ["auto_confirm", "canon_sync", "delete_sql"])
+async def test_the_claim_refuses_any_capability_but_judging_retry(rig: Rig, kind: str) -> None:
+    capability = InternalCapability(kind, "acme-org", "test")  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(StoreAccessError):
+        _ = await PgRetryQueue(rig.pool).claim_due(capability, limit=1)
+
+
+async def test_the_sweep_refuses_any_capability_but_judging_retry(rig: Rig) -> None:
+    with pytest.raises(StoreAccessError):
+        _ = await PgRetryQueue(rig.pool).sweep(InternalCapability("auto_confirm", "acme-org", "test"))
+
+
+# Running beside the server
+
+
+async def test_the_job_keeps_visiting_until_it_is_cancelled(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    job = rig.job(StepLlm(), Judging(rig.store), RetrySettings(interval_s=0.05))
+
+    with anyio.move_on_after(2):
+        await job.run()
+
+    assert rig.state(record_id)[0] == "judged"
+
+
+async def test_a_visit_that_cannot_list_the_orgs_is_logged_and_does_not_raise(
+    rig: Rig, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Down(PgRetryQueue):
+        @override
+        async def orgs(self) -> list[str]:
+            raise RuntimeError("down")
+
+    job = JudgingRetry(Down(rig.pool), rig.ingest(StepLlm()), Judging(rig.store), Notices())
+
+    with caplog.at_level(logging.ERROR):
+        await job.visit_all()
+
+    assert [r.getMessage() for r in caplog.records] == ["judging retry could not list the orgs: RuntimeError"]
+
+
+async def test_the_server_runs_its_jobs_while_it_serves_and_cancels_them_when_it_stops(world: World) -> None:
+    events: list[str] = []
+
+    async def job() -> None:
+        events.append("started")
+        try:
+            await anyio.sleep_forever()
+        finally:
+            events.append("cancelled")
+
+    app = create_app(world.verifier, DureMCPServer(MemoryAudit()), jobs=[job])
+    # A job the server did not cancel would hold its shutdown forever.
+    with anyio.fail_after(5):
+        async with serving(app):
+            await anyio.sleep(0.05)
+            running = list(events)
+
+    assert (running, events) == (["started"], ["started", "cancelled"])
+
+
+# Settings and the admin log
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"interval_s": 0},
+        {"interval_s": float("nan")},
+        {"time_limit_s": float("inf")},
+        {"time_limit_s": -1},
+        {"concurrency": 0},
+    ],
+)
+def test_retry_settings_refuse_values_that_would_disable_a_bound(settings: dict[str, float]) -> None:
+    with pytest.raises(ValueError, match="invalid retry settings"):
+        _ = RetrySettings(**settings)  # pyright: ignore[reportArgumentType]
+
+
+async def test_the_admin_log_names_the_record_and_its_code(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="dure_mem.admin"):
+        await log_admin_notice(AdminNotice("acme-org", 7, "invalid_response", 0))
+
+    assert [r.getMessage() for r in caplog.records] == [
+        "record 7 in org acme-org waits for an admin: code=invalid_response timed_retries=0"
+    ]

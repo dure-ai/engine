@@ -531,11 +531,16 @@ def _content_lock_key(scope: ScopeRef, content_hmac: bytes) -> str:
 # that either stopped or is still running slowly, and the next request for the same text takes it over. Every state
 # write compares the lease, so after a takeover the slow request writes nothing; the length only sets how long an
 # abandoned record waits for that next request.
-_LEASE_END = sql.SQL("now() + interval '10 minutes'")
+LEASE_END = sql.SQL("now() + interval '10 minutes'")
 
-# A failure other than invalid_response is due for a retry a minute later. Nothing retries it yet: the judging retry
-# job comes with #19, and until then the record waits in judging_pending.
-_FIRST_RETRY = sql.SQL("now() + interval '1 minute'")
+# When a record whose model call failed is due again, by the timed retries made so far (retry_count): a minute, then
+# ten minutes, then an hour. Once ports.retry.TIMED_RETRIES are spent it waits for an admin (NULL). The judging retry
+# job counts a retry when it claims the record, so a failed first attempt waits a minute, and a failed third retry
+# waits for an admin.
+NEXT_RETRY = sql.SQL(
+    "CASE retry_count WHEN 0 THEN now() + interval '1 minute' WHEN 1 THEN now() + interval '10 minutes'"
+    + " WHEN 2 THEN now() + interval '1 hour' END"
+)
 
 
 def _strings(value: object) -> tuple[str, ...]:
@@ -651,7 +656,7 @@ class PgRecords:
                     + " author_principal_id, content_hmac, hmac_key_id, next_retry_at)"
                     + " VALUES (%(org)s, %(scope_type)s, %(owner)s, 'mcp_record', %(external_doc_id)s,"
                     + " %(author)s, %(content_hmac)s, %(key_id)s, {lease}) RETURNING {columns}"
-                ).format(lease=_LEASE_END, columns=_LEASE_COLUMNS),
+                ).format(lease=LEASE_END, columns=_LEASE_COLUMNS),
                 params,
                 Lease,
             )
@@ -671,7 +676,7 @@ class PgRecords:
                 "UPDATE raw_records SET next_retry_at = {lease} WHERE record_id = %(record_id)s AND {scope}"
                 + " AND ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())"
                 + " RETURNING {columns}"
-            ).format(lease=_LEASE_END, scope=scope, columns=_LEASE_COLUMNS)
+            ).format(lease=LEASE_END, scope=scope, columns=_LEASE_COLUMNS)
             match await self._session.rows(query, {**params, "record_id": record_id}, Lease):
                 case [lease]:
                     return lease
@@ -679,14 +684,14 @@ class PgRecords:
                     raise StoreError("no collected record with an expired lease and this id is visible to the caller")
 
     async def renew(self, lease: Lease) -> Lease | None:
-        match await self._update_leased(lease, sql.SQL("next_retry_at = {}").format(_LEASE_END), {}):
+        match await self._update_leased(lease, sql.SQL("next_retry_at = {}").format(LEASE_END), {}):
             case [renewed]:
                 return renewed
             case _:
                 return None
 
     async def mark_judging_pending(self, lease: Lease, reason: LlmFailureReason) -> bool:
-        retry_at = sql.SQL("NULL") if reason == "invalid_response" else _FIRST_RETRY
+        retry_at = sql.SQL("NULL") if reason == "invalid_response" else NEXT_RETRY
         assignments = sql.SQL(
             "ingest_status = 'judging_pending', last_error_code = %(reason)s, next_retry_at = {}"
         ).format(retry_at)
