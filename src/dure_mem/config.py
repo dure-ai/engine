@@ -215,6 +215,12 @@ ALLOWED_ORIGINS_ENV = "DURE_ALLOWED_ORIGINS"
 MAX_REQUEST_BODY_ENV = "DURE_MAX_REQUEST_BODY_BYTES"
 REQUEST_TIME_LIMIT_ENV = "DURE_REQUEST_TIME_LIMIT_S"
 
+# A model call with less time than this left before its request's time limit is not sent: it would most likely be cut
+# off once sent, and be charged its whole reservation for no answer. A chat answer takes seconds; an embedding
+# answers well within its minimum.
+CHAT_MIN_SECONDS_LEFT = 5.0
+EMBED_MIN_SECONDS_LEFT = 2.0
+
 _MAX_PORT = 65535
 
 # A lowercase name, IPv4 address or bracketed IPv6 address. nginx lowercases $host, and the SDK compares exactly,
@@ -310,6 +316,17 @@ class ServerSettings:
         if problems:
             raise ValueError("invalid server settings: " + "; ".join(problems))
 
+    def time_limit_warning(self) -> str | None:
+        """Why request_time_limit_s leaves no room for a chat call, or None. Such a limit is valid for the HTTP
+        boundary, and the tests of the time limit use one, but in a server every chat call would be refused before it
+        is sent (infra/upstage/paid_call.py), which looks like a provider outage. dure-serve logs it at startup."""
+        if self.request_time_limit_s > CHAT_MIN_SECONDS_LEFT:
+            return None
+        return (
+            f"{REQUEST_TIME_LIMIT_ENV}={self.request_time_limit_s} is not above the {CHAT_MIN_SECONDS_LEFT} s a chat "
+            "call needs before its request's time limit, so every chat call will be refused before it is sent"
+        )
+
     @classmethod
     def from_env(cls) -> ServerSettings:
         """Unset and empty both mean "not set" and keep the default."""
@@ -351,7 +368,8 @@ def check_endpoint(owner: str, base_url: str, timeout: float) -> None:
     """Refuses an endpoint the API key must not be sent to, or a timeout that is not a finite number of seconds above
     0. The key goes out as a Bearer header, so the URL must be https; plain http is allowed only to a loopback host,
     for a test server on the same machine."""
-    # urllib would strip or keep these and fail only when the request is sent; refuse them where they are read.
+    # httpx2 would percent-encode these into another URL and send the key there without a word; refuse them where
+    # they are read.
     if base_url != base_url.strip():
         raise ValueError(f"{owner}.base_url has spaces or other whitespace around it, got {base_url!r}")
     if not base_url.isprintable():
@@ -388,8 +406,9 @@ LLM_BUDGET_ENV = "DURE_LLM_BUDGET_USD"
 
 
 def llm_api_key_problem(api_key: str) -> str | None:
-    """Why the key cannot be sent as a header, or None. http.client rejects such a key only when the request is sent,
-    and its message prints the whole header, so LlmSettings checks it up front."""
+    """Why the key cannot be sent as a header, or None. httpx2 takes a key with a line break or a space until the
+    request is sent, and a non-ASCII key raises UnicodeEncodeError, not a transport error, so LlmSettings checks it up
+    front."""
     if not api_key:
         return "is empty"
     if not api_key.isascii() or not api_key.isprintable() or " " in api_key:
@@ -402,7 +421,13 @@ class LlmSettings:
     """The Upstage API key, the cost cap in USD (None, no cap, is for development only), the endpoint and the
     concurrency limits. Only the key and the cap are read from the environment; the rest keep their defaults unless
     built in code. The concurrency limits are per process: the provider's rate limit is per API key, so
-    max_concurrent_per_key caps all orgs together, and max_concurrent_per_org keeps one org from taking it all."""
+    max_concurrent_per_key caps all orgs together, and max_concurrent_per_org keeps one org from taking it all.
+
+    max_connections bounds the model HTTP client's connections, open and kept alive (connection_limit). None, the
+    default, follows max_concurrent_per_key: the key slots already bound the calls in flight, so the client needs one
+    connection per slot. A value below max_concurrent_per_key is refused: the calls over it would wait inside the
+    client for a connection, a wait that counts as model time and ends as a failure after timeout, and the per-key
+    limit would not take effect. A larger value is allowed, for a client that more than one key's calls share."""
 
     api_key: str = field(repr=False)
     budget_usd: float | None
@@ -412,6 +437,7 @@ class LlmSettings:
     timeout: float = 60.0  # seconds per request
     max_concurrent_per_org: int = 4
     max_concurrent_per_key: int = 8
+    max_connections: int | None = None
 
     def __post_init__(self) -> None:
         if problem := llm_api_key_problem(self.api_key):
@@ -427,6 +453,16 @@ class LlmSettings:
         ):
             if limit < 1:  # a limit of 0 would make every call wait forever for a slot
                 raise ValueError(f"{name} must be at least 1, got {limit}")
+        if self.max_connections is not None and self.max_connections < self.max_concurrent_per_key:
+            raise ValueError(
+                f"max_connections ({self.max_connections}) is below max_concurrent_per_key "
+                f"({self.max_concurrent_per_key}): the calls over it would wait for a connection inside the client"
+            )
+
+    @property
+    def connection_limit(self) -> int:
+        """How many connections the model HTTP client may hold, open and kept alive."""
+        return self.max_concurrent_per_key if self.max_connections is None else self.max_connections
 
     @classmethod
     def from_env(cls) -> LlmSettings:
@@ -454,7 +490,7 @@ class EmbedSettings:
     """The Upstage API key, the endpoint, the inputs per request and the request timeout.
 
     Only the key is read from the environment, the same one as LlmSettings. The embedder has no cost cap or
-    concurrency limits of its own: its caller passes it a BudgetGuard and CallSlots, which should be the LLM's.
+    concurrency limits of its own: its caller passes it the LLM's PaidCalls, which holds the cap and the limits.
     """
 
     api_key: str = field(repr=False)

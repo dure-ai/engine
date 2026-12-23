@@ -13,17 +13,15 @@ import logging
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from functools import partial
 from typing import Literal, TypeIs, get_args
 
 import anyio
-import anyio.to_thread
 
 from dure_mem.domain.access import WRITE_SCOPE, may_write, own_scope
 from dure_mem.domain.gates import conditions_quoted, quote_span
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef, ScopeType
 from dure_mem.domain.text_norm import content_hmac, fold_whitespace, nfc, quote_norm_hmac
-from dure_mem.errors import DureError, LlmUnavailableError
+from dure_mem.errors import DureError, LlmUnavailableError, NoTimeForCallError
 from dure_mem.ports.audit import ROLE_REFUSAL, SCOPE_REFUSAL, AuditPort, EntryRefusal
 from dure_mem.ports.llm import Condition, ExtractedClaimDraft, LlmPort, Verdict
 from dure_mem.ports.store import Lease, LiveRecord, NewRecord, StorePort
@@ -267,6 +265,8 @@ class IngestService:
         Raises DureError: INVALID_ARGUMENT for an unknown scope type or a text that is blank or too long,
         INSUFFICIENT_SCOPE or PERMISSION_DENIED (both audited) for a scope the caller may not write, and
         SUPPRESSED_CONTENT for a text that was deleted from this scope. A refused call stores nothing.
+        NOT_ENOUGH_TIME when the request has too little time left for the extraction call: the text is stored, its
+        record stays collected with its lease ended, and the same call may be sent again.
         """
         scope = await self._target(caller, scope_type)
         stored = _checked_text(text, external_doc_id)
@@ -285,14 +285,21 @@ class IngestService:
         there. When the request is cancelled (the time limit, a client that went away), the lease the record holds
         ends before the cancel goes on, also when the cancel arrived during the COMMIT that set it, and the record
         stays collected: the next request for the same text takes it over at once, rather than once a lease nobody
-        holds has run out. No LLM call is shielded; only that one write is. Any other failure leaves the record
-        collected until its lease runs out, and its id is logged."""
+        holds has run out. No LLM call is shielded; only that one write is.
+
+        A model call refused for too little time before the request's limit ends the lease the same way: that call was
+        not made, so the record is not queued for judging, and the caller gets NOT_ENOUGH_TIME, which it may send
+        again. A call made before it in the request, such as the extraction before judging, keeps its charge.
+        Any other failure leaves the record collected until its lease runs out, and its id is logged."""
         hold = LeaseHold(() if lease is None else (lease,))
         try:
             yield hold
         except anyio.get_cancelled_exc_class():
             await self._release(caller, hold.leases)
             raise
+        except NoTimeForCallError as e:
+            await self._release(caller, hold.leases)
+            raise DureError("NOT_ENOUGH_TIME", _not_enough_time(e.purpose)) from None
         except Exception as e:
             if hold.leases:
                 # Only the class: the message, or that of an error it was raised from, can repeat the recorded text.
@@ -300,10 +307,11 @@ class IngestService:
             raise
 
     async def _release(self, caller: CallerPrincipal, leases: Sequence[Lease]) -> None:
-        """End the lease a cancelled request's record holds, whichever of leases (newest first) that is: each release
-        compares the lease, so at most one matches, and one another request has taken over since matches none. Never
-        raises, so the cancel stays the error that leaves; when the write fails or runs out of time, the record waits
-        out its lease instead. With no lease, nothing was stored, or its COMMIT did not go through."""
+        """End the lease a stopped request's record holds, whichever of leases (newest first) that is: each release
+        compares the lease, so at most one matches, and one another request has taken over since matches none. A
+        request stops on a cancel, or on a model call refused for too little time. Never raises, so the error the
+        request ends with stays the one that leaves; when the write fails or runs out of time, the record waits out its
+        lease instead. With no lease, nothing was stored, or its COMMIT did not go through."""
         if not leases:
             return
         record_id = leases[0].record_id
@@ -315,13 +323,13 @@ class IngestService:
                         held = await uow.records.release(lease)
                         if held:
                             break
-            except Exception as e:  # noqa: BLE001 - the cancel must leave, whatever the write raised
-                logger.error("%s could not release cancelled record %d: %s", TOOL, record_id, type(e).__name__)
+            except Exception as e:  # noqa: BLE001 - the request's own error must leave, whatever the write raised
+                logger.error("%s could not release stopped record %d: %s", TOOL, record_id, type(e).__name__)
                 return
         if bound.cancelled_caught:
-            logger.warning("%s ran out of time releasing cancelled record %d", TOOL, record_id)
+            logger.warning("%s ran out of time releasing stopped record %d", TOOL, record_id)
         elif not held:
-            logger.info("%s left cancelled record %d to the request that took it over", TOOL, record_id)
+            logger.info("%s left stopped record %d to the request that took it over", TOOL, record_id)
 
     async def _claim(self, caller: CallerPrincipal, record: NewRecord, hold: LeaseHold) -> Lease | RecordOutcome:
         """Under the content lock: refuse a deleted text, answer for a text that a live record holds, and otherwise
@@ -349,7 +357,7 @@ class IngestService:
         and does not go on to judging. A renewal is noted in hold before its COMMIT."""
         record_id = lease.record_id
         try:
-            drafts, unclaimed = await self._extract(text, scope, record_id)
+            extraction = await self._llm.extract_claims(text, previous_text=None, scope=scope, record_id=record_id)
         except LlmUnavailableError as e:
             async with self._store.write_tx(caller) as uow:
                 held = await uow.records.mark_judging_pending(lease, e.reason)
@@ -359,7 +367,7 @@ class IngestService:
                 else _taken_over(record_id)
             )
 
-        kept, dropped = await self._gate(caller, scope, text, drafts)
+        kept, dropped = await self._gate(caller, scope, text, extraction.claims)
         reasons = tuple(dict.fromkeys(dropped))
         async with self._store.write_tx(caller) as uow:
             if kept:
@@ -373,21 +381,8 @@ class IngestService:
         if not held:
             return _taken_over(record_id)
         if renewed is not None:
-            return Admitted(renewed, scope, text, tuple(kept), tuple(unclaimed))
+            return Admitted(renewed, scope, text, tuple(kept), extraction.unclaimed_sentences)
         return RecordOutcome("no_change", record_id, reasons=reasons)
-
-    async def _extract(self, text: str, scope: ScopeRef, record_id: int) -> tuple[list[ExtractedClaimDraft], list[str]]:
-        """The claims the LLM finds in text, and the sentences no claim covers.
-
-        Temporary: LlmPort is sync, so the call runs in a worker thread, a named exception to "nothing waits on the
-        event loop". When the request is cancelled the thread is left to finish; it no longer holds a token of anyio's
-        thread limiter then, so such threads are bounded by the request rate, not by the limiter, until the provider
-        answers. Replaced by #119, which makes the port async."""
-        drafts, unclaimed, _ = await anyio.to_thread.run_sync(
-            partial(self._llm.extract_claims, text, previous_text=None, scope=scope, record_id=record_id),
-            abandon_on_cancel=True,
-        )
-        return drafts, unclaimed
 
     async def _target(self, caller: CallerPrincipal, scope_type: str) -> ScopeRef:
         if not _is_scope_type(scope_type):
@@ -427,6 +422,20 @@ def _as_stored(draft: ExtractedClaimDraft, quote: str) -> ExtractedClaimDraft:
     form, whose length would not match the quote's offsets."""
     conditions = tuple(Condition(nfc(c.key), nfc(c.value), nfc(c.quote_text)) for c in draft.conditions)
     return ExtractedClaimDraft(nfc(draft.claim_text), quote, conditions)
+
+
+# The model call a NOT_ENOUGH_TIME answer names, by the purpose of the call that was refused.
+_CALL_NAMES: dict[str, str] = {"extract": "extraction", "judge": "judging", "embed": "embedding"}
+
+
+def _not_enough_time(purpose: str) -> str:
+    """The NOT_ENOUGH_TIME message. It names the call that was not made, and claims nothing of the calls before it: an
+    extraction already made is charged when the judging call is the one refused."""
+    call = _CALL_NAMES.get(purpose, "model")
+    return (
+        f"the request had too little time left for the {call} call, so that call was not made; the text is stored, "
+        "and the same call may be sent again"
+    )
 
 
 def _is_scope_type(value: str) -> TypeIs[ScopeType]:

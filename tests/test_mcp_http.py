@@ -579,6 +579,7 @@ EXPECTED_RETRYABLE: dict[ErrorCode, bool] = {
     "DELETE_FAILED": True,
     "LOCK_TIMEOUT": True,
     "STORE_UNAVAILABLE": True,
+    "NOT_ENOUGH_TIME": True,
 }
 
 

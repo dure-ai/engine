@@ -44,11 +44,6 @@ class LedgerRow:
     prompt_hmac: bytes = field(repr=False)
 
 
-# Stores one row. A model adapter is to await it once per paid call, after the call (the sync Upstage clients take
-# SyncLedgerSink until #119). The implementation finishes the row even when the request is cancelled meanwhile,
-# within a bound of its own, so the adapter does not shield it again.
+# Stores one row. A model adapter awaits it once per paid call, after the call. The implementation finishes the row
+# even when the request is cancelled meanwhile, within a bound of its own, so the adapter does not shield it again.
 LedgerSink = Callable[[LedgerRow], Awaitable[None]]
-
-# Temporary: the sink of the sync Upstage clients, which call it in a worker thread. Removed by #119, which makes
-# the clients async and has them take a LedgerSink.
-SyncLedgerSink = Callable[[LedgerRow], None]

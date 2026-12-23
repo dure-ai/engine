@@ -1,6 +1,7 @@
 """dure-serve: it builds the app on Postgres with the settings from the environment, hands uvicorn the app object
 (so one process) on the loopback bind, and stops before serving when a setting or the database role is wrong."""
 
+import logging
 import os
 import signal
 import socket
@@ -167,6 +168,18 @@ def test_serve_stops_with_exit_2_on_a_bad_setting_and_names_it(
     assert server.main([]) == 2
     assert variable in capsys.readouterr().err
     assert fake_uvicorn.configs == []
+
+
+def test_serve_warns_at_startup_of_a_request_time_limit_that_leaves_a_chat_call_no_time(
+    env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The warning comes before the database is reached, so an unreachable one is enough here."""
+    env.setenv("DURE_DB_URL", "postgresql://dure_app@127.0.0.1:1/dure?connect_timeout=1")
+    env.setenv("DURE_REQUEST_TIME_LIMIT_S", "4")
+    with caplog.at_level(logging.WARNING, logger="dure_mem.adapters.mcp.server"):
+        assert server.main([]) == 3
+    (warning,) = [r.getMessage() for r in caplog.records if r.name == "dure_mem.adapters.mcp.server"]
+    assert warning.startswith("DURE_REQUEST_TIME_LIMIT_S=4.0 is not above the 5.0 s a chat call needs")
 
 
 def test_serve_stops_with_exit_3_when_the_database_cannot_be_reached(

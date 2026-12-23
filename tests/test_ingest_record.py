@@ -1,39 +1,38 @@
 """memory_record up to judging, against the database: storing a text once, refusals, the quote gate and LLM failure."""
 
-import asyncio
+import json
 import logging
-import threading
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Literal, override
 
 import anyio
-import anyio.to_thread
 import psycopg
 import pytest
 from psycopg import sql
 
 from dure_mem.app import ingest_service
 from dure_mem.app.ingest_service import Admitted, IngestService, LeaseHold, RecordOutcome
-from dure_mem.config import PoolSettings
+from dure_mem.config import LlmSettings, PoolSettings
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac
 from dure_mem.domain.tokens import Scope
-from dure_mem.errors import DureError, LlmFailureReason, StoreAccessError, StoreError
+from dure_mem.errors import DureError, LlmFailureReason, NoTimeForCallError, StoreAccessError, StoreError
 from dure_mem.infra.postgres.repos import PgRecords
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.upstage.fake import FakeLlm
-from dure_mem.ports.llm import (
-    Condition,
-    ExtractedClaimDraft,
-    LlmCallMeta,
-)
+from dure_mem.infra.upstage.llm_client import SolarLlm
+from dure_mem.infra.upstage.transport import HttpResponse
+from dure_mem.ports.deadline import REQUEST_DEADLINE
+from dure_mem.ports.llm import Condition, ExtractedClaimDraft, Extraction, LlmPort
 from dure_mem.ports.store import Lease, LiveRecord, NewRecord, RecordWriter
 from tests.async_barrier import Barrier
 from tests.auth_world import MemoryAudit
 from tests.db import DbUnderTest
+from tests.solar_doubles import API_KEY, PROMPT_HMAC, Script, rig
 from tests.store_db import Seeded, caller, open_store
 
 KEY = HmacKey("test-key-1", b"k" * 32)
@@ -55,8 +54,8 @@ def claim(quote: str = QUOTE, conditions: Sequence[Condition] = ()) -> Extracted
     return ExtractedClaimDraft(claim_text="No deploys on Thursday", quote_text=quote, conditions=tuple(conditions))
 
 
-def service(store: PgStore, llm: object | None = None, audit: MemoryAudit | None = None) -> IngestService:
-    return IngestService(store, llm or FakeLlm(claims=[claim()]), audit or MemoryAudit(), KEY)  # pyright: ignore[reportArgumentType]
+def service(store: PgStore, llm: LlmPort | None = None, audit: MemoryAudit | None = None) -> IngestService:
+    return IngestService(store, llm or FakeLlm(claims=[claim()]), audit or MemoryAudit(), KEY)
 
 
 def rows(seeded: Seeded, query: str, params: Sequence[object] = ()) -> list[tuple[object, ...]]:
@@ -542,6 +541,80 @@ async def test_the_same_text_after_an_llm_failure_answers_with_the_same_reason(s
     assert (again.outcome, again.record_id, again.reason) == ("queued_for_judging", first, "budget_exceeded")
 
 
+def solar_on(script: Script) -> SolarLlm:
+    """The real chat client on script, so a time refusal is the one PaidCalls makes."""
+    calls = rig(script, now=datetime(2026, 12, 20, tzinfo=UTC)).calls
+    return SolarLlm(LlmSettings(API_KEY, budget_usd=None), calls=calls, prompt_hmac=PROMPT_HMAC)
+
+
+def extracted(quote: str) -> HttpResponse:
+    """A chat completion whose content extracts one claim quoting quote."""
+    content: dict[str, object] = {"claims": [{"claim_text": "c", "quote_text": quote, "conditions": []}], "unclaimed_sentences": []}
+    body = {"choices": [{"message": {"content": json.dumps(content)}, "finish_reason": "stop"}], "model": "m"}
+    return HttpResponse(200, {}, json.dumps(body).encode())
+
+
+async def record_with_seconds_left(store: PgStore, llm: SolarLlm, seconds: float) -> RecordOutcome | Admitted:
+    """record() as a request whose time limit is seconds away, as the HTTP entry sets it."""
+    token = REQUEST_DEADLINE.set(anyio.current_time() + seconds)
+    try:
+        return await service(store, llm).record(writer(), TEXT)
+    finally:
+        REQUEST_DEADLINE.reset(token)
+
+
+async def test_too_little_time_for_the_extraction_ends_the_lease_and_tells_the_caller_to_send_again(
+    seeded: Seeded, store: PgStore
+) -> None:
+    """The extraction call was not made, so the record is not queued for judging (nothing picks that up before #19). Its lease ends as
+    on a cancel, and the caller is told NOT_ENOUGH_TIME, which it may send again."""
+    script = Script()
+
+    with pytest.raises(DureError) as e:
+        await record_with_seconds_left(store, solar_on(script), 4)  # under the 5 s a chat call needs
+
+    assert (e.value.error_code, e.value.envelope()["retryable"]) == ("NOT_ENOUGH_TIME", True)
+    assert e.value.message == (
+        "the request had too little time left for the extraction call, so that call was not made; the text is stored, "
+        "and the same call may be sent again"
+    )
+    assert script.sent == []
+    assert rows(seeded, "SELECT ingest_status, last_error_code, next_retry_at <= now() FROM raw_records") == [
+        ("collected", None, True)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("purpose", "call"), [("judge", "judging"), ("embed", "embedding")], ids=["judging", "embedding"]
+)
+async def test_a_refused_later_call_is_named_without_claiming_the_earlier_ones_were_free(
+    store: PgStore, purpose: str, call: str
+) -> None:
+    """When the judging call is refused, the extraction before it was made and charged; the answer names the call that
+    was not made, and says nothing of the others."""
+    with pytest.raises(DureError) as e:
+        async with service(store).holding(writer()):
+            raise NoTimeForCallError(purpose, "2.0 s left before the request's time limit")
+
+    assert e.value.error_code == "NOT_ENOUGH_TIME"
+    assert e.value.message.startswith(f"the request had too little time left for the {call} call, so that call was not")
+    assert "nothing" not in e.value.message
+
+
+async def test_a_resend_with_enough_time_takes_the_record_over_and_extracts(seeded: Seeded, store: PgStore) -> None:
+    short = Script()
+    with pytest.raises(DureError):
+        await record_with_seconds_left(store, solar_on(short), 4)
+    (first,) = rows(seeded, "SELECT record_id FROM raw_records")
+
+    enough = Script(extracted(QUOTE))
+    again = admitted(await record_with_seconds_left(store, solar_on(enough), 60))
+
+    assert again.record_id == first[0]
+    assert (len(short.sent), len(enough.sent)) == (0, 1)
+    assert [c.draft.quote_text for c in again.candidates] == [QUOTE]
+
+
 class CommittedCheckingLlm(FakeLlm):
     """Reads raw_records from another connection while extract runs, to see whether the record is committed."""
 
@@ -551,13 +624,14 @@ class CommittedCheckingLlm(FakeLlm):
         self.seen: int | None = None
 
     @override
-    def extract_claims(
+    async def extract_claims(
         self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
-    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
-        with psycopg.connect(self._url) as conn:
-            row = conn.execute("SELECT count(*) FROM raw_records WHERE record_id = %s", [record_id]).fetchone()
+    ) -> Extraction:
+        async with await psycopg.AsyncConnection.connect(self._url) as conn:
+            cursor = await conn.execute("SELECT count(*) FROM raw_records WHERE record_id = %s", [record_id])
+            row = await cursor.fetchone()
             self.seen = None if row is None else int(row[0])
-        return super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+        return await super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
 
 
 async def test_the_record_is_committed_before_the_llm_is_called(seeded: Seeded, store: PgStore) -> None:
@@ -700,13 +774,13 @@ class Crashing(FakeLlm):
         self.crashed: bool = False
 
     @override
-    def extract_claims(
+    async def extract_claims(
         self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
-    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
+    ) -> Extraction:
         if not self.crashed:
             self.crashed = True
             raise RuntimeError("crash")
-        return super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+        return await super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
 
 
 async def crash_once(ingest: IngestService) -> None:
@@ -769,9 +843,9 @@ class QuotingFailure(FakeLlm):
     """Fails the extraction with an error, not an LLM failure, whose message repeats the text."""
 
     @override
-    def extract_claims(
+    async def extract_claims(
         self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
-    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
+    ) -> Extraction:
         raise RuntimeError(f"cannot read {raw_text}")
 
 
@@ -783,12 +857,12 @@ class LosingUpdates(FakeLlm):
         self._seeded: Seeded = seeded
 
     @override
-    def extract_claims(
+    async def extract_claims(
         self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
-    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
-        with psycopg.connect(self._seeded.db.migrator_url) as conn:
-            _ = conn.execute("REVOKE UPDATE ON raw_records FROM dure_app")
-        return super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+    ) -> Extraction:
+        async with await psycopg.AsyncConnection.connect(self._seeded.db.migrator_url) as conn:
+            _ = await conn.execute("REVOKE UPDATE ON raw_records FROM dure_app")
+        return await super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
 
 
 def error_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -860,18 +934,15 @@ class Overtaken(FakeLlm):
         super().__init__(claims=[claim()])
         self._seeded: Seeded = seeded
         self._second: IngestService = second
-        # The extraction runs in a worker thread; the second request runs on the test's event loop.
-        self._loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
         self.second_result: RecordOutcome | Admitted | None = None
 
     @override
-    def extract_claims(
+    async def extract_claims(
         self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
-    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
+    ) -> Extraction:
         expire_leases(self._seeded)
-        second = asyncio.run_coroutine_threadsafe(self._second.record(writer(), TEXT), self._loop)
-        self.second_result = second.result(10)
-        return super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+        self.second_result = await self._second.record(writer(), TEXT)
+        return await super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
 
 
 def overtaken(seeded: Seeded, store: PgStore) -> Overtaken:
@@ -884,16 +955,17 @@ class Gate(FakeLlm):
     def __init__(self, answer: FakeLlm) -> None:
         super().__init__()
         self._answer: FakeLlm = answer
-        self.started: threading.Event = threading.Event()
-        self.release: threading.Event = threading.Event()
+        self.started: anyio.Event = anyio.Event()
+        self.release: anyio.Event = anyio.Event()
 
     @override
-    def extract_claims(
+    async def extract_claims(
         self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
-    ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
+    ) -> Extraction:
         self.started.set()
-        assert self.release.wait(10)
-        return self._answer.extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+        with anyio.fail_after(10):
+            await self.release.wait()
+        return await self._answer.extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
 
 
 async def late_first_request(
@@ -912,10 +984,10 @@ async def late_first_request(
     with anyio.fail_after(10):
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(run, "first", a, first_done)
-            await anyio.to_thread.run_sync(a.started.wait)
+            await a.started.wait()
             expire_leases(seeded)
             tasks.start_soon(run, "second", b, anyio.Event())
-            await anyio.to_thread.run_sync(b.started.wait)
+            await b.started.wait()
             a.release.set()
             await first_done.wait()
             b.release.set()
@@ -1098,7 +1170,7 @@ async def cancel_during_extraction(
     """Send TEXT, cancel the request while its extraction waits at gate, and return what the request saw: "cancelled"
     when the cancel reached it while the extraction was still held at the gate, "cancelled after the extraction" when
     it reached it only once the gate had opened. between runs once the extraction has started, before the cancel. The
-    gate is released after the request has ended, so the extraction's worker thread can finish."""
+    gate is released only after the request has ended."""
     seen: list[str] = []
 
     async def send() -> None:
@@ -1112,7 +1184,7 @@ async def cancel_during_extraction(
         with anyio.fail_after(10):
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(send)
-                await anyio.to_thread.run_sync(gate.started.wait)
+                await gate.started.wait()
                 between()
                 tasks.cancel_scope.cancel()
     finally:
@@ -1191,7 +1263,7 @@ async def test_a_release_that_cannot_finish_in_time_lets_the_cancel_through(
 
     assert seen == ["cancelled"]
     assert waited < LONG_LOCKS.lock_timeout_s
-    assert "ran out of time releasing cancelled record" in caplog.text
+    assert "ran out of time releasing stopped record" in caplog.text
     with psycopg.connect(fresh_db.migrator_url) as conn:
         assert conn.execute(_LEASE_STATE).fetchall() == [("collected", None, False)]
 
@@ -1332,4 +1404,4 @@ async def test_a_release_that_raises_still_lets_the_cancel_through(
     seen = await cancel_during_extraction(store, Gate(FakeLlm(claims=[claim()])))
 
     assert seen == ["cancelled"]
-    assert "could not release cancelled record" in caplog.text
+    assert "could not release stopped record" in caplog.text

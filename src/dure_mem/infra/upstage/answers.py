@@ -36,16 +36,16 @@ def content_object(content: str) -> Mapping[str, object]:
     return fields
 
 
-def extract_result(data: Mapping[str, object]) -> tuple[list[ExtractedClaimDraft], list[str]]:
+def extract_result(data: Mapping[str, object]) -> tuple[tuple[ExtractedClaimDraft, ...], tuple[str, ...]]:
     match _array(data.get("claims")), _array(data.get("unclaimed_sentences")):
         case list() as claims, list() as unclaimed:
             pass
         case _:
             raise LlmUnavailableError("invalid_response", "extract: no claims and unclaimed_sentences lists")
-    sentences = [s for s in unclaimed if isinstance(s, str)]
+    sentences = tuple(s for s in unclaimed if isinstance(s, str))
     if len(sentences) != len(unclaimed):
         raise LlmUnavailableError("invalid_response", "extract: an unclaimed sentence is not a string")
-    return [_claim(c) for c in claims], sentences
+    return tuple(_claim(c) for c in claims), sentences
 
 
 def _claim(item: object) -> ExtractedClaimDraft:

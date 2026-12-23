@@ -4,14 +4,12 @@ finished although the request is cancelled meanwhile."""
 import json
 import logging
 import math
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator
 from dataclasses import fields, is_dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 
 import anyio
-import anyio.from_thread
-import anyio.to_thread
 import psycopg
 import pytest
 from psycopg import sql
@@ -25,10 +23,12 @@ from dure_mem.infra.postgres import session, usage_ledger
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool
 from dure_mem.infra.postgres.usage_ledger import COLUMNS, ledger_params, pg_ledger_sink
 from dure_mem.infra.upstage.llm_client import SolarLlm
+from dure_mem.infra.upstage.paid_call import PaidCalls
 from dure_mem.infra.upstage.transport import HttpResponse
 from dure_mem.ports.ledger import LedgerPurpose, LedgerRow, LedgerSink, TokenUsage
 from dure_mem.ports.llm import ExistingKnowledgeBrief, ExtractedClaimDraft
 from tests.db import DbUnderTest
+from tests.solar_doubles import Hang, Script, cancel_when_blocked
 from tests.store_db import (
     ONE_CONNECTION,
     TEST_SETTINGS,
@@ -496,40 +496,23 @@ def judge_answer() -> HttpResponse:
     return HttpResponse(200, {}, json.dumps(body).encode())
 
 
-def on_the_loop(sink: LedgerSink, row: LedgerRow) -> None:
-    """Write row through sink from a worker thread, on the event loop that started the thread."""
-
-    async def write() -> None:
-        await sink(row)
-
-    anyio.from_thread.run(write)
-
-
 async def test_a_solar_call_writes_its_row_through_the_sink(pool: AsyncPool, fresh_db: DbUnderTest) -> None:
-    """The sync client runs in a worker thread and reaches the async sink on the loop, as it will until it is async."""
-    sent: list[bytes] = []
-    sink = pg_ledger_sink(pool, TEST_SETTINGS)
-
-    def transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
-        sent.append(body)
-        return judge_answer()
-
+    """The client awaits the sink the entry point will pass it; the scope it was called for lands in the row."""
+    script = Script(judge_answer())
     key = b"test-hmac-key"
-    llm = SolarLlm(
-        LlmSettings("test-key", budget_usd=1.0),
-        prompt_hmac=hmac_sha256(key),
-        ledger=lambda row: on_the_loop(sink, row),
-        transport=transport,
-        clock=lambda: datetime(2026, 12, 20, tzinfo=UTC),
+    settings = LlmSettings("test-key", budget_usd=1.0)
+    calls = PaidCalls.from_settings(
+        settings, ledger=pg_ledger_sink(pool, TEST_SETTINGS), transport=script, clock=lambda: datetime(2026, 12, 20, tzinfo=UTC)
     )
-    _ = await anyio.to_thread.run_sync(
-        lambda: llm.compare_claim(
-            ExtractedClaimDraft("Deploys freeze on Fridays", "Deploys freeze on Fridays", ()),
-            [ExistingKnowledgeBrief(7, "Deploys freeze on Thursdays", "Deploys freeze on Thursdays", ())],
-            scope=ScopeRef("acme-org", "team", "team-a"),
-        )
+    llm = SolarLlm(settings, calls=calls, prompt_hmac=hmac_sha256(key))
+
+    _ = await llm.compare_claim(
+        ExtractedClaimDraft("Deploys freeze on Fridays", "Deploys freeze on Fridays", ()),
+        [ExistingKnowledgeBrief(7, "Deploys freeze on Thursdays", "Deploys freeze on Thursdays", ())],
+        scope=ScopeRef("acme-org", "team", "team-a"),
     )
 
+    sent = [s.raw for s in script.sent]
     (row,) = stored(fresh_db)
     (body,) = sent
     assert (row["org_id"], row["scope_type"], row["owner_id"]) == ("acme-org", "team", "team-a")
@@ -537,3 +520,22 @@ async def test_a_solar_call_writes_its_row_through_the_sink(pool: AsyncPool, fre
     assert (row["input_tokens"], row["output_tokens"]) == (1000, 200)
     assert row["price_table_id"] == "solar-mini-4-5/list"
     assert row["prompt_hmac"] == hmac_sha256(key)(body)
+
+
+async def test_a_solar_call_cut_off_with_its_request_out_keeps_its_row(pool: AsyncPool, fresh_db: DbUnderTest) -> None:
+    """The request's limit cancels the call once its body is out. The call is charged its reservation, and its row is
+    written through the shielded sink with the cancel already pending; the cancel goes on once the row is in."""
+    settings = LlmSettings("test-key", budget_usd=1.0)
+    calls = PaidCalls.from_settings(
+        settings,
+        ledger=pg_ledger_sink(pool, TEST_SETTINGS),
+        transport=Hang(written=True),
+        clock=lambda: datetime(2026, 12, 20, tzinfo=UTC),
+    )
+    llm = SolarLlm(settings, calls=calls, prompt_hmac=hmac_sha256(b"test-hmac-key"))
+    claim = ExtractedClaimDraft("Deploys freeze on Fridays", "Deploys freeze on Fridays", ())
+
+    await cancel_when_blocked(lambda: llm.compare_claim(claim, [], scope=ScopeRef("acme-org", "team", "team-a")))
+
+    (row,) = stored(fresh_db)
+    assert (row["purpose"], row["usd_is_estimate"], row["owner_id"]) == ("judge", True, "team-a")

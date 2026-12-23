@@ -135,6 +135,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as e:
         print(f"dure-serve: {e}", file=sys.stderr)
         return EXIT_SETUP
+    if (warning := settings.time_limit_warning()) is not None:
+        logger.warning("%s", warning)
     # Before the event loop, on one connection of its own: the pool opens only for a role that passed.
     try:
         check_app_role(db.app.text, pool_settings)

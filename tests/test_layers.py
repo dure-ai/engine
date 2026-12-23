@@ -208,14 +208,29 @@ def _ruff_on(path: str, source: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_the_sync_pool_is_refused_in_src() -> None:
-    result = _ruff_on("src/dure_mem/app/new_service.py", SYNC_POOL_IMPORT)
+# The same file's rule for urllib's HTTP client: model calls run on the event loop through infra/upstage/transport.py.
+URLLIB_REQUEST_IMPORTS = ["import urllib.request\n", "from urllib.request import urlopen\n", "from urllib import request\n"]
+BLOCKING_IMPORTS = [SYNC_POOL_IMPORT, *URLLIB_REQUEST_IMPORTS]
+BLOCKING_IDS = ["sync-pool", "urllib-request", "urlopen", "urllib-request-module"]
+
+
+@pytest.mark.parametrize("source", BLOCKING_IMPORTS, ids=BLOCKING_IDS)
+def test_a_blocking_client_is_refused_in_src(source: str) -> None:
+    result = _ruff_on("src/dure_mem/app/new_service.py", source)
 
     assert "TID251" in result.stdout
 
 
-def test_the_sync_pool_is_allowed_in_tests() -> None:
-    result = _ruff_on("tests/test_new.py", SYNC_POOL_IMPORT)
+@pytest.mark.parametrize("source", BLOCKING_IMPORTS, ids=BLOCKING_IDS)
+def test_a_blocking_client_is_allowed_in_tests(source: str) -> None:
+    result = _ruff_on("tests/test_new.py", source)
+
+    assert "TID251" not in result.stdout
+
+
+def test_urllib_parse_stays_allowed_in_src() -> None:
+    """config.py checks the endpoint's URL with urllib.parse, which sends nothing."""
+    result = _ruff_on("src/dure_mem/config.py", "import urllib.parse\n")
 
     assert "TID251" not in result.stdout
 
