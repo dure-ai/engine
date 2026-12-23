@@ -83,20 +83,16 @@ def stored(db: DbUnderTest) -> list[dict[str, object]]:
 
 
 def raw_record(db: DbUnderTest) -> int:
-    with psycopg.connect(db.migrator_url) as conn:
-        row = conn.execute(
-            "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, content_hmac, hmac_key_id)"
-            " VALUES ('acme-org', 'team', 'team-a', 'mcp_record', '\\x00', 'k1') RETURNING record_id"
-        ).fetchone()
-    assert row is not None
-    record_id = row[0]
+    [(record_id,)] = db.query(
+        "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, content_hmac, hmac_key_id)"
+        " VALUES ('acme-org', 'team', 'team-a', 'mcp_record', '\\x00', 'k1') RETURNING record_id"
+    )
     assert isinstance(record_id, int)
     return record_id
 
 
 def delete_record(db: DbUnderTest, record_id: int) -> None:
-    with psycopg.connect(db.migrator_url) as conn:
-        _ = conn.execute("DELETE FROM raw_records WHERE record_id = %s", (record_id,))
+    db.execute("DELETE FROM raw_records WHERE record_id = %s", record_id)
 
 
 async def test_a_row_is_stored_as_given(pool: AsyncPool, fresh_db: DbUnderTest) -> None:
@@ -121,10 +117,7 @@ async def test_a_row_is_stored_as_given(pool: AsyncPool, fresh_db: DbUnderTest) 
 
 
 def test_the_sink_fills_every_ledger_column_that_postgres_does_not(fresh_db: DbUnderTest) -> None:
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        rows = conn.execute(
-            "SELECT column_name FROM information_schema.columns WHERE table_name = 'llm_usage_ledger'"
-        ).fetchall()
+    rows = fresh_db.query("SELECT column_name FROM information_schema.columns WHERE table_name = 'llm_usage_ledger'")
     assert {name for (name,) in rows} - {"call_id", "created_at"} == set(COLUMNS)
     assert set(COLUMNS) == set(STORED.split(", "))
 

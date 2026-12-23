@@ -263,16 +263,9 @@ def pointer_locked(migrator_url: str, org: str) -> Generator[None]:
         conn.rollback()
 
 
-def migrator_rows(db: DbUnderTest, query: sql.SQL | str, *params: object) -> list[tuple[object, ...]]:
-    """The rows of query, run as the migration role in a session of its own."""
-    with psycopg.connect(db.migrator_url, autocommit=True) as conn:
-        return conn.execute(query, params).fetchall()  # pyright: ignore[reportArgumentType]
-
-
 def app_backends_waiting_on_a_lock(db: DbUnderTest) -> int:
     """How many dure_app sessions on db are waiting for a lock right now."""
-    [(count,)] = migrator_rows(
-        db,
+    [(count,)] = db.query(
         "SELECT count(*) FROM pg_stat_activity WHERE usename = 'dure_app' AND datname = current_database()"
         " AND wait_event_type = 'Lock'",
     )

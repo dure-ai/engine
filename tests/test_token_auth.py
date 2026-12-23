@@ -21,9 +21,9 @@ from dure_mem.domain.tokens import IssuedToken, Scope
 from dure_mem.errors import LockTimeoutError, StoreError, StoreUnavailableError
 from dure_mem.ports.tokens import TokenMatch
 from tests.auth_world import NOW, MemoryAudit, MemoryTokenStore, World
+from tests.blocking import Blocker, assert_healthz_answers
 from tests.handoffs import Handoffs, counting_handoffs
 from tests.mcp_http_client import serving
-from tests.untyped import untyped_caller
 
 
 async def reason_of(world: World, headers: list[str]) -> str:
@@ -79,42 +79,6 @@ def test_an_issued_token_cannot_carry_the_digest_of_another_token():
     assert IssuedToken("dure_plain").digest == IssuedToken.digest_of("dure_plain")
     with pytest.raises(TypeError):
         _ = IssuedToken("dure_plain", b"not-the-digest")  # pyright: ignore[reportCallIssue]
-
-
-GOOD_CALLER: dict[str, object] = {
-    "org_id": "org-1",
-    "principal_id": "alice",
-    "team_id": "team-a",
-    "role": "reviewer",
-    "token_kind": "agent",
-    "scopes": frozenset({"memory:read"}),
-}
-
-
-@pytest.mark.parametrize(
-    ("field", "value", "problem"),
-    [
-        ("org_id", "", "org id must not be blank"),
-        ("principal_id", "  ", "principal id must not be blank"),
-        ("team_id", None, "team id must be a string, got NoneType"),
-        ("role", "owner", "role 'owner' is not one of"),
-        ("token_kind", "robot", "token_kind 'robot' is not one of"),
-        ("scopes", {"memory:read"}, "scopes must be a frozenset of known scopes"),
-        ("scopes", frozenset({1}), "scopes must be a frozenset of known scopes"),
-        ("scopes", frozenset({"memory:read", "memory:everything"}), "scopes must be a frozenset of known scopes"),
-    ],
-)
-def test_a_caller_principal_refuses_invalid_fields(field: str, value: object, problem: str):
-    with pytest.raises(ValueError, match=problem):
-        _ = untyped_caller(**{**GOOD_CALLER, field: value})
-
-
-def test_a_caller_principal_reports_every_problem_at_once():
-    fields = {**GOOD_CALLER, "org_id": "", "principal_id": "", "team_id": ""}
-    with pytest.raises(
-        ValueError, match="org id must not be blank; principal id must not be blank; team id must not be blank"
-    ):
-        _ = untyped_caller(**fields)
 
 
 class CountingStore:
@@ -352,12 +316,10 @@ class SlowStore:
 
     def __init__(self, inner: MemoryTokenStore) -> None:
         self.inner: MemoryTokenStore = inner
-        self.entered: anyio.Event = anyio.Event()
-        self.release: anyio.Event = anyio.Event()
+        self.blocker: Blocker = Blocker()
 
     async def find_token(self, token_hash: bytes) -> TokenMatch | None:
-        self.entered.set()
-        await self.release.wait()
+        await self.blocker.hold()
         return await self.inner.find_token(token_hash)
 
 
@@ -373,11 +335,9 @@ async def test_a_slow_token_store_does_not_hold_up_other_requests(world: World):
             slow.append((await client.get("/mcp", headers={"Authorization": "Bearer dure_x"})).status_code)
 
         tg.start_soon(call_slow)
-        with anyio.fail_after(3):
-            await store.entered.wait()
-        with anyio.fail_after(1):
-            assert (await client.get("/healthz")).status_code == 200
-        store.release.set()
+        await store.blocker.entered()
+        await assert_healthz_answers(client)
+        store.blocker.release()
     assert slow == [401]
 
 

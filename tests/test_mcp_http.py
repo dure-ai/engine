@@ -1,10 +1,7 @@
 """The MCP Streamable HTTP route in the FastAPI host, behind the same bearer check as REST routes, and the tool
 entry checks."""
 
-import threading
-import time
 from collections.abc import Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Annotated, Any, cast, get_args, override
 
@@ -48,7 +45,8 @@ from dure_mem.errors import (
 )
 from dure_mem.ports.audit import AuditPort, EntryRefusal, EntryRejection
 from tests.auth_world import NOW, AuditRow, MemoryAudit, World
-from tests.mcp_http_client import INITIALIZE, post, rpc
+from tests.blocking import Blocker, assert_healthz_answers
+from tests.mcp_http_client import INITIALIZE, apost, post, rpc, serving
 from tests.migration_sql import sql_check_values
 from tests.untyped import JsonObject, json_list, json_object
 
@@ -461,32 +459,31 @@ class SlowAudit(MemoryAudit):
 
     def __init__(self) -> None:
         super().__init__()
-        self.entered: threading.Event = threading.Event()
-        self.release: threading.Event = threading.Event()
+        self.blocker: Blocker = Blocker()
 
     @override
     async def __call__(self, caller: CallerPrincipal, tool: str, refusal: EntryRefusal) -> None:
-        self.entered.set()
-        # Polled, so the wait yields to the event loop as an awaited database write does.
-        with anyio.fail_after(3):
-            while not self.release.is_set():
-                await anyio.sleep(0.01)
+        await self.blocker.hold()
         await super().__call__(caller, tool, refusal)
 
 
-def test_a_slow_audit_write_does_not_hold_up_other_requests(world: World) -> None:
+@pytest.mark.anyio
+async def test_a_slow_audit_write_does_not_hold_up_other_requests(world: World) -> None:
     audit = SlowAudit()
     token = world.issue(scopes=frozenset({"memory:read"}))
-    # One client, so both requests share one event loop, as they do in a server.
-    app = create_app(world.verifier, build_mcp(audit))
-    with TestClient(app, base_url="http://127.0.0.1:8000") as client, ThreadPoolExecutor(1) as pool:
-        refused = pool.submit(call, client, token, "memory_policy", {})
-        assert audit.entered.wait(3)
-        started = time.monotonic()
-        assert client.get("/healthz").status_code == 200
-        assert time.monotonic() - started < 1
-        audit.release.set()
-        assert envelope(refused.result())["error_code"] == "INSUFFICIENT_SCOPE"
+    refused: list[JsonObject] = []
+    # One loop, as in a server: the audit write waits on the loop without blocking it.
+    async with serving(create_app(world.verifier, build_mcp(audit))) as client, anyio.create_task_group() as tg:
+
+        async def call_refused() -> None:
+            body = rpc("tools/call", {"name": "memory_policy", "arguments": {}}, 3)
+            refused.append(json_object((await apost(client, body, token)).json()["result"]))
+
+        tg.start_soon(call_refused)
+        await audit.blocker.entered()
+        await assert_healthz_answers(client)
+        audit.blocker.release()
+    assert [envelope(result)["error_code"] for result in refused] == ["INSUFFICIENT_SCOPE"]
     assert [row.result for row in audit.rows] == ["rejected_scope"]
 
 

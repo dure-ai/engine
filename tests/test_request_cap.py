@@ -24,6 +24,7 @@ from dure_mem.adapters.mcp.time_limit import RequestTimeLimitMiddleware
 from dure_mem.config import ServerSettings
 from dure_mem.ports.tokens import TokenMatch
 from tests.auth_world import MemoryAudit, World
+from tests.blocking import Blocker
 from tests.mcp_http_client import BASE_URL, HEADERS, apost, rpc
 
 pytestmark = pytest.mark.anyio
@@ -36,10 +37,10 @@ BODY_LIMIT = 4096
 
 
 class Hold:
-    """The hold tool waits on release; entered counts the calls that reached the tool."""
+    """The hold tool waits at blocker; entered counts the calls that reached the tool."""
 
     def __init__(self) -> None:
-        self.release: anyio.Event = anyio.Event()
+        self.blocker: Blocker = Blocker()
         self.entered: int = 0
 
 
@@ -61,7 +62,7 @@ def cap_mcp(hold: Hold) -> DureMCPServer:
     @mcp.tool(name="hold")
     async def hold_tool(ctx: Context) -> dict[str, str]:
         hold.entered += 1
-        await hold.release.wait()
+        await hold.blocker.hold()
         return {}
 
     @mcp.tool()
@@ -122,7 +123,7 @@ async def holding(client: AsyncClient, token: str, hold: Hold, places: int) -> A
     """places requests to the hold tool, each in flight in the tool until the block ends; then they are released and
     their responses are in the list."""
     responses: list[Response] = []
-    hold.release = anyio.Event()
+    hold.blocker = Blocker()
     target = hold.entered + places
 
     async def one() -> None:
@@ -135,7 +136,7 @@ async def holding(client: AsyncClient, token: str, hold: Hold, places: int) -> A
         try:
             yield responses
         finally:
-            hold.release.set()
+            hold.blocker.release()
 
 
 async def test_a_request_over_the_cap_is_answered_503_with_retry_after(world: World) -> None:
@@ -207,7 +208,7 @@ async def test_a_request_over_the_cap_does_not_wait_for_a_place(world: World) ->
             with anyio.fail_after(WAIT_S):
                 while arrivals[0].count < 2:
                     await anyio.lowlevel.checkpoint()
-            hold.release.set()
+            hold.blocker.release()
     assert statuses == {"second": 503}
 
 
@@ -230,19 +231,17 @@ async def test_a_refused_request_starts_no_time_limit(world: World, monkeypatch:
 
 
 class HeldTimeout:
-    """Wraps the whole app and holds a 504's first message until release is set, so the test can look while the 504
-    is being sent."""
+    """Wraps the whole app and holds a 504's first message at blocker, so the test can look while the 504 is being
+    sent."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app: ASGIApp = app
-        self.sending: anyio.Event = anyio.Event()
-        self.release: anyio.Event = anyio.Event()
+        self.blocker: Blocker = Blocker()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         async def held_send(message: Message) -> None:
             if message["type"] == "http.response.start" and message["status"] == 504:
-                self.sending.set()
-                await self.release.wait()
+                await self.blocker.hold()
             await send(message)
 
         await self.app(scope, receive, held_send)
@@ -266,10 +265,9 @@ async def test_a_request_cut_by_the_time_limit_keeps_its_place_while_its_504_is_
 
         async with anyio.create_task_group() as tg:
             tg.start_soon(cut)
-            with anyio.fail_after(WAIT_S):
-                await held[0].sending.wait()  # the time limit has fired and its 504 is being sent
+            await held[0].blocker.entered()  # the time limit has fired and its 504 is being sent
             statuses["while-sending"] = (await call(client, token, "whoami")).status_code
-            held[0].release.set()
+            held[0].blocker.release()
         statuses["after"] = (await call(client, token, "whoami")).status_code
     assert statuses == {"while-sending": 503, "cut": 504, "after": 200}
 
@@ -454,7 +452,7 @@ async def test_a_place_is_freed_when_its_request_ends(world: World, name: str) -
     token = world.issue()
     async with capped(world, hold, cap=1, time_limit_s=ending.time_limit_s) as client:
         status = await ending.run(client, token, hold)
-        hold.release.set()
+        hold.blocker.release()
         response = await call(client, token, "whoami")
     assert (status, response.status_code) == (ending.status, 200)
 
@@ -476,7 +474,7 @@ async def test_of_two_requests_sent_together_at_a_cap_of_one_one_is_served_and_t
             with anyio.fail_after(WAIT_S):
                 while len(statuses) < 1:
                     await anyio.sleep(0.01)
-            hold.release.set()
+            hold.blocker.release()
     assert (sorted(statuses), hold.entered) == ([200, 503], 1)
 
 

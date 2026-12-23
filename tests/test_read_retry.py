@@ -58,12 +58,11 @@ class Runs:
 
 def backend_in_transaction(db: DbUnderTest) -> int:
     """The pid of the one app connection with a transaction open, seen from another session."""
-    with psycopg.connect(db.migrator_url, autocommit=True) as conn:
-        rows = conn.execute(
-            "SELECT pid FROM pg_stat_activity"
-            " WHERE usename = 'dure_app' AND datname = %s AND state = 'idle in transaction'",
-            (db.name,),
-        ).fetchall()
+    rows = db.query(
+        "SELECT pid FROM pg_stat_activity"
+        " WHERE usename = 'dure_app' AND datname = %s AND state = 'idle in transaction'",
+        db.name,
+    )
     match rows:
         case [(int(pid),)]:
             return pid
@@ -106,8 +105,7 @@ def commit_ends_the_session(seeded: Seeded) -> Seeded:
 
     The unit of work has no write repository, so the row the commit trips on is written by a row policy that the
     app role's SELECT ... FOR UPDATE meets. A deferred trigger on that row runs at COMMIT and ends the session."""
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        _ = conn.execute("CREATE TABLE commit_marker (n int)")
+    seeded.db.execute("CREATE TABLE commit_marker (n int)")
     end_session_at_commit(seeded.db.migrator_url, sql.Identifier("commit_marker"))
     with psycopg.connect(seeded.db.migrator_url) as conn:
         _ = conn.execute(

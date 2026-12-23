@@ -689,7 +689,7 @@ async def test_an_embedding_waits_for_a_free_key_slot():
     async with anyio.create_task_group() as tg:
         await start_queries(tg, solar, ["org-a", "org-b"], results)
         assert gate.total == 1  # org-b waits for the one key slot
-        gate.release.set()
+        gate.blocker.release()
     assert no_errors(results)
     assert len(results) == 2
 
@@ -703,7 +703,7 @@ async def test_an_embedding_waits_for_a_free_slot_of_its_own_org_only():
         assert gate.total == 1  # the second org-a request waits for org-a's one slot
         await start_queries(tg, solar, ["org-b"], results)
         assert gate.in_flight == {"org-a": 1, "org-b": 1}  # org-b has a slot of its own
-        gate.release.set()
+        gate.blocker.release()
     assert no_errors(results)
     assert len(results) == 3
 
@@ -729,7 +729,7 @@ async def test_an_embedding_waiting_for_a_key_slot_holds_no_reservation():
         await start_queries(tg, solar, ["org-1", "org-2"], results)
         assert gate.total == 1
         assert r.budget.reserved_usd == pytest.approx(one_request)
-        gate.release.set()
+        gate.blocker.release()
     assert no_errors(results)
 
 
@@ -746,7 +746,7 @@ async def test_a_request_that_waits_for_its_slot_across_a_price_change_is_priced
         await start_queries(tg, solar, ["org-a"], results)  # holds org-a's slot until the gate opens
         await start_queries(tg, solar, ["org-a"], results)  # has asked for org-a's slot, and waits
         now[0] = change  # the price changes while it waits
-        gate.release.set()
+        gate.blocker.release()
     assert no_errors(results)
     assert [(row.price_table_id, row.estimated_usd) for row in r.rows] == [
         ("early", pytest.approx(1000 * 0.02 / 1e6)),
@@ -780,7 +780,7 @@ async def test_an_llm_call_waits_for_the_key_slot_an_embedding_holds():
         tg.start_soon(extract)
         await anyio.wait_all_tasks_blocked()
         assert gate.total == 1  # the LLM call waits for the key slot the embedding holds
-        gate.release.set()
+        gate.blocker.release()
     assert llm_sent.is_set()
     assert [type(result) for result in results] == [EmbeddedQuery, LlmUnavailableError]
 
