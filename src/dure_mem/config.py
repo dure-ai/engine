@@ -2,7 +2,6 @@
 
 import ipaddress
 import math
-import operator
 import os
 import re
 import urllib.parse
@@ -37,19 +36,19 @@ def _unless(holds: bool, problem: str) -> str | None:
     return None if holds else problem
 
 
-type _Bound = Literal[">", ">="]
-_HOLDS: Mapping[_Bound, Callable[[float, float], bool]] = MappingProxyType({">": operator.gt, ">=": operator.ge})
-
-
-def _finite_problem(name: str, value: object, bound: _Bound, minimum: float) -> str | None:
-    """Why value is not a finite number above (">") or at least (">=") minimum, or None. NaN compares false with
-    everything, so a limit set to it would quietly be off. Takes object: a caller outside the type checker may pass
-    anything, and a bool would read as 0 or 1."""
-    problem = f"{name} must be a finite number {bound} {minimum:g}, got {value!r}"
+def _finite_problem(
+    name: str, value: object, bound: Literal[">", ">="], minimum: float, *, maximum: float = math.inf
+) -> str | None:
+    """Why value is not a finite number above (">") or at least (">=") minimum and at most maximum, or None. NaN
+    compares false with everything, so a limit set to it would quietly be off. Takes object: a caller outside the type
+    checker may pass anything, and a bool would read as 0 or 1."""
+    limits = f"{bound} {minimum}" if maximum == math.inf else f"{bound} {minimum} and <= {maximum}"
+    problem = f"{name} must be a finite number {limits}, got {value!r}"
     if isinstance(value, bool) or not isinstance(value, int | float):
         return problem
     try:
-        within = math.isfinite(value) and _HOLDS[bound](value, minimum)
+        above = value > minimum if bound == ">" else value >= minimum
+        within = math.isfinite(value) and above and value <= maximum
     except OverflowError:  # an int too large for a float
         within = False
     return None if within else problem
@@ -222,11 +221,9 @@ class PoolSettings:
                 _unless(0 <= self.min_size <= self.max_size, "min_size must be between 0 and max_size"),
                 _finite_problem("checkout_timeout_s", self.checkout_timeout_s, ">", 0),
                 _finite_problem("transaction_timeout_s", self.transaction_timeout_s, ">", 0),
-                # NaN fails both comparisons, so it is reported here too.
                 *(
-                    f"{name} must be between {SERVER_TIMEOUT_MIN_S} and {SERVER_TIMEOUT_MAX_S} seconds"
+                    _finite_problem(name, value, ">=", SERVER_TIMEOUT_MIN_S, maximum=SERVER_TIMEOUT_MAX_S)
                     for name, value in server_timeouts
-                    if not SERVER_TIMEOUT_MIN_S <= value <= SERVER_TIMEOUT_MAX_S
                 ),
                 _unless(
                     self.statement_timeout_s > self.lock_timeout_s,
@@ -334,7 +331,7 @@ class ServerSettings:
         _refuse(
             "server settings",
             [
-                self._host_problem(self.host),
+                self._host_problem(),
                 _unless(
                     1 <= self.port <= _MAX_PORT, f"{PORT_ENV} must be between 1 and {_MAX_PORT}, got {self.port}"
                 ),
@@ -350,7 +347,7 @@ class ServerSettings:
                 ),
                 # Origins alone would turn the Host check on with no allowed host, and every request would get 421.
                 _unless(
-                    self.allowed_origins == () or self.allowed_hosts != (),
+                    len(self.allowed_origins) == 0 or len(self.allowed_hosts) > 0,
                     f"{ALLOWED_ORIGINS_ENV} is set but {ALLOWED_HOSTS_ENV} is not",
                 ),
                 _below_one_problem(MAX_REQUEST_BODY_ENV, self.max_request_body_bytes),
@@ -359,13 +356,12 @@ class ServerSettings:
             ],
         )
 
-    @staticmethod
-    def _host_problem(host: str) -> str | None:
-        if not host.strip():
+    def _host_problem(self) -> str | None:
+        if not self.host.strip():
             return "ServerSettings.host is empty"
-        if host not in LOOPBACK_HOSTS and _is_loopback_spelling(host):
+        if self.host not in LOOPBACK_HOSTS and _is_loopback_spelling(self.host):
             return (
-                f"ServerSettings.host {host!r} is a loopback address but not one of {LOOPBACK_HOSTS}, "
+                f"ServerSettings.host {self.host!r} is a loopback address but not one of {LOOPBACK_HOSTS}, "
                 "so the MCP app would not check the Host header"
             )
         return None
@@ -426,25 +422,24 @@ class UpstageEndpoint:
     base_url: str = "https://api.upstage.ai/v1"
 
     def __post_init__(self) -> None:
-        _refuse("Upstage endpoint", [self._key_problem(self.api_key), self._base_url_problem(self.base_url)])
+        _refuse("Upstage endpoint", [self._key_problem(), self._base_url_problem()])
 
     @classmethod
     def from_env(cls) -> Self:
         """The key in UPSTAGE_API_KEY, sent to the default URL."""
         return cls(os.environ.get(LLM_KEY_ENV, "").strip())  # secret files often end with a newline
 
-    @staticmethod
-    def _key_problem(api_key: str) -> str | None:
+    def _key_problem(self) -> str | None:
         """httpx2 takes a key with a line break or a space until the request is sent, and a non-ASCII key raises
         UnicodeEncodeError, not a transport error, so the key is checked up front. The message leaves the key out."""
-        if api_key == "":
+        if not self.api_key:  # truthiness on purpose: a caller outside the type checker may pass None
             return f"the API key is empty: check {LLM_KEY_ENV}"
-        if not api_key.isascii() or not api_key.isprintable() or " " in api_key:
+        if not self.api_key.isascii() or not self.api_key.isprintable() or " " in self.api_key:
             return f"the API key has whitespace, control or non-ASCII characters: check {LLM_KEY_ENV}"
         return None
 
-    @staticmethod
-    def _base_url_problem(base_url: str) -> str | None:
+    def _base_url_problem(self) -> str | None:
+        base_url = self.base_url
         # httpx2 would percent-encode whitespace and unprintable characters into another URL and send the key there
         # without a word; refuse them where they are read.
         if base_url != base_url.strip():
@@ -458,7 +453,7 @@ class UpstageEndpoint:
         try:
             _ = parts.port  # a bad port raises here, not at the first call
         except ValueError:
-            written = UpstageEndpoint._written_port(parts)
+            written = self._written_port(parts)
             problem = "is out of the range 0 to 65535" if written.isdigit() else "is not a number"
             return f"base_url has a port that {problem}, got {base_url!r}"
         host = parts.hostname or ""
@@ -502,7 +497,8 @@ class LlmSettings:
         _refuse(
             "LLM settings",
             [
-                _unless(self.model != "", "model is empty"),
+                # Truthiness on purpose: a caller outside the type checker may pass None.
+                _unless(bool(self.model), "model is empty"),
                 _finite_problem("timeout", self.timeout, ">", 0),
                 None if self.budget_usd is None else _finite_problem(LLM_BUDGET_ENV, self.budget_usd, ">=", 0),
                 # A limit of 0 would make every call wait forever for a slot.

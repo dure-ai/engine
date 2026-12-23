@@ -9,6 +9,7 @@ import math
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import cast
 
 import pytest
 from psycopg import conninfo
@@ -22,6 +23,11 @@ from dure_mem.config import (
     ServerSettings,
     UpstageEndpoint,
 )
+
+# The settings called the way untyped input reaches them, so a test can pass a value of the wrong type.
+untyped_endpoint = cast(Callable[..., UpstageEndpoint], UpstageEndpoint)
+untyped_llm_settings = cast(Callable[..., LlmSettings], LlmSettings)
+untyped_server_settings = cast(Callable[..., ServerSettings], ServerSettings)
 
 CLEAN = "postgresql://dure_migrator:s3cret-9q8w@db.internal:5432/dure"
 SPLIT = "postgresql://app:pa@ss@db.internal:5432/dure"
@@ -334,6 +340,11 @@ def test_an_endpoint_refuses_a_key_that_cannot_go_in_a_header_without_showing_it
     assert "test" not in str(e.value)
 
 
+def test_an_endpoint_refuses_a_key_of_none_as_an_empty_one() -> None:
+    with pytest.raises(ValueError, match="the API key is empty: check UPSTAGE_API_KEY"):
+        untyped_endpoint(None)
+
+
 def test_an_endpoint_accepts_a_printable_ascii_key_and_defaults_to_the_upstage_api() -> None:
     endpoint = UpstageEndpoint("up_abc-123.XYZ")
     assert (endpoint.api_key, endpoint.base_url) == ("up_abc-123.XYZ", "https://api.upstage.ai/v1")
@@ -591,6 +602,16 @@ def test_server_settings_refuse_origins_without_hosts() -> None:
         _ = ServerSettings(allowed_origins=("https://mem.example.com",))
 
 
+def test_server_settings_refuse_origins_with_an_empty_list_of_hosts() -> None:
+    """A list where a tuple is expected is empty by its length too."""
+    with pytest.raises(ValueError, match="DURE_ALLOWED_ORIGINS is set but DURE_ALLOWED_HOSTS is not"):
+        _ = untyped_server_settings(allowed_hosts=[], allowed_origins=("https://mem.example.com",))
+
+
+def test_server_settings_accept_an_empty_list_of_origins_without_hosts() -> None:
+    assert untyped_server_settings(allowed_hosts=(), allowed_origins=[]).allowed_origins == []
+
+
 def test_server_settings_list_every_problem_at_once() -> None:
     with pytest.raises(ValueError) as caught:
         _ = ServerSettings(max_request_body_bytes=0, request_time_limit_s=0.0)
@@ -714,9 +735,10 @@ def test_settings_refuse_a_timeout_that_is_not_a_finite_number_above_zero(
         make(timeout)
 
 
-def test_llm_settings_refuse_an_empty_model() -> None:
+@pytest.mark.parametrize("model", ["", None], ids=["empty", "none"])
+def test_llm_settings_refuse_an_empty_model(model: str | None) -> None:
     with pytest.raises(ValueError, match="model is empty"):
-        LlmSettings(UpstageEndpoint("test-key"), budget_usd=None, model="")
+        untyped_llm_settings(UpstageEndpoint("test-key"), budget_usd=None, model=model)
 
 
 @pytest.mark.parametrize(("limit", "warns"), [(4.0, True), (5.0, True), (5.5, False), (120.0, False)])
