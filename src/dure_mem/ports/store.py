@@ -206,10 +206,11 @@ class RevisionIndex(Protocol):
         self, revision_id: int, *, model: str, text_hmac: bytes, terms: Mapping[str, int]
     ) -> None:
         """Index an active revision the caller may see, in the confirming transaction: copy the cached vector of its
-        passage, under model, from embed_cache in the revision's own scope, and write terms to revision_terms. It
-        makes no network call. model is the configured passage model, as for EmbedCache. Raises
-        IndexInputMissingError when the cache has no such vector, and RevisionNotIndexableError, whose reason says
-        which, when the revision is missing or hidden, not active, or already indexed."""
+        passage, under model, from embed_cache in the revision's own scope, and write terms, the passage's
+        domain.terms.passage_terms, to revision_terms. It makes no network call. model is the configured passage
+        model, as for EmbedCache. Raises IndexInputMissingError when the cache has no such vector, and
+        RevisionNotIndexableError, whose reason says which, when the revision is missing or hidden, not active, or
+        already indexed."""
         ...
 
 

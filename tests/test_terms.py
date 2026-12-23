@@ -1,11 +1,11 @@
-"""index_terms and doc_len: the terms revision_terms stores and a search query is split into."""
+"""index_terms, passage_terms and doc_len: the terms a search query is split into and revision_terms stores."""
 
 import unicodedata
 from collections import Counter
 
 import pytest
 
-from dure_mem.domain.terms import doc_len, index_terms, passage_text
+from dure_mem.domain.terms import doc_len, index_terms, passage_terms, passage_text
 
 
 @pytest.mark.parametrize("text", ["", "   ", "\n\t ", "!?.,-_", "\u3000"])
@@ -24,48 +24,98 @@ def test_case_folding_goes_beyond_lowercase():
     assert index_terms("STRASSE Straße") == Counter({"strasse": 2})
 
 
-def test_hangul_runs_become_overlapping_two_syllable_pieces_and_their_first_syllable():
-    assert index_terms("배포는 금요일") == Counter({"배포": 1, "포는": 1, "배": 1, "금요": 1, "요일": 1, "금": 1})
+def test_hangul_runs_become_overlapping_two_syllable_pieces():
+    assert index_terms("배포는 금요일") == Counter({"배포": 1, "포는": 1, "금요": 1, "요일": 1})
+
+
+def test_a_passage_also_stores_the_first_syllable_of_each_hangul_run():
+    assert passage_terms("배포는 금요일") == index_terms("배포는 금요일") + Counter({"배": 1, "금": 1})
+
+
+def test_a_query_gets_no_first_syllable_so_it_does_not_meet_every_word_that_starts_like_it():
+    assert not set(index_terms("배포")) & set(passage_terms("배열을 바꾼다"))
 
 
 @pytest.mark.parametrize(
     ("passage", "query"),
-    [("집에 책상", "집"), ("API 키를 회전한다", "키"), ("값이 바뀐다", "값"), ("팀은 둘이다", "팀")],
-    ids=["jip", "ki", "gap", "tim"],
+    [
+        ("집에 책상", "집"),
+        ("API 키를 회전한다", "키"),
+        ("API키를 회전한다", "키"),
+        ("값이 바뀐다", "값"),
+        ("팀은 둘이다", "팀"),
+        ("A팀이 맡는다", "팀"),
+        ("3시에 2팀이 모인다", "팀"),
+    ],
+    ids=["jip", "ki-spaced", "ki-attached", "gap", "tim", "a-tim", "2-tim"],
 )
 def test_a_one_syllable_word_is_found_with_a_particle_after_it(passage: str, query: str):
-    assert set(index_terms(query)) <= set(index_terms(passage))
+    assert set(index_terms(query)) <= set(passage_terms(passage))
 
 
 def test_a_word_with_different_particles_shares_its_stem_piece():
-    shared = set(index_terms("검색을")) & set(index_terms("검색은"))
-    assert shared == {"검색", "검"}
+    assert set(index_terms("검색을")) & set(index_terms("검색은")) == {"검색"}
+    assert set(passage_terms("검색을")) & set(passage_terms("검색은")) == {"검색", "검"}
 
 
 def test_a_single_hangul_syllable_stays_whole():
     assert index_terms("이 값") == Counter({"이": 1, "값": 1})
+    assert passage_terms("이 값") == index_terms("이 값")
 
 
 def test_a_run_mixing_scripts_is_split_where_the_script_changes():
     assert index_terms("API계정 v2서버") == Counter({"api": 1, "계정": 1, "v2": 1, "서버": 1})
 
 
-def test_a_lone_syllable_right_after_a_latin_word_is_a_particle_and_not_a_term():
-    assert index_terms("API를 v2로") == Counter({"api": 1, "v2": 1})
+@pytest.mark.parametrize(
+    ("text", "terms"),
+    [
+        ("API를 v2로", {"api": 1, "v2": 1}),
+        ("API도 바꾼다", {"api": 1, "바꾼": 1, "꾼다": 1}),
+        ("A1이", {"a1": 1}),
+    ],
+    ids=["reul-ro", "do", "i"],
+)
+def test_a_particle_right_after_a_latin_word_or_a_number_is_not_a_term(text: str, terms: dict[str, int]):
+    assert index_terms(text) == Counter(terms)
 
 
 def test_a_lone_syllable_after_a_space_is_still_a_term():
     assert index_terms("API 키") == Counter({"api": 1, "키": 1})
+    assert index_terms("API 를") == Counter({"api": 1, "를": 1})
 
 
-def test_a_hangul_run_after_a_latin_word_does_not_add_its_first_syllable():
-    # "에서" right after "API" starts with a particle, not with a one-syllable word.
-    assert index_terms("API에서") == Counter({"api": 1, "에서": 1})
+@pytest.mark.parametrize(
+    ("text", "terms"),
+    [
+        ("A팀", {"a": 1, "팀": 1}),
+        ("3층", {"3": 1, "층": 1}),
+        ("2026년 12월", {"2026": 1, "년": 1, "12": 1, "월": 1}),
+        ("30도", {"30": 1, "도": 1}),
+        ("3만", {"3": 1, "만": 1}),
+    ],
+    ids=["a-tim", "3-cheung", "year-month", "30-do", "3-man"],
+)
+def test_a_word_right_after_a_latin_word_or_a_number_is_kept(text: str, terms: dict[str, int]):
+    assert index_terms(text) == Counter(terms)
+
+
+def test_a_counter_after_a_number_tells_the_two_apart():
+    assert index_terms("3월") != index_terms("3일")
+
+
+def test_a_hangul_run_that_starts_with_a_particle_after_a_latin_word_gives_no_first_syllable():
+    assert passage_terms("API에서") == Counter({"api": 1, "에서": 1})
+
+
+def test_a_hangul_run_that_starts_with_a_word_after_a_latin_word_gives_its_first_syllable():
+    assert passage_terms("API키를") == Counter({"api": 1, "키를": 1, "키": 1})
 
 
 def test_composed_and_decomposed_hangul_give_the_same_terms():
     text = "배포 일정"
     assert index_terms(unicodedata.normalize("NFD", text)) == index_terms(text)
+    assert passage_terms(unicodedata.normalize("NFD", text)) == passage_terms(text)
 
 
 def test_underscore_separates_terms():
