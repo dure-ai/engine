@@ -40,7 +40,14 @@ PACKAGE = "dure_mem"
 SRC = Path(__file__).resolve().parents[1] / "src" / PACKAGE
 
 ACCESS_PATH = frozenset(
-    {"infra/postgres/pool.py", "infra/postgres/session.py", "infra/postgres/uow.py", "infra/postgres/repos.py"}
+    {
+        "infra/postgres/pool.py",
+        "infra/postgres/session.py",
+        "infra/postgres/uow.py",
+        "infra/postgres/repos.py",
+        "infra/postgres/search_repo.py",
+        "infra/postgres/scope_sql.py",
+    }
 )
 DRIVERS = frozenset({"psycopg", "psycopg_pool", "psycopg2", "asyncpg", "sqlite3", "sqlalchemy"})
 SQL_CALLS = frozenset({"execute", "executemany"})

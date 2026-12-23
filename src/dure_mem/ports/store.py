@@ -17,10 +17,11 @@ from dure_mem.domain.models import (
     InternalCapability,
     KnowledgeRevision,
     ScopeRef,
+    ScopeType,
 )
 from dure_mem.errors import LlmFailureReason
 from dure_mem.ports.embedder import Vector
-from dure_mem.ports.llm import ExistingKnowledgeBrief
+from dure_mem.ports.llm import Condition, ExistingKnowledgeBrief
 
 # The raw_records.ingest_status values of a record that a new submission of the same text answers with, rather
 # than storing the text again. A discarded record is judged again when its text comes back, and a tombstoned one
@@ -47,6 +48,32 @@ class Neighbour:
     cosine_distance: float  # 0 for the same direction, up to 2 for the opposite one
 
 
+@dataclass(frozen=True)
+class KeywordHit:
+    revision_id: int
+    score: float  # BM25 over the rows the search covered; only comparable within one search
+
+
+# decision_records.decision_mode: who confirmed a revision, the engine or a person.
+DecisionMode = Literal["auto", "human"]
+
+
+@dataclass(frozen=True)
+class RecalledRevision:
+    """A revision as memory_recall answers with it. The scope travels with it, so the check before the answer leaves
+    can compare each item with the caller."""
+
+    revision_id: int
+    knowledge_id: int
+    scope: ScopeRef
+    claim_text: str
+    quote_text: str
+    conditions: tuple[Condition, ...]
+    source_record_ids: tuple[int, ...]
+    external_source_ids: tuple[str, ...]
+    decision_mode: DecisionMode  # of the decision that confirmed it
+
+
 class ReleaseReader(Protocol):
     async def current_id(self) -> int:
         """The caller's org release that the request pins. Read it once at the start of a request and pass it
@@ -61,6 +88,13 @@ class KnowledgeReader(Protocol):
 
     async def get(self, revision_id: int, release_id: int) -> KnowledgeRevision | None:
         """None both when the revision does not exist and when the caller may not see it."""
+        ...
+
+    async def recalled(self, revision_ids: Collection[int], release_id: int) -> list[RecalledRevision]:
+        """Those of revision_ids that are still active, live at release_id and visible to the caller, in no particular
+        order; an id that is not is left out. memory_recall builds its answer from this read only, and makes it last,
+        so a revision retracted, held or deleted after its search is not answered. Raises StoreError for a live
+        revision with no decision record: every revision is added by a confirm, which cannot commit without one."""
         ...
 
 
@@ -221,11 +255,26 @@ class RevisionIndex(Protocol):
 
 
 class RevisionSearch(Protocol):
-    """Search over the indexed revisions the caller may see."""
+    """Search over the indexed revisions the caller may see. scope_type narrows a search to the caller's own scope of
+    that type; it never names a scope, so it cannot widen one. Both searches apply the caller's scopes, scope_type and
+    the release before they rank or limit, so a row the caller may not see neither takes a place nor moves a score."""
 
-    async def nearest(self, emb: Vector, release_id: int, *, model: str, k: int) -> list[Neighbour]:
-        """The k active revisions live at release_id, visible to the caller and embedded by model, closest to emb
-        by cosine distance, closest first, and by revision_id on a tie. The search is exact.
+    async def by_terms(
+        self, terms: Collection[str], release_id: int, *, scope_type: ScopeType | None = None, limit: int
+    ) -> list[KeywordHit]:
+        """The limit revisions with the best BM25 score for terms, best first, by revision_id on a tie: active, live
+        at release_id, visible to the caller, indexed, and of scope_type when it is given. The document count, the
+        average length and each term's document frequency are counted over exactly those revisions, at the same
+        moment, so adding or removing a row outside them changes no score. Each distinct term counts once. No terms
+        give no hits."""
+        ...
+
+    async def nearest(
+        self, emb: Vector, release_id: int, *, model: str, k: int, scope_type: ScopeType | None = None
+    ) -> list[Neighbour]:
+        """The k active revisions live at release_id, visible to the caller, embedded by model and of scope_type when
+        it is given, closest to emb by cosine distance, closest first, and by revision_id on a tie. The search is
+        exact.
 
         Raises ValueError for a query vector the store cannot compare, a zero vector included: its distance to
         anything is undefined. The embedder never answers one (it fails the call instead), so a zero query here is

@@ -60,7 +60,8 @@ loopback address the MCP SDK accepts only loopback `Host` headers, to protect ag
   to be cut off and charged for no answer. That call is not charged, and each such refusal is logged; a call made
   earlier in the same request, such as the extraction before judging, keeps its charge.
   `memory_record` then answers `NOT_ENOUGH_TIME`, which the client may send again: the text is stored, and the same
-  call sent again takes its record over at once.
+  call sent again takes its record over at once. `memory_recall` answers `NOT_ENOUGH_TIME` too, before it has read
+  anything, when its query embedding is refused this way.
 - A slow token lookup is cancelled at the limit too. The 504 is sent once its database connection is rolled back,
   or closed, within 5 seconds, and given back to the pool.
 

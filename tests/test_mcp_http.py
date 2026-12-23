@@ -655,6 +655,22 @@ def test_each_error_code_says_whether_it_is_retryable(code: ErrorCode, retryable
 
 
 def test_the_retryable_table_covers_every_error_code() -> None:
-    assert set(get_args(ErrorCode)) == set(EXPECTED_RETRYABLE)
+    assert set(get_args(ErrorCode)) == set(EXPECTED_RETRYABLE) | {"EMBEDDING_UNAVAILABLE"}
+
+
+@pytest.mark.parametrize("retryable", [True, False])
+def test_embedding_unavailable_says_what_its_cause_allows(retryable: bool) -> None:
+    error = DureError("EMBEDDING_UNAVAILABLE", "m", retryable=retryable)
+    assert error.envelope()["retryable"] is retryable
+
+
+def test_embedding_unavailable_needs_to_be_told_whether_it_is_retryable() -> None:
+    with pytest.raises(ValueError, match="EMBEDDING_UNAVAILABLE"):
+        _ = DureError("EMBEDDING_UNAVAILABLE", "m")
+
+
+def test_a_code_with_a_fixed_answer_refuses_a_retryable_flag() -> None:
+    with pytest.raises(ValueError, match="NOT_ENOUGH_TIME"):
+        _ = DureError("NOT_ENOUGH_TIME", "m", retryable=False)
 
 
