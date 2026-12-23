@@ -3,9 +3,10 @@
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import get_args
 
 from dure_mem.domain.text_norm import JsonValue
+from dure_mem.ports.ledger import ChatPurpose
 from dure_mem.ports.llm import RationaleCode, Verdict
 
 VERDICTS: tuple[Verdict, ...] = get_args(Verdict)
@@ -67,7 +68,7 @@ class Prompt:
     """Everything that changes together when a prompt changes. Bump `id` whenever `system` or `schema` changes."""
 
     id: str
-    purpose: Literal["extract", "judge"]
+    purpose: ChatPurpose
     system: str
     schema: Mapping[str, JsonValue]
 

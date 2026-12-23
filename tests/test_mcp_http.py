@@ -1,7 +1,6 @@
 """The MCP Streamable HTTP route in the FastAPI host, behind the same bearer check as REST routes, and the tool
 entry checks."""
 
-import re
 import threading
 import time
 from collections.abc import Iterator, Mapping
@@ -47,8 +46,8 @@ from dure_mem.errors import (
 )
 from dure_mem.ports.audit import AuditPort, EntryRefusal, EntryRejection
 from tests.auth_world import NOW, AuditRow, MemoryAudit, World
-from tests.db import SQL_DIR
 from tests.mcp_http_client import INITIALIZE, post, rpc
+from tests.migration_sql import sql_check_values
 from tests.untyped import JsonObject, json_list, json_object
 
 WRITE_SCOPES: frozenset[Scope] = frozenset({"memory:write:personal", "memory:write:team", "memory:write:org"})
@@ -489,21 +488,12 @@ def test_a_slow_audit_write_does_not_hold_up_other_requests(world: World) -> Non
     assert [row.result for row in audit.rows] == ["rejected_scope"]
 
 
-def sql_check_values(column: str) -> set[str]:
-    """The values a CHECK (column IN (...)) on decision_audit_log allows, read from migration 001."""
-    sql = (SQL_DIR / "001_init_v0_1.sql").read_text(encoding="utf-8")
-    table = sql[sql.index("CREATE TABLE IF NOT EXISTS decision_audit_log") :]
-    match = re.search(rf"\b{column}\s+text NOT NULL CHECK \({column} IN \((.*?)\)\)", table, re.DOTALL)
-    assert match is not None, f"no CHECK on decision_audit_log.{column}"
-    return set(re.findall(r"'([^']+)'", match.group(1)))
-
-
 def test_the_tool_table_matches_the_audit_log_tool_check() -> None:
-    assert set(TOOL_RULES) == sql_check_values("tool")
+    assert set(TOOL_RULES) == sql_check_values("decision_audit_log", "tool")
 
 
 def test_every_entry_rejection_is_an_audit_log_result() -> None:
-    assert set(get_args(EntryRejection)) <= sql_check_values("result")
+    assert set(get_args(EntryRejection)) <= sql_check_values("decision_audit_log", "result")
 
 
 async def failing_audit(caller: CallerPrincipal, tool: str, refusal: EntryRefusal) -> None:

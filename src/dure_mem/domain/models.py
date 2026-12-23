@@ -11,7 +11,7 @@ from types import MappingProxyType
 from typing import Literal, get_args
 
 from dure_mem.domain.principals import ORG_ID, ORG_WIDE_OWNER, PRINCIPAL_ID, TEAM_ID, NameRule
-from dure_mem.domain.tokens import ALL_SCOPES, Role, Scope, TokenKind
+from dure_mem.domain.tokens import ALL_SCOPES, ROLES, TOKEN_KINDS, Role, Scope, TokenKind
 
 ScopeType = Literal["personal", "team", "org"]
 
@@ -35,6 +35,11 @@ def _id_problems(*checks: tuple[NameRule, object]) -> list[str]:
     return [problem for rule, value in checks if (problem := rule.problem(value)) is not None]
 
 
+def _literal_problems(*checks: tuple[str, object, tuple[object, ...]]) -> list[str]:
+    """One problem for each (field name, value, the values its Literal allows) whose value is not allowed."""
+    return [f"{name} {value!r} is not one of {allowed}" for name, value, allowed in checks if value not in allowed]
+
+
 def _raise_if_any(what: str, problems: list[str]) -> None:
     if problems:
         raise ValueError(f"invalid {what}: " + "; ".join(problems))
@@ -48,8 +53,10 @@ class ScopeRef:
 
     def __post_init__(self) -> None:
         problems = _id_problems((ORG_ID, self.org_id))
-        if self.scope_type not in get_args(ScopeType):
-            problems.append(f"scope_type {self.scope_type!r} is not one of {get_args(ScopeType)}")
+        unknown_type = _literal_problems(("scope_type", self.scope_type, get_args(ScopeType)))
+        # The owner's rule depends on the scope type, so the owner is checked only under a known one.
+        if unknown_type:
+            problems += unknown_type
         elif self.scope_type == "org":
             if self.owner_id != ORG_WIDE_OWNER:
                 problems.append(f"owner_id of an org scope must be {ORG_WIDE_OWNER!r}, got {self.owner_id!r}")
@@ -79,10 +86,7 @@ class CallerPrincipal:
 
     def __post_init__(self) -> None:
         problems = _id_problems((ORG_ID, self.org_id), (PRINCIPAL_ID, self.principal_id), (TEAM_ID, self.team_id))
-        if self.role not in get_args(Role):
-            problems.append(f"role {self.role!r} is not one of {get_args(Role)}")
-        if self.token_kind not in get_args(TokenKind):
-            problems.append(f"token_kind {self.token_kind!r} is not one of {get_args(TokenKind)}")
+        problems += _literal_problems(("role", self.role, ROLES), ("token_kind", self.token_kind, TOKEN_KINDS))
         # A frozen dataclass holding a set or a list would still be mutable through that field. Every name must be
         # a known scope, as the field's type says, so a blank or misspelt scope is refused too.
         frozen = isinstance(self.scopes, frozenset)  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -107,9 +111,7 @@ class InternalCapability:
     reason: str
 
     def __post_init__(self) -> None:
-        problems: list[str] = []
-        if self.kind not in get_args(InternalCapabilityKind):
-            problems.append(f"kind {self.kind!r} is not an internal capability kind")
+        problems = _literal_problems(("kind", self.kind, get_args(InternalCapabilityKind)))
         problems += _id_problems((ORG_ID, self.org_id))
         reason = self.reason
         if not isinstance(reason, str) or reason.strip() == "":  # pyright: ignore[reportUnnecessaryIsInstance]

@@ -757,6 +757,26 @@ async def test_judge_values_outside_the_contract_fail_instead_of_being_clamped(b
     assert len(r.rows) == 1  # the call was paid for, so it is still in the ledger
 
 
+async def test_a_judge_value_outside_the_contract_is_named_with_what_was_given():
+    llm, _ = client(Script(ok(judge(verdict="maybe"))))
+    with pytest.raises(LlmUnavailableError) as e:
+        await llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert str(e.value) == "invalid_response: judge: verdict='maybe'"
+
+
+async def test_a_judge_answer_lists_every_value_outside_the_contract():
+    bad = judge(
+        verdict="maybe", rationale_code="because", confidence=1.2, conditions_preserved="yes", target_revision_id="7"
+    )
+    llm, _ = client(Script(ok(bad)))
+    with pytest.raises(LlmUnavailableError) as e:
+        await llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert str(e.value) == (
+        "invalid_response: judge: verdict='maybe', rationale_code='because', confidence=1.2, "
+        "conditions_preserved='yes', target_revision_id='7'"
+    )
+
+
 async def test_model_output_quoted_in_an_error_is_cut():
     llm, _ = client(Script(ok(judge(verdict="x" * 500))))
     with pytest.raises(LlmUnavailableError) as e:
