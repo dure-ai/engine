@@ -1,5 +1,7 @@
 """The Blocker that slow doubles wait on, and the check that /healthz answers while one of them waits."""
 
+import time
+
 import anyio
 import pytest
 from fastapi import FastAPI
@@ -99,4 +101,22 @@ async def test_the_healthz_check_fails_for_another_status() -> None:
 async def test_the_healthz_check_fails_when_the_answer_takes_longer_than_allowed() -> None:
     async with serving(app_whose_healthz(200, takes_s=0.5)) as client:
         with pytest.raises(TimeoutError):
+            await assert_healthz_answers(client, within_s=0.05)
+
+
+def app_whose_healthz_blocks_the_loop(for_s: float) -> FastAPI:
+    app = FastAPI()
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, str]:
+        # On purpose: nothing else runs on the loop meanwhile, the time limit's cancel included.
+        time.sleep(for_s)  # noqa: ASYNC251
+        return {}
+
+    return app
+
+
+async def test_the_healthz_check_fails_when_the_event_loop_is_blocked_longer_than_allowed() -> None:
+    async with serving(app_whose_healthz_blocks_the_loop(0.3)) as client:
+        with pytest.raises(AssertionError, match="took"):
             await assert_healthz_answers(client, within_s=0.05)

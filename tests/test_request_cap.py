@@ -294,10 +294,10 @@ class Clock:
 async def test_refusals_are_logged_at_most_once_per_interval_with_their_count(caplog: pytest.LogCaptureFixture) -> None:
     """Under a flood each refusal would write the same line on the loop; one line per interval says how many."""
     caplog.set_level(logging.WARNING, logger="dure_mem.http")
-    release = anyio.Event()
+    blocker = Blocker()
 
     async def held(scope: Scope, receive: Receive, send: Send) -> None:
-        await release.wait()
+        await blocker.hold()
 
     clock = Clock()
     cap = RequestCapMiddleware(held, limit=1, public_paths=frozenset(), clock=clock)
@@ -318,7 +318,7 @@ async def test_refusals_are_logged_at_most_once_per_interval_with_their_count(ca
             await cap(request(path), receive, send)
         clock.now = REFUSAL_LOG_INTERVAL_S
         await cap(request("/d"), receive, send)
-        release.set()
+        blocker.release()
     assert [r.getMessage() for r in caplog.records if r.name == "dure_mem.http"] == [
         "request cap reached: limit=1 refused=1 path='/a'",
         "request cap reached: limit=1 refused=3 path='/d'",

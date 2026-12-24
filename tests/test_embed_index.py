@@ -101,8 +101,8 @@ async def test_embed_cache_holds_no_text(fresh_db: DbUnderTest) -> None:
 )
 async def test_a_vector_and_its_model_are_set_together(seeded: Seeded, update: LiteralString) -> None:
     revision = seeded.revisions[BOB]
-    with psycopg.connect(seeded.db.migrator_url) as conn, pytest.raises(psycopg.errors.CheckViolation):
-        _ = conn.execute(update, (revision,))
+    with pytest.raises(psycopg.errors.CheckViolation):
+        seeded.db.execute(update, revision)
 
 
 # embed_cache

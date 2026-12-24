@@ -4,6 +4,8 @@ check that the server still answers while it waits.
 Both sides run on one event loop. A double the code under test calls from another thread cannot use these.
 """
 
+import time
+
 import anyio
 from httpx2 import AsyncClient
 
@@ -44,6 +46,11 @@ class Blocker:
 
 async def assert_healthz_answers(client: AsyncClient, *, within_s: float = HEALTHZ_WITHIN_S) -> None:
     """/healthz answers 200 within within_s, so the request a test is holding does not hold up the others."""
+    started = time.monotonic()
     with anyio.fail_after(within_s):
         response = await client.get("/healthz")
+    # fail_after raises only when its cancel is delivered. An answer that arrives as soon as a blocked event loop is
+    # free again is never cancelled, so the time it took is checked too.
+    took_s = time.monotonic() - started
+    assert took_s < within_s, f"/healthz took {took_s:.2f} s, over the {within_s} s allowed"
     assert response.status_code == 200
