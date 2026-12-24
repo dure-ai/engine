@@ -1,96 +1,166 @@
-"""DbUrl parses a connection string once and shows it without the password. The settings objects hold one,
+"""DbUrl parses a connection string once and shows it without the password. The two database settings hold one,
 and refuse an empty URL, however it was given, and one libpq may read differently from how it is written.
-LlmSettings refuses an empty or unsendable key and a budget that is not a finite non-negative number, and hides
-the key. EmbedSettings reads the same key and refuses a batch size the provider would not take. ServerSettings reads
-the deployment host, origin and request limits, keeps the loopback bind and refuses a value that could never match
-or would turn a limit off."""
+UpstageEndpoint refuses an empty or unsendable key and a URL the key must not go to, and hides the key. LlmSettings
+and EmbedSettings hold one, read from the same variable, and refuse a timeout or a budget that is not a finite
+number. ServerSettings reads the deployment host, origin and request limits, keeps the loopback bind and refuses a
+value that could never match or would turn a limit off. Each settings object names every problem in one error."""
 
 import math
+import traceback
 from collections.abc import Callable
+from dataclasses import dataclass
+from typing import cast
 
 import pytest
 from psycopg import conninfo
 
 from dure_mem.config import (
-    EMBED_PASSAGE_MODEL,
-    EMBED_QUERY_MODEL,
     DbSettings,
     DbUrl,
     EmbedSettings,
     LlmSettings,
     OperatorSettings,
     ServerSettings,
-    llm_api_key_problem,
+    UpstageEndpoint,
 )
+
+# The settings called the way untyped input reaches them, so a test can pass a value of the wrong type.
+untyped_endpoint = cast(Callable[..., UpstageEndpoint], UpstageEndpoint)
+untyped_llm_settings = cast(Callable[..., LlmSettings], LlmSettings)
+untyped_server_settings = cast(Callable[..., ServerSettings], ServerSettings)
 
 CLEAN = "postgresql://dure_migrator:s3cret-9q8w@db.internal:5432/dure"
 SPLIT = "postgresql://app:pa@ss@db.internal:5432/dure"
 
 
-def test_settings_refuse_an_empty_url() -> None:
-    with pytest.raises(ValueError, match=r"^DURE_DB_URL is not set$"):
-        DbSettings(app=DbUrl(""))
-
-
-@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
-def test_from_env_refuses_a_missing_url(monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
-    if value is None:
-        monkeypatch.delenv("DURE_DB_URL", raising=False)
-    else:
-        monkeypatch.setenv("DURE_DB_URL", value)
-    with pytest.raises(ValueError, match=r"^DURE_DB_URL is not set$"):
-        DbSettings.from_env()
-
-
-def test_operator_settings_refuse_an_empty_url() -> None:
-    with pytest.raises(ValueError, match=r"^DURE_MIGRATOR_DB_URL is not set$"):
-        OperatorSettings(migrator=DbUrl(""))
-
-
-@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
-def test_operator_from_env_refuses_a_missing_url(monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
-    if value is None:
-        monkeypatch.delenv("DURE_MIGRATOR_DB_URL", raising=False)
-    else:
-        monkeypatch.setenv("DURE_MIGRATOR_DB_URL", value)
-    with pytest.raises(ValueError, match=r"^DURE_MIGRATOR_DB_URL is not set$"):
-        OperatorSettings.from_env()
-
-
-def test_settings_refuse_a_url_split_inside_the_password() -> None:
-    with pytest.raises(ValueError) as caught:
-        DbSettings(app=DbUrl(SPLIT))
-
-    assert str(caught.value) == f"DURE_DB_URL is not a usable database url: {AMBIGUOUS}"
-
-
-def test_operator_settings_refuse_a_url_split_inside_the_password(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURE_MIGRATOR_DB_URL", SPLIT)
-
-    with pytest.raises(ValueError) as caught:
-        OperatorSettings.from_env()
-
-    assert str(caught.value) == f"DURE_MIGRATOR_DB_URL is not a usable database url: {AMBIGUOUS}"
-
-
-def test_settings_refuse_an_unparseable_url() -> None:
-    with pytest.raises(ValueError) as caught:
-        DbSettings(app=DbUrl("postgresql://app:s3cret@[bad"))
-
-    assert str(caught.value) == "DURE_DB_URL is not a usable database url: <unparseable database url>"
-
-
-def test_operator_settings_repr_hides_the_password() -> None:
-    settings = OperatorSettings(migrator=DbUrl(CLEAN))
-
-    assert repr(settings) == "OperatorSettings(migrator=DbUrl('dure_migrator@db.internal:5432/dure'))"
-
-
-def test_operator_settings_give_connect_the_whole_url() -> None:
-    assert OperatorSettings(migrator=DbUrl(CLEAN)).migrator_url == CLEAN
-
-
 AMBIGUOUS = "<ambiguous database url: percent-encode @, / and ? anywhere in the url>"
+SECRET = "s3cret-Pa55word-xyz"
+
+
+def _db_settings(url: DbUrl) -> DbSettings:
+    return DbSettings(app=url)
+
+
+def _operator_settings(url: DbUrl) -> OperatorSettings:
+    return OperatorSettings(migrator=url)
+
+
+@dataclass(frozen=True)
+class UrlSettings:
+    """One of the two database settings: its variable, its two ways of being built, and its repr for CLEAN."""
+
+    env: str
+    build: Callable[[DbUrl], object]
+    from_env: Callable[[], object]
+    clean_repr: str
+
+
+# The two database settings follow the same rules, each for its own variable.
+EACH_DATABASE_SETTINGS = pytest.mark.parametrize(
+    "kind",
+    [
+        UrlSettings(
+            "DURE_DB_URL",
+            _db_settings,
+            DbSettings.from_env,
+            "DbSettings(app=DbUrl('dure_migrator@db.internal:5432/dure'))",
+        ),
+        UrlSettings(
+            "DURE_MIGRATOR_DB_URL",
+            _operator_settings,
+            OperatorSettings.from_env,
+            "OperatorSettings(migrator=DbUrl('dure_migrator@db.internal:5432/dure'))",
+        ),
+    ],
+    ids=["db", "operator"],
+)
+
+
+@EACH_DATABASE_SETTINGS
+def test_database_settings_refuse_an_empty_url(kind: UrlSettings) -> None:
+    with pytest.raises(ValueError) as caught:
+        kind.build(DbUrl(""))
+
+    assert str(caught.value) == f"{kind.env} is not set"
+
+
+@EACH_DATABASE_SETTINGS
+@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+def test_database_settings_from_env_refuse_a_missing_url(
+    monkeypatch: pytest.MonkeyPatch, kind: UrlSettings, value: str | None
+) -> None:
+    if value is None:
+        monkeypatch.delenv(kind.env, raising=False)
+    else:
+        monkeypatch.setenv(kind.env, value)
+
+    with pytest.raises(ValueError) as caught:
+        kind.from_env()
+
+    assert str(caught.value) == f"{kind.env} is not set"
+
+
+@EACH_DATABASE_SETTINGS
+def test_database_settings_refuse_a_url_split_inside_the_password(kind: UrlSettings) -> None:
+    with pytest.raises(ValueError) as caught:
+        kind.build(DbUrl(SPLIT))
+
+    assert str(caught.value) == f"{kind.env} is not a usable database url: {AMBIGUOUS}"
+
+
+@EACH_DATABASE_SETTINGS
+def test_database_settings_from_env_refuse_a_url_split_inside_the_password(
+    monkeypatch: pytest.MonkeyPatch, kind: UrlSettings
+) -> None:
+    monkeypatch.setenv(kind.env, SPLIT)
+
+    with pytest.raises(ValueError) as caught:
+        kind.from_env()
+
+    assert str(caught.value) == f"{kind.env} is not a usable database url: {AMBIGUOUS}"
+
+
+@EACH_DATABASE_SETTINGS
+def test_database_settings_refuse_an_unparseable_url(kind: UrlSettings) -> None:
+    with pytest.raises(ValueError) as caught:
+        kind.build(DbUrl("postgresql://app:s3cret@[bad"))
+
+    assert str(caught.value) == f"{kind.env} is not a usable database url: <unparseable database url>"
+
+
+@EACH_DATABASE_SETTINGS
+def test_database_settings_refuse_a_password_that_is_not_utf8_without_echoing_it(kind: UrlSettings) -> None:
+    # The driver fails to decode %FF with a UnicodeDecodeError whose .object holds the password bytes; DbUrl
+    # must turn that into its placeholder, in the settings error and in its own repr.
+    url = DbUrl(f"postgresql://dure_app:%FF{SECRET}@127.0.0.1:5432/dure")
+
+    with pytest.raises(ValueError) as caught:
+        kind.build(url)
+
+    assert str(caught.value) == f"{kind.env} is not a usable database url: <unparseable database url>"
+    assert SECRET not in "".join(traceback.format_exception(caught.value))
+    assert repr(url) == "DbUrl('<unparseable database url>')"
+
+
+@EACH_DATABASE_SETTINGS
+def test_database_settings_read_from_env_hide_the_password_in_their_repr(
+    monkeypatch: pytest.MonkeyPatch, kind: UrlSettings
+) -> None:
+    monkeypatch.setenv(kind.env, CLEAN)
+
+    assert repr(kind.from_env()) == kind.clean_repr
+
+
+def test_database_settings_give_the_serving_process_the_whole_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DURE_DB_URL", CLEAN)
+
+    assert DbSettings.from_env().app.text == CLEAN
+
+
+def test_operator_settings_give_connect_the_whole_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DURE_MIGRATOR_DB_URL", CLEAN)
+
+    assert OperatorSettings.from_env().migrator_url == CLEAN
 
 
 @pytest.mark.parametrize(
@@ -258,40 +328,66 @@ def test_llm_from_env_names_a_missing_key(llm_env: pytest.MonkeyPatch, value: st
 
 
 @pytest.mark.parametrize("key", ["abc def", "abc\tdef", "ключ", "abc\x00"], ids=["space", "tab", "non-ascii", "control"])
-def test_llm_settings_refuse_a_key_that_cannot_be_sent_and_name_the_variable(key: str) -> None:
+def test_an_endpoint_refuses_a_key_that_cannot_be_sent_and_names_the_variable(key: str) -> None:
     with pytest.raises(ValueError, match="UPSTAGE_API_KEY"):
-        LlmSettings(api_key=key, budget_usd=None)
+        UpstageEndpoint(key)
 
 
 @pytest.mark.parametrize("key", ["", "test-key\n", "test-key\r\n", "test key", "test\tkey", "test-kéy"])
-def test_llm_settings_refuse_a_key_that_cannot_go_in_a_header_without_showing_it(key: str) -> None:
+def test_an_endpoint_refuses_a_key_that_cannot_go_in_a_header_without_showing_it(key: str) -> None:
     with pytest.raises(ValueError) as e:
-        LlmSettings(api_key=key, budget_usd=None)
+        UpstageEndpoint(key)
     assert "test" not in str(e.value)
 
 
-def test_llm_api_key_problem_accepts_a_printable_ascii_key() -> None:
-    assert llm_api_key_problem("up_abc-123.XYZ") is None
+def test_an_endpoint_refuses_a_key_of_none_as_an_empty_one() -> None:
+    with pytest.raises(ValueError, match="the API key is empty: check UPSTAGE_API_KEY"):
+        untyped_endpoint(None)
 
 
-def test_llm_from_env_strips_a_trailing_newline_from_the_key(llm_env: pytest.MonkeyPatch) -> None:
+def test_an_endpoint_accepts_a_printable_ascii_key_and_defaults_to_the_upstage_api() -> None:
+    endpoint = UpstageEndpoint("up_abc-123.XYZ")
+    assert (endpoint.api_key, endpoint.base_url) == ("up_abc-123.XYZ", "https://api.upstage.ai/v1")
+
+
+def test_an_endpoint_repr_hides_the_key() -> None:
+    assert repr(UpstageEndpoint("s3cret-key")) == "UpstageEndpoint(base_url='https://api.upstage.ai/v1')"
+
+
+def test_an_endpoint_names_a_bad_key_and_a_bad_url_in_one_error() -> None:
+    with pytest.raises(ValueError) as caught:
+        UpstageEndpoint("has space", base_url="http://other.example/v1")
+    assert "UPSTAGE_API_KEY" in str(caught.value)
+    assert "base_url must be an https URL" in str(caught.value)
+
+
+@pytest.mark.parametrize("from_env", [LlmSettings.from_env, EmbedSettings.from_env], ids=["llm", "embed"])
+def test_from_env_strips_a_trailing_newline_from_the_key(
+    llm_env: pytest.MonkeyPatch, from_env: Callable[[], LlmSettings | EmbedSettings]
+) -> None:
     llm_env.setenv("UPSTAGE_API_KEY", "test-key\n")
-    assert LlmSettings.from_env().api_key == "test-key"
+    assert from_env().endpoint.api_key == "test-key"
 
 
-@pytest.mark.parametrize("budget", [float("nan"), float("inf"), -1.0])
+@pytest.mark.parametrize(
+    "budget", [float("nan"), float("inf"), -1.0, True, 10**400], ids=["nan", "inf", "negative", "bool", "past-float"]
+)
 def test_llm_settings_built_in_code_follow_the_same_budget_rule(budget: float) -> None:
-    with pytest.raises(ValueError, match="DURE_LLM_BUDGET_USD"):
-        LlmSettings(api_key="test-key", budget_usd=budget)
+    with pytest.raises(ValueError, match="DURE_LLM_BUDGET_USD must be a finite number >= 0"):
+        LlmSettings(UpstageEndpoint("test-key"), budget_usd=budget)
+
+
+def test_llm_settings_accept_a_budget_of_zero() -> None:
+    assert LlmSettings(UpstageEndpoint("test-key"), budget_usd=0.0).budget_usd == 0.0
 
 
 def test_llm_settings_repr_hides_the_key() -> None:
-    assert "s3cret-key" not in repr(LlmSettings(api_key="s3cret-key", budget_usd=1.0))
+    assert "s3cret-key" not in repr(LlmSettings(UpstageEndpoint("s3cret-key"), budget_usd=1.0))
 
 
 def test_llm_settings_default_to_solar_mini_and_its_limits() -> None:
-    settings = LlmSettings(api_key="test-key", budget_usd=None)
-    assert (settings.model, settings.base_url, settings.max_tokens, settings.timeout) == (
+    settings = LlmSettings(UpstageEndpoint("test-key"), budget_usd=None)
+    assert (settings.model, settings.endpoint.base_url, settings.max_tokens, settings.timeout) == (
         "solar-mini-4-5",
         "https://api.upstage.ai/v1",
         2048,
@@ -300,17 +396,25 @@ def test_llm_settings_default_to_solar_mini_and_its_limits() -> None:
     assert (settings.max_concurrent_per_org, settings.max_concurrent_per_key) == (4, 8)
 
 
+def test_llm_settings_name_every_problem_in_one_error() -> None:
+    with pytest.raises(ValueError) as caught:
+        LlmSettings(UpstageEndpoint("test-key"), budget_usd=-1.0, model="", max_concurrent_per_org=0)
+    assert "model is empty" in str(caught.value)
+    assert "DURE_LLM_BUDGET_USD" in str(caught.value)
+    assert "max_concurrent_per_org" in str(caught.value)
+
+
 @pytest.mark.parametrize("limit", [0, -1])
 def test_llm_settings_refuse_an_org_concurrency_limit_below_one(limit: int) -> None:
     """A limit of 0 would make every call wait forever for a slot."""
     with pytest.raises(ValueError, match="max_concurrent_per_org"):
-        _ = LlmSettings(api_key="test-key", budget_usd=None, max_concurrent_per_org=limit)
+        _ = LlmSettings(UpstageEndpoint("test-key"), budget_usd=None, max_concurrent_per_org=limit)
 
 
 @pytest.mark.parametrize("limit", [0, -1])
 def test_llm_settings_refuse_a_key_concurrency_limit_below_one(limit: int) -> None:
     with pytest.raises(ValueError, match="max_concurrent_per_key"):
-        _ = LlmSettings(api_key="test-key", budget_usd=None, max_concurrent_per_key=limit)
+        _ = LlmSettings(UpstageEndpoint("test-key"), budget_usd=None, max_concurrent_per_key=limit)
 
 
 SERVER_ENV = (
@@ -430,9 +534,13 @@ def test_server_settings_refuse_a_body_size_below_one_byte(size: int) -> None:
         _ = ServerSettings(max_request_body_bytes=size)
 
 
-@pytest.mark.parametrize("limit", [0.0, -1.0, float("nan"), float("inf")])
+@pytest.mark.parametrize(
+    "limit",
+    [0.0, -1.0, float("nan"), float("inf"), True, 10**400],
+    ids=["zero", "negative", "nan", "inf", "bool", "past-float"],
+)
 def test_server_settings_refuse_a_time_limit_that_is_not_finite_and_above_zero(limit: float) -> None:
-    with pytest.raises(ValueError, match="DURE_REQUEST_TIME_LIMIT_S"):
+    with pytest.raises(ValueError, match="DURE_REQUEST_TIME_LIMIT_S must be a finite number > 0"):
         _ = ServerSettings(request_time_limit_s=limit)
 
 
@@ -494,6 +602,16 @@ def test_server_settings_refuse_origins_without_hosts() -> None:
         _ = ServerSettings(allowed_origins=("https://mem.example.com",))
 
 
+def test_server_settings_refuse_origins_with_an_empty_list_of_hosts() -> None:
+    """A list where a tuple is expected is empty by its length too."""
+    with pytest.raises(ValueError, match="DURE_ALLOWED_ORIGINS is set but DURE_ALLOWED_HOSTS is not"):
+        _ = untyped_server_settings(allowed_hosts=[], allowed_origins=("https://mem.example.com",))
+
+
+def test_server_settings_accept_an_empty_list_of_origins_without_hosts() -> None:
+    assert untyped_server_settings(allowed_hosts=(), allowed_origins=[]).allowed_origins == []
+
+
 def test_server_settings_list_every_problem_at_once() -> None:
     with pytest.raises(ValueError) as caught:
         _ = ServerSettings(max_request_body_bytes=0, request_time_limit_s=0.0)
@@ -501,42 +619,42 @@ def test_server_settings_list_every_problem_at_once() -> None:
     assert "DURE_REQUEST_TIME_LIMIT_S" in str(caught.value)
 
 
-def test_embed_from_env_reads_the_llm_key_and_defaults_to_solar_embedding_2(llm_env: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("host", ["", "LOCALHOST"], ids=["empty", "loopback-spelling"])
+def test_server_settings_name_a_bad_host_together_with_the_other_problems(host: str) -> None:
+    with pytest.raises(ValueError) as caught:
+        _ = ServerSettings(host=host, port=0)
+    assert "ServerSettings.host" in str(caught.value)
+    assert "DURE_PORT" in str(caught.value)
+
+
+def test_embed_from_env_reads_the_llm_key_and_defaults_to_30_seconds(llm_env: pytest.MonkeyPatch) -> None:
     settings = EmbedSettings.from_env()
-    assert settings.api_key == "test-key"
-    assert (EMBED_PASSAGE_MODEL, EMBED_QUERY_MODEL) == ("solar-embedding-2-passage", "solar-embedding-2-query")
-    assert settings.batch_size == 100
+    assert settings.endpoint.api_key == "test-key"
+    assert settings.timeout == 30.0
+
+
+@pytest.mark.parametrize("value", [None, "", "\n"], ids=["unset", "empty", "newline"])
+def test_embed_from_env_names_a_missing_key(llm_env: pytest.MonkeyPatch, value: str | None) -> None:
+    if value is None:
+        llm_env.delenv("UPSTAGE_API_KEY")
+    else:
+        llm_env.setenv("UPSTAGE_API_KEY", value)
+    with pytest.raises(ValueError, match="UPSTAGE_API_KEY"):
+        EmbedSettings.from_env()
 
 
 def test_embed_settings_hide_the_key() -> None:
-    assert "test-key" not in repr(EmbedSettings(api_key="test-key"))
+    assert "test-key" not in repr(EmbedSettings(UpstageEndpoint("test-key")))
 
 
-@pytest.mark.parametrize("key", ["", "has space"])
-def test_embed_settings_refuse_a_key_that_cannot_be_sent_and_name_the_variable(key: str) -> None:
-    with pytest.raises(ValueError, match="UPSTAGE_API_KEY"):
-        EmbedSettings(api_key=key)
+def llm_settings(timeout: float) -> LlmSettings:
+    return LlmSettings(UpstageEndpoint("test-key"), budget_usd=None, timeout=timeout)
 
 
-@pytest.mark.parametrize("size", [0, 101])
-def test_embed_settings_refuse_a_batch_size_outside_what_the_provider_takes(size: int) -> None:
-    with pytest.raises(ValueError, match=f"batch_size must be within 1..100, got {size}"):
-        EmbedSettings(api_key="test-key", batch_size=size)
+def embed_settings(timeout: float) -> EmbedSettings:
+    return EmbedSettings(UpstageEndpoint("test-key"), timeout=timeout)
 
 
-def llm_settings(*, base_url: str = "https://api.upstage.ai/v1", timeout: float = 60.0) -> LlmSettings:
-    return LlmSettings(api_key="test-key", budget_usd=None, base_url=base_url, timeout=timeout)
-
-
-def embed_settings(*, base_url: str = "https://api.upstage.ai/v1", timeout: float = 30.0) -> EmbedSettings:
-    return EmbedSettings(api_key="test-key", base_url=base_url, timeout=timeout)
-
-
-type MakeSettings = Callable[..., LlmSettings | EmbedSettings]
-ENDPOINT_SETTINGS = [pytest.param(llm_settings, id="llm"), pytest.param(embed_settings, id="embed")]
-
-
-@pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
 @pytest.mark.parametrize(
     "base_url",
     [
@@ -548,12 +666,11 @@ ENDPOINT_SETTINGS = [pytest.param(llm_settings, id="llm"), pytest.param(embed_se
         "https:///v1",
     ],
 )
-def test_settings_refuse_an_endpoint_the_key_must_not_go_to(make: MakeSettings, base_url: str) -> None:
+def test_an_endpoint_refuses_a_url_the_key_must_not_go_to(base_url: str) -> None:
     with pytest.raises(ValueError, match="base_url must be an https URL"):
-        make(base_url=base_url)
+        UpstageEndpoint("test-key", base_url=base_url)
 
 
-@pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
 @pytest.mark.parametrize(
     "base_url",
     [
@@ -566,33 +683,40 @@ def test_settings_refuse_an_endpoint_the_key_must_not_go_to(make: MakeSettings, 
         "http://127.0.0.2/v1",
     ],
 )
-def test_settings_take_https_or_plain_http_to_a_loopback_host(make: MakeSettings, base_url: str) -> None:
-    make(base_url=base_url)
+def test_an_endpoint_takes_https_or_plain_http_to_a_loopback_host(base_url: str) -> None:
+    assert UpstageEndpoint("test-key", base_url=base_url).base_url == base_url
 
 
-@pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
 @pytest.mark.parametrize(
     "base_url",
     [" https://api.upstage.ai/v1", "https://api.upstage.ai/v1\n", "https://api.upstage.ai/v1\t"],
     ids=["leading-space", "trailing-newline", "trailing-tab"],
 )
-def test_settings_refuse_a_base_url_with_whitespace_around_it(make: MakeSettings, base_url: str) -> None:
+def test_an_endpoint_refuses_a_base_url_with_whitespace_around_it(base_url: str) -> None:
     with pytest.raises(ValueError, match="whitespace around it"):
-        make(base_url=base_url)
+        UpstageEndpoint("test-key", base_url=base_url)
 
 
-@pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
 @pytest.mark.parametrize(
     "base_url",
     ["https://api.upstage.ai/\x00v1", "https://api\u200b.upstage.ai/v1", "https://api.upstage.ai/v1\u200b"],
     ids=["control-inside", "zero-width-in-host", "zero-width-at-end"],
 )
-def test_settings_refuse_a_base_url_with_a_character_that_is_not_printable(make: MakeSettings, base_url: str) -> None:
+def test_an_endpoint_refuses_a_base_url_with_a_character_that_is_not_printable(base_url: str) -> None:
     with pytest.raises(ValueError, match="not printable"):
-        make(base_url=base_url)
+        UpstageEndpoint("test-key", base_url=base_url)
 
 
-@pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
+@pytest.mark.parametrize("base_url", ["https://[::1", "https://[zz]/v1"], ids=["unclosed-bracket", "not-an-address"])
+def test_an_endpoint_names_a_url_that_cannot_be_read_together_with_a_bad_key(base_url: str) -> None:
+    with pytest.raises(ValueError) as caught:
+        UpstageEndpoint("", base_url=base_url)
+    assert str(caught.value) == (
+        "invalid Upstage endpoint: the API key is empty: check UPSTAGE_API_KEY; "
+        f"base_url cannot be read as a URL, got {base_url!r}"
+    )
+
+
 @pytest.mark.parametrize(
     ("base_url", "problem"),
     [
@@ -603,25 +727,28 @@ def test_settings_refuse_a_base_url_with_a_character_that_is_not_printable(make:
     ],
     ids=["letters", "too-large", "ipv6-too-large", "ipv6-letters"],
 )
-def test_settings_name_what_is_wrong_with_a_bad_port(make: MakeSettings, base_url: str, problem: str) -> None:
+def test_an_endpoint_names_what_is_wrong_with_a_bad_port(base_url: str, problem: str) -> None:
     with pytest.raises(ValueError, match=problem):
-        make(base_url=base_url)
+        UpstageEndpoint("test-key", base_url=base_url)
 
 
-@pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
+@pytest.mark.parametrize("make", [llm_settings, embed_settings], ids=["llm", "embed"])
 @pytest.mark.parametrize(
     "timeout",
     [0.0, -1.0, math.nan, math.inf, True, 10**400],
     ids=["zero", "negative", "nan", "inf", "bool", "past-float"],
 )
-def test_settings_refuse_a_timeout_that_is_not_a_finite_number_above_zero(make: MakeSettings, timeout: float) -> None:
-    with pytest.raises(ValueError, match="timeout must be a finite number"):
-        make(timeout=timeout)
+def test_settings_refuse_a_timeout_that_is_not_a_finite_number_above_zero(
+    make: Callable[[float], object], timeout: float
+) -> None:
+    with pytest.raises(ValueError, match="timeout must be a finite number > 0"):
+        make(timeout)
 
 
-def test_llm_settings_refuse_an_empty_model() -> None:
+@pytest.mark.parametrize("model", ["", None], ids=["empty", "none"])
+def test_llm_settings_refuse_an_empty_model(model: str | None) -> None:
     with pytest.raises(ValueError, match="model is empty"):
-        LlmSettings(api_key="test-key", budget_usd=None, model="")
+        untyped_llm_settings(UpstageEndpoint("test-key"), budget_usd=None, model=model)
 
 
 @pytest.mark.parametrize(("limit", "warns"), [(4.0, True), (5.0, True), (5.5, False), (120.0, False)])
@@ -641,7 +768,7 @@ def test_a_request_time_limit_that_leaves_a_chat_call_no_time_is_warned_about(li
 def test_the_model_clients_connection_limit_follows_the_key_limit_unless_set(
     per_key: int, max_connections: int | None, expected: int
 ) -> None:
-    settings = LlmSettings("k", budget_usd=None, max_concurrent_per_key=per_key, max_connections=max_connections)
+    settings = LlmSettings(UpstageEndpoint("k"), budget_usd=None, max_concurrent_per_key=per_key, max_connections=max_connections)
     assert settings.connection_limit == expected
 
 
@@ -649,4 +776,4 @@ def test_the_model_clients_connection_limit_follows_the_key_limit_unless_set(
 def test_a_connection_limit_below_the_key_limit_is_refused(max_connections: int) -> None:
     """The calls over it would wait inside the client for a connection, and the per-key limit would not take effect."""
     with pytest.raises(ValueError, match=r"max_connections \(\d+\) is below max_concurrent_per_key \(8\)"):
-        LlmSettings("k", budget_usd=None, max_concurrent_per_key=8, max_connections=max_connections)
+        LlmSettings(UpstageEndpoint("k"), budget_usd=None, max_concurrent_per_key=8, max_connections=max_connections)

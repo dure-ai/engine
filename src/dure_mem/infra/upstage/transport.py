@@ -63,7 +63,7 @@ class HttpTransport:
       another host.
     - https goes through the proxy that HTTPS_PROXY or ALL_PROXY names, unless NO_PROXY names the host, as urllib did;
       a team server may reach the API only through a proxy. The environment is read when the client is built.
-    - Plain http only ever goes to a loopback test server (config.check_endpoint), and through a proxy the key would
+    - Plain http only ever goes to a loopback test server (config.UpstageEndpoint), and through a proxy the key would
       reach the proxy unencrypted, so it goes direct whatever HTTP_PROXY says.
     - Certificates are checked against the system's trust store, or SSL_CERT_FILE / SSL_CERT_DIR when set.
     - It holds at most max_connections connections, open and kept alive. httpx2's own default, 100 open and 20 kept

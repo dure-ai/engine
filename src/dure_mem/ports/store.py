@@ -178,7 +178,7 @@ class EmbedCache(Protocol):
     """Passage vectors found by the HMAC of the passage text, so the cache never holds the text. A row belongs to one
     scope and one model: the same text in another scope, or under another model, is another row.
 
-    model is always the configured passage model (config.EMBED_PASSAGE_MODEL), not the model id a call answered with
+    model is always the embedder's passage model (EmbedderPort.passage_model), not the model id a call answered with
     (EmbedCallMeta.model): search and the startup check filter on the configured one, so a vector cached under
     another id would never be found.
 

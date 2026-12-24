@@ -14,12 +14,12 @@ import anyio
 import httpx2
 import pytest
 
-from dure_mem.config import EMBED_MAX_REQUEST_TOKENS, EMBED_MIN_SECONDS_LEFT, EmbedSettings, LlmSettings
+from dure_mem.config import EMBED_MIN_SECONDS_LEFT, EmbedSettings, LlmSettings, UpstageEndpoint
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import SurrogateError, embed_text_hmac
 from dure_mem.errors import LlmUnavailableError, NoTimeForCallError
 from dure_mem.infra.hash_embedder import HashEmbedder, hash_vector
-from dure_mem.infra.upstage.embedder import SolarEmbedder
+from dure_mem.infra.upstage.embedder import EMBED_MAX_REQUEST_TOKENS, SolarEmbedder
 from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.pricing import EMBED_PRICES, PriceBand
 from dure_mem.infra.upstage.transport import HttpResponse, HttpTransport, Transport
@@ -105,8 +105,9 @@ def embedder(  # noqa: PLR0913 - each is a setting or a collaborator a test may 
 ) -> tuple[SolarEmbedder, Rig]:
     """A SolarEmbedder on script, and the rig whose ledger rows, sleeps and budget a test reads."""
     r = rig(script, now=NOW, cap=cap, per_org=per_org, per_key=per_key, clock=clock, ledger=ledger)
-    settings = EmbedSettings(API_KEY, base_url=base_url, batch_size=batch_size)
-    return SolarEmbedder(settings, calls=r.calls, prompt_hmac=PROMPT_HMAC, prices=prices), r
+    settings = EmbedSettings(UpstageEndpoint(API_KEY, base_url=base_url))
+    solar = SolarEmbedder(settings, calls=r.calls, prompt_hmac=PROMPT_HMAC, prices=prices, batch_size=batch_size)
+    return solar, r
 
 
 # The port's promises, for both implementations
@@ -288,11 +289,31 @@ async def test_more_inputs_than_a_batch_are_sent_in_batches_with_one_ledger_row_
     assert meta.estimated_usd == r.rows[0].estimated_usd + r.rows[1].estimated_usd
 
 
-async def test_the_batch_size_setting_is_followed():
+async def test_the_batch_size_is_followed():
     script = Script(echo, echo, echo)
     solar, _ = embedder(script, batch_size=2)
     await solar.embed_passages([f"text {i}" for i in range(5)], scope=SCOPE)
     assert [len(inputs(s.body)) for s in script.sent] == [2, 2, 1]
+
+
+@pytest.mark.parametrize("size", [0, 101], ids=["below-one", "above-the-provider-limit"])
+def test_a_batch_size_outside_what_the_provider_takes_is_refused(size: int):
+    with pytest.raises(ValueError, match=f"batch_size must be within 1..100, got {size}"):
+        embedder(Script(), batch_size=size)
+
+
+async def test_the_batch_size_defaults_to_the_most_the_provider_takes():
+    script = Script(echo, echo)
+    solar = SolarEmbedder(
+        EmbedSettings(UpstageEndpoint(API_KEY)), calls=rig(script, now=NOW).calls, prompt_hmac=PROMPT_HMAC
+    )
+    await solar.embed_passages([f"text {i}" for i in range(101)], scope=SCOPE)
+    assert [len(inputs(s.body)) for s in script.sent] == [100, 1]
+
+
+def test_the_embedding_models_are_solar_embedding_2():
+    solar, _ = embedder(Script())
+    assert (solar.passage_model, solar.query_model) == ("solar-embedding-2-passage", "solar-embedding-2-query")
 
 
 async def test_more_tokens_than_one_request_allows_are_sent_in_batches():
@@ -610,7 +631,7 @@ async def test_the_budget_blocks_before_sending():
 async def test_one_budget_counts_the_llm_and_the_embedder_together():
     """Both clients on one API key take one PaidCalls, so the embedder's cost leaves less room for the LLM."""
     solar, r = embedder(Script(ok([unit(0)], model=QUERY, usage={"prompt_tokens": 1000})), cap=0.00002)
-    llm = SolarLlm(LlmSettings("test-key", budget_usd=0.00002), calls=r.calls, prompt_hmac=PROMPT_HMAC)
+    llm = SolarLlm(LlmSettings(UpstageEndpoint("test-key"), budget_usd=0.00002), calls=r.calls, prompt_hmac=PROMPT_HMAC)
     await solar.embed_query("q", scope=SCOPE)
     assert r.budget.spent_usd == 0.00002
     with pytest.raises(LlmUnavailableError) as e:
@@ -745,7 +766,7 @@ async def test_an_llm_call_waits_for_the_key_slot_an_embedding_holds():
 
     gate = Gate(lambda request: "any", answer)
     solar, r = embedder(gate, cap=None, per_key=1)
-    llm = SolarLlm(LlmSettings("test-key", budget_usd=None), calls=r.calls, prompt_hmac=PROMPT_HMAC)
+    llm = SolarLlm(LlmSettings(UpstageEndpoint("test-key"), budget_usd=None), calls=r.calls, prompt_hmac=PROMPT_HMAC)
     results: list[object] = []
 
     async def extract() -> None:

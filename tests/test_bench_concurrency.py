@@ -19,7 +19,7 @@ import anyio
 import pytest
 from httpx2 import AsyncClient
 
-from dure_mem.config import LlmSettings
+from dure_mem.config import LlmSettings, UpstageEndpoint
 from dure_mem.domain.models import ScopeRef
 from dure_mem.infra.postgres.pool import AsyncPool
 from dure_mem.infra.upstage.llm_client import SolarLlm
@@ -271,7 +271,7 @@ def test_cpu_recorder_writes_cumulative_times_until_the_block_ends(tmp_path: Pat
 async def test_stub_answer_reads_as_an_empty_extraction_and_carries_the_request_id() -> None:
     script = Script(lambda request: HttpResponse(200, {}, json.dumps(completion(1, 400)).encode()))
     r = rig(script, now=NOW)
-    llm = SolarLlm(LlmSettings(API_KEY, budget_usd=1.0), calls=r.calls, prompt_hmac=PROMPT_HMAC)
+    llm = SolarLlm(LlmSettings(UpstageEndpoint(API_KEY), budget_usd=1.0), calls=r.calls, prompt_hmac=PROMPT_HMAC)
     extraction = await llm.extract_claims(
         "bench request c7-41", previous_text=None, scope=ScopeRef("o", "personal", "p")
     )

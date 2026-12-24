@@ -1,7 +1,7 @@
 """Solar Embedding 2 behind EmbedderPort.
 
 SolarEmbedder sends the texts in NFC, the form embed_text_hmac hashes, to the embeddings endpoint, inside a JSON
-request body. It cuts them into requests of at most settings.batch_size inputs and at most EMBED_MAX_REQUEST_TOKENS
+request body. It cuts them into requests of at most batch_size inputs and at most EMBED_MAX_REQUEST_TOKENS
 characters of text, one character counted as one token; a single text longer than that is sent alone, for the
 provider to refuse. Each request is one paid call through PaidCalls, the same step as a SolarLlm call, and writes one
 ledger row with purpose "embed". Passing SolarLlm's PaidCalls makes both clients on one API key count against one
@@ -21,13 +21,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import cast
 
-from dure_mem.config import (
-    EMBED_MAX_REQUEST_TOKENS,
-    EMBED_MIN_SECONDS_LEFT,
-    EMBED_PASSAGE_MODEL,
-    EMBED_QUERY_MODEL,
-    EmbedSettings,
-)
+from dure_mem.config import EMBED_MIN_SECONDS_LEFT, EmbedSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import nfc, nfc_texts
 from dure_mem.domain.vectors import vector_problem
@@ -40,6 +34,15 @@ from dure_mem.ports.embedder import EMBEDDING_DIM, EmbedCallMeta, EmbeddedPassag
 from dure_mem.ports.ledger import TokenUsage
 
 CLIENT_NAME = "Embedding"  # in log lines
+
+# The provider takes at most this many inputs in one embeddings request.
+EMBED_MAX_BATCH = 100
+# The provider takes at most this many tokens, summed over the inputs, in one embeddings request.
+EMBED_MAX_REQUEST_TOKENS = 204_800
+# The two embedding models. They are not settings: the stored vectors belong to the passage model, so moving to
+# another model needs a migration.
+EMBED_PASSAGE_MODEL = "solar-embedding-2-passage"
+EMBED_QUERY_MODEL = "solar-embedding-2-query"
 
 
 @dataclass(frozen=True)
@@ -133,21 +136,25 @@ class SolarEmbedder:
         calls: PaidCalls,
         prompt_hmac: Callable[[bytes], bytes],
         prices: tuple[PriceBand, ...] = EMBED_PRICES,
+        batch_size: int = EMBED_MAX_BATCH,
     ) -> None:
         """calls is the PaidCalls that SolarLlm uses on the same API key, so both clients count against one cap and
         one per-key limit; another key's is refused. prompt_hmac is the keyed hash of a request body, so the texts
-        themselves are never stored."""
-        calls.check_key(settings.api_key)
+        themselves are never stored. batch_size is how many inputs go in one request, at most what the provider
+        takes."""
+        if not 1 <= batch_size <= EMBED_MAX_BATCH:
+            raise ValueError(f"batch_size must be within 1..{EMBED_MAX_BATCH}, got {batch_size}")
+        calls.check_key(settings.endpoint.api_key)
         calls.check_prices_cover_now(prices)
         self._endpoint = Endpoint.under(
-            settings.base_url,
+            settings.endpoint.base_url,
             "/embeddings",
             name=CLIENT_NAME,
             timeout=settings.timeout,
             prices=prices,
             min_seconds_left=EMBED_MIN_SECONDS_LEFT,
         )
-        self._settings = settings
+        self._batch_size = batch_size
         self._calls = calls
         self._prompt_hmac = prompt_hmac
         self._model_id_warnings = {
@@ -194,7 +201,7 @@ class SolarEmbedder:
         batch: list[str] = []
         tokens = 0
         for text in texts:
-            if batch and (len(batch) == self._settings.batch_size or tokens + len(text) > EMBED_MAX_REQUEST_TOKENS):
+            if batch and (len(batch) == self._batch_size or tokens + len(text) > EMBED_MAX_REQUEST_TOKENS):
                 yield batch
                 batch, tokens = [], 0
             batch.append(text)

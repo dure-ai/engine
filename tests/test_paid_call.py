@@ -25,7 +25,7 @@ import httpx2
 import pytest
 from anyio import wait_all_tasks_blocked
 
-from dure_mem.config import EmbedSettings, LlmSettings
+from dure_mem.config import EmbedSettings, LlmSettings, UpstageEndpoint
 from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import LlmUnavailableError, LockTimeoutError, NoTimeForCallError
 from dure_mem.infra.upstage.embedder import SolarEmbedder
@@ -179,7 +179,8 @@ async def test_from_settings_takes_the_key_the_cap_and_the_limits_from_the_setti
     async def keep(row: LedgerRow) -> None:
         rows.append(row)
 
-    settings = LlmSettings("settings-key", budget_usd=0.0, max_concurrent_per_org=1, max_concurrent_per_key=1)
+    endpoint = UpstageEndpoint("settings-key")
+    settings = LlmSettings(endpoint, budget_usd=0.0, max_concurrent_per_org=1, max_concurrent_per_key=1)
     calls = PaidCalls.from_settings(settings, ledger=keep, transport=script, clock=lambda: NOW)
 
     with pytest.raises(LlmUnavailableError) as e:
@@ -195,9 +196,9 @@ async def test_a_client_on_another_keys_calls_is_refused(client: str):
     calls = rig(Script(), now=NOW).calls
     with pytest.raises(ValueError, match="another API key"):
         if client == "llm":
-            SolarLlm(LlmSettings("another-key", budget_usd=None), calls=calls, prompt_hmac=PROMPT_HMAC)
+            SolarLlm(LlmSettings(UpstageEndpoint("another-key"), budget_usd=None), calls=calls, prompt_hmac=PROMPT_HMAC)
         else:
-            SolarEmbedder(EmbedSettings("another-key"), calls=calls, prompt_hmac=PROMPT_HMAC)
+            SolarEmbedder(EmbedSettings(UpstageEndpoint("another-key")), calls=calls, prompt_hmac=PROMPT_HMAC)
 
 
 async def test_a_request_and_its_endpoint_show_no_key_body_or_hash():
