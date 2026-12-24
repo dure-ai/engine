@@ -107,8 +107,12 @@ def values_preserved(new: Iterable[str], target: Iterable[str]) -> bool:
     is none: a spelling it cannot see through, such as "1,000" for "1000" or "2027/03/04" for "2027-03-04", and
     another ending on a word that negates or excepts, such as "않습니다" for "않는다". It misses a change when what
     goes and what comes are spelled alike: a number or a date found inside a word, as the 3 of "S3" for that of
-    "3개" or "다음 주소" for "다음 주", and a word that negates on one side and means something else on the other. The
-    order of the values is not compared, so "3 of 5" and "5 of 3" carry the same numbers.
+    "3개" or "다음 주소" for "다음 주", and a word that negates on one side and means something else on the other. It
+    sees only the spellings its patterns list: a negation such as "아니다" or "without", or the name of a month, is
+    not compared at all. The order of the values is not compared, so "3 of 5" and "5 of 3" carry the same numbers.
+
+    The texts of one side are counted together, so a value that goes from one of them and comes in another is
+    preserved. A caller that must tell the two apart compares them one call at a time.
     """
     return _value_marks(new) == _value_marks(target)
 
@@ -117,11 +121,19 @@ def _value_marks(parts: Iterable[str]) -> tuple[Counter[str], ...]:
     if isinstance(parts, str):
         # A str is an iterable of its characters, and digits read one at a time are other numbers.
         raise TypeError("the texts must be a collection of texts, not one string")
-    # A line break between the parts, so the end of one and the start of the next never read as one number.
-    text = "\n".join(nfc(part) for part in parts).casefold()
-    spelled = (Counter(_spelled_once(found) for found in marks.findall(text)) for marks in _SPELLED_MARKS)
+    counts = tuple(Counter[str]() for _ in (*_SPELLED_MARKS, *_WORD_MARKS))
+    # Each part is read on its own, so the end of one and the start of the next never read as one number or date.
+    for part in parts:
+        for count, found in zip(counts, _marks_of(nfc(part).casefold()), strict=True):
+            count.update(found)
+    return counts
+
+
+def _marks_of(text: str) -> tuple[list[str], ...]:
+    """What each kind of mark finds in one text, in the order of _SPELLED_MARKS and then _WORD_MARKS."""
+    spelled = ([_spelled_once(found) for found in marks.findall(text)] for marks in _SPELLED_MARKS)
     words = [_core(word) for word in _CANNOT.sub("can not", _CONTRACTED_NOT.sub(" not", text)).split()]
-    return (*spelled, *(Counter(word for word in words if marks.search(word)) for marks in _WORD_MARKS))
+    return (*spelled, *([word for word in words if marks.search(word)] for marks in _WORD_MARKS))
 
 
 def _core(word: str) -> str:

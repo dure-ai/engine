@@ -430,6 +430,10 @@ def test_digits_in_two_parts_are_two_numbers() -> None:
     assert values_preserved(["1", "5"], ["15"]) is False
 
 
+def test_a_relative_date_does_not_reach_from_one_part_into_the_next() -> None:
+    assert values_preserved(["다음", "주간 보고를 낸다"], ["다음 주에 보고를 낸다"]) is False
+
+
 def test_a_long_run_of_punctuation_inside_a_word_is_read_in_little_time() -> None:
     # As long as a recorded text may be. Trimming a word in time that grows with the square of the run takes seconds
     # here, on the event loop.
