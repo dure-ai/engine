@@ -22,16 +22,26 @@ from dure_mem.infra.postgres.pool import AsyncPool
 from dure_mem.infra.postgres.retry_queue import PgRetryQueue, author_caller
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.upstage.fake import FakeLlm
-from dure_mem.ports.llm import ExtractedClaimDraft, Extraction
+from dure_mem.ports.ledger import TokenUsage
+from dure_mem.ports.llm import (
+    Comparison,
+    ExistingKnowledgeBrief,
+    ExtractedClaimDraft,
+    Extraction,
+    LlmCallMeta,
+    LlmComparisonResult,
+)
 from dure_mem.ports.retry import AdminNotice
 from tests.async_barrier import Barrier
 from tests.auth_world import MemoryAudit, World
+from tests.knowledge_db import add_knowledge
 from tests.mcp_http_client import serving
 from tests.store_db import Seeded, caller, open_store
 
 KEY = HmacKey("test-key-1", b"k" * 32)
 TEXT = "Deploys stop on Thursdays. Hotfixes are the exception."
 QUOTE = "Deploys stop on Thursdays."
+HOTFIX_QUOTE = "Hotfixes are the exception."
 ALL_WRITES: frozenset[Scope] = frozenset(
     {"memory:read", "memory:write:personal", "memory:write:team", "memory:write:org"}
 )
@@ -78,6 +88,35 @@ class StepLlm(FakeLlm):
             case reason:
                 self.calls.append(("extract", record_id))
                 raise LlmUnavailableError(reason, "scripted")
+
+
+class PartlyRepeating(StepLlm):
+    """Extracts two candidates from TEXT, and calls the one that quotes QUOTE the same as the nearest revision and the
+    other one new."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            claims=[
+                ExtractedClaimDraft("No deploys on Thursday", QUOTE, ()),
+                ExtractedClaimDraft("Hotfixes may be deployed", HOTFIX_QUOTE, ()),
+            ]
+        )
+
+    @override
+    async def compare_claim(
+        self,
+        candidate: ExtractedClaimDraft,
+        existing: Sequence[ExistingKnowledgeBrief],
+        *,
+        scope: ScopeRef,
+        record_id: int | None = None,
+    ) -> Comparison:
+        self.calls.append(("compare", record_id))
+        if candidate.quote_text == QUOTE:
+            answer = LlmComparisonResult("same", existing[0].revision_id, 0.9, None, True, "exact_match")
+        else:
+            answer = LlmComparisonResult("new", None, 0.9, None, True, "unrelated")
+        return Comparison(answer, LlmCallMeta("fake", TokenUsage(0, 0), 0.0))
 
 
 @dataclass
@@ -163,6 +202,10 @@ class Rig:
             "SELECT ingest_status, last_error_code, retry_count FROM raw_records WHERE record_id = %s", [record_id]
         )
         return row
+
+    def sources(self, revision_id: int) -> object:
+        [(found,)] = self.sql("SELECT source_record_ids FROM knowledge_revisions WHERE revision_id = %s", [revision_id])
+        return found
 
     def wait_minutes(self, record_id: int) -> int | None:
         """How long until the record is due, in whole minutes; None when it waits for an admin."""
@@ -339,6 +382,32 @@ async def test_an_abandoned_record_that_fails_again_waits_its_first_timed_wait(r
     await rig.job(StepLlm("llm_error"), Judging(rig.store)).visit("acme-org")
 
     assert (rig.state(record_id), rig.wait_minutes(record_id)) == (("judging_pending", "llm_error", 0), 1)
+
+
+async def test_a_collected_record_that_is_already_a_source_is_judged_again_and_stays_a_source_once(rig: Rig) -> None:
+    revision = add_knowledge(
+        rig.seeded.db, ScopeRef("acme-org", "team", "team-a"), "No deploys on Thursday", quote=QUOTE
+    )
+    ingest = rig.ingest(PartlyRepeating())
+    admitted = await ingest.record(writer(), TEXT)
+    assert isinstance(admitted, Admitted)
+    # The request's judging attaches the record for one candidate, and the step that proposes the other then fails.
+    with pytest.raises(RuntimeError, match="proposing broke"):
+        async with ingest.holding(writer(), admitted.lease) as hold:
+            assert isinstance(await ingest.judge(writer(), admitted, hold), Judged)
+            raise RuntimeError("proposing broke")
+    record_id = admitted.record_id
+    assert (rig.state(record_id), rig.sources(revision)) == (("collected", None, 0), [record_id])
+    rig.make_due(record_id)
+    judge = Judging(rig.store)
+
+    await rig.job(PartlyRepeating(), judge).visit("acme-org")
+
+    # Only the candidate that repeats nothing is proposed: the other one was attached again, which added nothing.
+    [(_, judged)] = judge.seen
+    assert [one.candidate.draft.quote_text for one in judged.candidates] == [HOTFIX_QUOTE]
+    assert rig.state(record_id) == ("judged", "abandoned", 0)
+    assert rig.sources(revision) == [record_id]
 
 
 async def test_a_record_a_request_still_holds_is_not_swept(rig: Rig) -> None:
