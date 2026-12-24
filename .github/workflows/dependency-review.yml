@@ -4,6 +4,9 @@ name: Dependency review
 on:
   pull_request:
     branches: [main]
+    # edited is added to the defaults for a pull request that is retargeted to main: the workflow did not run
+    # while it had another base, and the retarget is an edited event. An edit of the title or body starts it too.
+    types: [opened, synchronize, reopened, edited]
 
 permissions: {}
 
@@ -18,5 +21,10 @@ jobs:
     steps:
       - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
-          # high and critical fail the check; lower severities are listed in the job summary.
+          # high and critical fail the check. moderate and low pass and are not listed in the job summary. Only
+          # a package the dependency graph gives the runtime scope can fail it (the action's default for
+          # fail-on-scopes); one with the development or unknown scope passes whatever its advisories.
           fail-on-severity: high
+          # The scorecard lookup asks api.deps.dev for a package with no repository URL, and a failure there
+          # fails the job, also on a pull request that adds nothing vulnerable.
+          show-openssf-scorecard: false
