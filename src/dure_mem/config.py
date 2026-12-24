@@ -419,8 +419,9 @@ LLM_BUDGET_ENV = "DURE_LLM_BUDGET_USD"
 class UpstageEndpoint:
     """An Upstage API key and the base URL it is sent to. It cannot exist with a key that cannot go in a header, or
     with a URL the key must not be sent to: the key goes out as a Bearer header, so the URL must be https; plain http
-    is allowed only to a loopback host, for a test server on the same machine. The settings of each model client hold
-    one."""
+    is allowed only to a loopback host, for a test server on the same machine. The URL has no whitespace, no character
+    that is not printable and no @, so it holds no user info and is safe to show. The settings of each model client
+    hold one."""
 
     api_key: str = field(repr=False)
     base_url: str = "https://api.upstage.ai/v1"
@@ -443,16 +444,34 @@ class UpstageEndpoint:
         return None
 
     def _base_url_problem(self) -> str | None:
+        # The text is checked before it is parsed: a parser reads a URL with such characters in its own way.
+        return self._base_url_text_problem() or self._base_url_parts_problem()
+
+    def _base_url_text_problem(self) -> str | None:
+        """Why base_url has a character no base URL may have, anywhere in it, or None."""
         base_url = self.base_url
+        # Checked first and on the raw text, so no later message, each of which shows the URL, can show user info, and
+        # so it does not matter where a URL parser would end the host. httpx2 would send user info as Basic auth in
+        # place of the Bearer header, so the key would not be sent at all.
+        if "@" in base_url:
+            return (
+                "base_url has an @, which starts or could be read as user info; "
+                "the URL is not shown because user info may hold a secret"
+            )
         # httpx2 would percent-encode whitespace and unprintable characters into another URL and send the key there
         # without a word; refuse them where they are read.
-        if base_url != base_url.strip():
-            return f"base_url has spaces or other whitespace around it, got {base_url!r}"
+        if any(character.isspace() for character in base_url):
+            return f"base_url has whitespace in it, got {base_url!r}"
         if not base_url.isprintable():
             return (
                 "base_url has a character that is not printable, such as a control or zero-width character, "
                 f"got {base_url!r}"
             )
+        return None
+
+    def _base_url_parts_problem(self) -> str | None:
+        """Why base_url, once split, does not name a place the key may go, or None."""
+        base_url = self.base_url
         try:
             parts = urllib.parse.urlsplit(base_url)
         except ValueError:  # brackets that hold no IPv6 address, such as https://[::1
@@ -471,7 +490,7 @@ class UpstageEndpoint:
     @staticmethod
     def _written_port(parts: urllib.parse.SplitResult) -> str:
         """The port as written in the URL, after the host (or after the brackets of an IPv6 host), or "" for none."""
-        host_and_port = parts.netloc.rpartition("@")[2]
+        host_and_port = parts.netloc  # no user info to skip: a URL with an @ is refused before it is parsed
         if host_and_port.startswith("["):
             host_and_port = host_and_port.partition("]")[2]
         return host_and_port.partition(":")[2]

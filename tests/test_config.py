@@ -688,12 +688,97 @@ def test_an_endpoint_takes_https_or_plain_http_to_a_loopback_host(base_url: str)
 
 @pytest.mark.parametrize(
     "base_url",
-    [" https://api.upstage.ai/v1", "https://api.upstage.ai/v1\n", "https://api.upstage.ai/v1\t"],
-    ids=["leading-space", "trailing-newline", "trailing-tab"],
+    [
+        " https://api.upstage.ai/v1",
+        "https://api.upstage.ai/v1\n",
+        "https://api.upstage.ai/v1\t",
+        "https://api .upstage.ai/v1",
+        "https://api.upstage.ai/v1 /chat",
+        "https://api.upstage.ai/\tv1",
+        "https://api.upstage.ai\n/v1",
+        "https://api\u00a0.upstage.ai/v1",
+    ],
+    ids=[
+        "leading-space",
+        "trailing-newline",
+        "trailing-tab",
+        "space-in-host",
+        "space-in-path",
+        "tab-inside",
+        "newline-inside",
+        "no-break-space-in-host",
+    ],
 )
-def test_an_endpoint_refuses_a_base_url_with_whitespace_around_it(base_url: str) -> None:
-    with pytest.raises(ValueError, match="whitespace around it"):
+def test_an_endpoint_refuses_a_base_url_with_whitespace_anywhere(base_url: str) -> None:
+    with pytest.raises(ValueError) as caught:
         UpstageEndpoint("test-key", base_url=base_url)
+    assert str(caught.value) == f"invalid Upstage endpoint: base_url has whitespace in it, got {base_url!r}"
+
+
+AT_SIGN_PROBLEM = (
+    "invalid Upstage endpoint: base_url has an @, which starts or could be read as user info; "
+    "the URL is not shown because user info may hold a secret"
+)
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    ["https://user:pass@host/v1", "https://user@host/v1", "https://:pass@host/v1", "https://@host/v1"],
+    ids=["name-and-password", "name-only", "password-only", "empty"],
+)
+def test_an_endpoint_refuses_a_base_url_with_user_info_and_keeps_the_url_out_of_the_message(base_url: str) -> None:
+    with pytest.raises(ValueError) as caught:
+        UpstageEndpoint("test-key", base_url=base_url)
+    message = str(caught.value)
+    assert message == AT_SIGN_PROBLEM
+    assert base_url not in message
+    assert "pass" not in message
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://user:s3cret@host /v1",
+        " https://user:s3cret@host/v1",
+        "https://user:s3cret@host/\x00v1",
+        "https://user:s3cret@[::1",
+        "https://user:s3cret@host:99999/v1",
+        "http://user:s3cret@other.example/v1",
+        "ftp://user:s3cret@host/v1",
+    ],
+    ids=["space-inside", "space-around", "control", "unreadable", "bad-port", "plain-http", "other-scheme"],
+)
+def test_an_endpoint_keeps_user_info_out_of_the_message_when_the_url_has_another_problem_too(base_url: str) -> None:
+    with pytest.raises(ValueError) as caught:
+        UpstageEndpoint("test-key", base_url=base_url)
+    assert str(caught.value) == AT_SIGN_PROBLEM
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    ["https://api.upstage.ai/v1/@team", "https://api.upstage.ai/v1?next=a@b", "https://api.upstage.ai\\@other.example/v1"],
+    ids=["in-path", "in-query", "after-a-backslash"],
+)
+def test_an_endpoint_refuses_an_at_sign_anywhere_in_a_base_url(base_url: str) -> None:
+    with pytest.raises(ValueError) as caught:
+        UpstageEndpoint("test-key", base_url=base_url)
+    assert str(caught.value) == AT_SIGN_PROBLEM
+
+
+def test_an_endpoint_takes_a_percent_encoded_at_sign_in_the_path() -> None:
+    assert UpstageEndpoint("test-key", base_url="https://api.upstage.ai/v1/%40team").base_url == (
+        "https://api.upstage.ai/v1/%40team"
+    )
+
+
+def test_an_endpoint_names_a_bad_key_together_with_user_info_and_shows_neither() -> None:
+    with pytest.raises(ValueError) as caught:
+        UpstageEndpoint("has space", base_url="https://user:s3cret@host/v1")
+    assert str(caught.value) == (
+        "invalid Upstage endpoint: the API key has whitespace, control or non-ASCII characters: "
+        "check UPSTAGE_API_KEY; base_url has an @, which starts or could be read as user info; "
+        "the URL is not shown because user info may hold a secret"
+    )
 
 
 @pytest.mark.parametrize(
