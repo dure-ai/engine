@@ -6,9 +6,9 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 from dure_mem.domain.models import Condition, ScopeRef
+from dure_mem.domain.proposals import Verdict
 from dure_mem.ports.ledger import TokenUsage
 
-Verdict = Literal["same", "update", "contradict", "new", "deleted"]
 RationaleCode = Literal["exact_match", "value_changed", "negated", "scope_differs", "unrelated", "source_removed"]
 # The judge's verdict and target disagree. The pipeline sends such a candidate to a person instead of acting on it.
 Inconsistency = Literal["new_with_target", "missing_target", "unread_target", "duplicate_target"]

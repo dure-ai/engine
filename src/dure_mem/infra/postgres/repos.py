@@ -12,14 +12,22 @@ method takes a scope (_require_own_scope) or a record id (own_scope_filter)."""
 
 import json
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from typing import get_args
+from decimal import Decimal
+from typing import TypeIs, get_args
 
 from psycopg import sql
 
 from dure_mem.domain.access import Admission
 from dure_mem.domain.models import Condition, HmacKey, KnowledgeRevision, ScopeRef, ScopeType
+from dure_mem.domain.proposals import (
+    CONFIDENCE_FORMULA_VERSION,
+    PendingReason,
+    Verdict,
+    primary_verdict,
+    proposal_confidence,
+)
 from dure_mem.domain.terms import doc_len, passage_terms
 from dure_mem.domain.text_norm import embed_text_hmac
 from dure_mem.errors import (
@@ -42,6 +50,7 @@ from dure_mem.infra.postgres.session import Query, Session
 from dure_mem.infra.postgres.vector_ops import check_model, parse_vector, vector_literal
 from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRefusal
 from dure_mem.ports.embedder import Vector
+from dure_mem.ports.llm import Inconsistency
 from dure_mem.ports.store import (
     DecisionMode,
     Lease,
@@ -49,8 +58,13 @@ from dure_mem.ports.store import (
     LineageInputType,
     LiveRecord,
     LiveStatus,
+    NewClaim,
+    NewProposal,
     NewRecord,
+    Proposal,
+    ProposalItem,
     RecalledRevision,
+    Waiting,
 )
 
 # Each method guards its whole body, not only rows and run (which guard themselves), so that a failure in its own
@@ -481,6 +495,7 @@ class _LiveRow:
     expired: bool
     no_change_reasons: object  # the decoded JSON of provenance -> 'no_change_reasons', or None
     dedup_attached: bool
+    proposed: bool
 
     def to_live_record(self) -> LiveRecord:
         return LiveRecord(
@@ -490,6 +505,7 @@ class _LiveRow:
             lease_expired=self.expired,
             no_change_reasons=_strings(self.no_change_reasons),
             dedup_attached=self.dedup_attached,
+            proposed=self.proposed,
         )
 
 
@@ -545,7 +561,8 @@ class PgRecords:
                 "SELECT record_id, ingest_status, last_error_code,"
                 " (ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())) AS expired,"
                 " provenance -> 'no_change_reasons' AS no_change_reasons,"
-                " provenance @> {attached} AS dedup_attached"
+                " provenance @> {attached} AS dedup_attached,"
+                " provenance ? 'decision_reasons' AS proposed"
                 " FROM raw_records WHERE {scope}"
                 " AND ingest_status IN ('collected', 'judging_pending', 'judged') ORDER BY record_id LIMIT 1{lock}"
             ).format(attached=_ATTACHED, scope=_SAME_CONTENT, lock=sql.SQL(" FOR NO KEY UPDATE" if locking else ""))
@@ -650,6 +667,20 @@ class _RecordScope:
         return ScopeRef(self.org_id, self.scope_type, self.owner_id)
 
 
+async def _lock_held(session: Session, admission: Admission, lease: Lease) -> ScopeRef | None:
+    """Lock the record's row until the transaction ends, if lease still holds it, and return the record's scope; None
+    when it does not. The lock is taken before anything is written for the record and kept: a takeover of the record
+    waits for it. A delete of the record must lock the same row before it looks for what rests on the record, so that
+    it waits for this transaction and finds it."""
+    held, params = _held(admission, lease)
+    lock = sql.SQL("SELECT org_id, scope_type, owner_id FROM raw_records WHERE {} FOR NO KEY UPDATE")
+    match await session.rows(lock.format(held), params, _RecordScope):
+        case [record]:
+            return record.to_scope()
+        case _:
+            return None
+
+
 @dataclass(frozen=True)
 class _AttachedRevision:
     revision_id: int
@@ -669,15 +700,9 @@ class PgRevisionSources:
                 raise StoreAccessError("adding a record to a revision's sources needs the dedup_attach capability")
             if not revision_ids:
                 return frozenset()
-            held, params = _held(self._admission, lease)
-            # The row lock is taken first and kept. A delete of the record must lock the same row before it looks
-            # for the revisions that rest on the record, so that it waits for this transaction and finds them.
-            lock = sql.SQL("SELECT org_id, scope_type, owner_id FROM raw_records WHERE {} FOR NO KEY UPDATE")
-            match await self._session.rows(lock.format(held), params, _RecordScope):
-                case [record]:
-                    scope = record.to_scope()
-                case _:
-                    return frozenset()
+            scope = await _lock_held(self._session, self._admission, lease)
+            if scope is None:
+                return frozenset()
             query = sql.SQL(
                 "UPDATE knowledge_revisions SET source_record_ids = CASE"
                 " WHEN %(record_id)s::bigint = ANY (source_record_ids) THEN source_record_ids"
@@ -687,6 +712,288 @@ class PgRevisionSources:
             ).format(scope=SAME_SCOPE)
             params = {**scope_params(scope), "record_id": lease.record_id, "revision_ids": list(revision_ids)}
             return frozenset(row.revision_id for row in await self._session.rows(query, params, _AttachedRevision))
+
+
+def _is_verdict(word: object) -> TypeIs[Verdict]:
+    return word in get_args(Verdict)
+
+
+def _is_inconsistency(word: object) -> TypeIs[Inconsistency | None]:
+    return word is None or word in get_args(Inconsistency)
+
+
+def _items_json(items: Sequence[ProposalItem]) -> str:
+    """items as change_sets.items keeps them, and as _items reads them back."""
+    return json.dumps(
+        [
+            {
+                "claim_id": item.claim_id,
+                "claim_text": item.claim_text,
+                "quote_text": item.quote_text,
+                "conditions": [c.to_json() for c in item.conditions],
+                "verdict": item.verdict,
+                "confidence": item.confidence,
+                "inconsistency": item.inconsistency,
+                "target_revision_id": item.target_revision_id,
+            }
+            for item in items
+        ]
+    )
+
+
+def _item_conditions(stored: object) -> tuple[Condition, ...]:
+    """The conditions of a candidate in a change set as values. They are a JSON array of objects with a key, a value
+    and a quote_text; anything else is damaged data, and a reviewer shown part of them would read something the row
+    does not say."""
+    damaged = StoreError("a change set's stored conditions are not a list of key, value and quote_text")
+    if not isinstance(stored, list):
+        raise damaged
+    conditions: list[object] = stored  # pyright: ignore[reportUnknownVariableType]
+    try:
+        return tuple(Condition.from_json(item) for item in conditions)
+    except ValueError:
+        raise damaged from None
+
+
+def _items(stored: object) -> tuple[ProposalItem, ...]:
+    """The items column of a change set as values. Anything but the candidates a proposal was stored with is damaged
+    data: a reviewer shown part of a proposal would decide on something other than what a decision applies."""
+    damaged = StoreError("a change set's stored items are not the candidates of a proposal")
+    if not isinstance(stored, list):
+        raise damaged
+    elements: list[object] = stored  # pyright: ignore[reportUnknownVariableType]
+    items: list[ProposalItem] = []
+    for element in elements:
+        match element:
+            case {
+                "claim_id": int() as claim_id,
+                "claim_text": str() as claim_text,
+                "quote_text": str() as quote_text,
+                "conditions": object() as conditions,
+                "verdict": str() as verdict,
+                "confidence": int() | float() as confidence,
+                "inconsistency": str() | None as inconsistency,
+                "target_revision_id": int() | None as target,
+            } if _is_verdict(verdict) and _is_inconsistency(inconsistency):
+                items.append(
+                    ProposalItem(
+                        claim_id,
+                        claim_text,
+                        quote_text,
+                        _item_conditions(conditions),
+                        verdict,
+                        float(confidence),
+                        inconsistency,
+                        target,
+                    )
+                )
+            case _:
+                raise damaged
+    return tuple(items)
+
+
+@dataclass(frozen=True)
+class _ClaimId:
+    claim_id: int
+
+
+@dataclass(frozen=True)
+class _ChangeSetId:
+    change_set_id: int
+
+
+@dataclass(frozen=True)
+class _TargetQuote:
+    revision_id: int
+    quote_text: str
+
+
+@dataclass(frozen=True)
+class _ProposalRow:
+    change_set_id: int
+    record_id: int
+    org_id: str
+    scope_type: ScopeType
+    owner_id: str
+    base_release_id: int
+    previous_change_set_id: int | None
+    items: object  # the decoded JSON of the items column
+    primary_verdict: Verdict
+    effective_confidence: Decimal
+    pending_reason: PendingReason
+    decision_reasons: object  # the decoded JSON of the record's provenance -> 'decision_reasons', or None
+    diff_hmac: bytes
+
+    def to_proposal(self) -> Proposal:
+        # The reason a proposal is listed under is one of its reasons, whatever its record kept of them.
+        kept = _strings(self.decision_reasons)
+        return Proposal(
+            change_set_id=self.change_set_id,
+            record_id=self.record_id,
+            scope=ScopeRef(self.org_id, self.scope_type, self.owner_id),
+            base_release_id=self.base_release_id,
+            previous_change_set_id=self.previous_change_set_id,
+            items=_items(self.items),
+            primary_verdict=self.primary_verdict,
+            effective_confidence=float(self.effective_confidence),
+            reason=self.pending_reason,
+            reasons=kept if self.pending_reason in kept else (self.pending_reason, *kept),
+            diff_hmac=self.diff_hmac,
+        )
+
+
+# The columns of a change set that _ProposalRow reads, besides the reasons its record keeps.
+_PROPOSAL_COLUMNS = sql.SQL(
+    "change_set_id, record_id, org_id, scope_type, owner_id, base_release_id, previous_change_set_id, items,"
+    " primary_verdict, effective_confidence, pending_reason, diff_hmac"
+)
+# Where a record keeps every reason its proposal waits for. change_sets has a column for one.
+_REASONS_OF_RECORD = sql.SQL(
+    "(SELECT provenance -> 'decision_reasons' FROM raw_records WHERE raw_records.record_id = change_sets.record_id)"
+)
+
+# The change sets made by judging a record. A reconfirm proposal carries its own judge_version and is none of them.
+_JUDGED = sql.SQL("judge_version <> 'reconfirm-v0'")
+
+
+@dataclass(frozen=True)
+class PgProposals:
+    """candidate_claims and the change sets made by judging a record."""
+
+    _session: Session
+    _admission: Admission
+
+    async def add_claims(self, lease: Lease, claims: Sequence[NewClaim]) -> tuple[int, ...] | None:
+        with self._session.guarded():
+            scope = await _lock_held(self._session, self._admission, lease)
+            if scope is None:
+                return None
+            # One statement for each claim: the ids are matched to the claims by the order they come back in, which
+            # one statement for all of them would not promise.
+            query = sql.SQL(
+                "INSERT INTO candidate_claims (record_id, org_id, scope_type, owner_id, claim_text, quote_text,"
+                " quote_norm_hmac, hmac_key_id, quote_start, quote_end, conditions, extractor_version)"
+                " VALUES (%(record_id)s, %(org)s, %(scope_type)s, %(owner)s, %(claim_text)s, %(quote_text)s,"
+                " %(quote_norm_hmac)s, %(key_id)s, %(quote_start)s, %(quote_end)s, %(conditions)s::jsonb,"
+                " %(extractor_version)s) RETURNING claim_id"
+            )
+            ids: list[int] = []
+            for claim in claims:
+                params = {
+                    **scope_params(scope),
+                    "record_id": lease.record_id,
+                    "claim_text": claim.claim_text,
+                    "quote_text": claim.quote_text,
+                    "quote_norm_hmac": claim.quote_norm_hmac,
+                    "key_id": claim.hmac_key_id,
+                    "quote_start": claim.quote_start,
+                    "quote_end": claim.quote_end,
+                    "conditions": json.dumps([c.to_json() for c in claim.conditions]),
+                    "extractor_version": claim.extractor_version,
+                }
+                [stored] = await self._session.rows(query, params, _ClaimId)
+                ids.append(stored.claim_id)
+            return tuple(ids)
+
+    async def last_closed(self, record_id: int) -> int | None:
+        with self._session.guarded():
+            scope, params = own_scope_filter(self._admission)
+            query = sql.SQL(
+                "SELECT change_set_id FROM change_sets WHERE record_id = %(record_id)s AND {scope}"
+                " AND status <> 'pending' AND {judged} ORDER BY change_set_id DESC LIMIT 1"
+            ).format(scope=scope, judged=_JUDGED)
+            match await self._session.rows(query, {**params, "record_id": record_id}, _ChangeSetId):
+                case [row]:
+                    return row.change_set_id
+                case _:
+                    return None
+
+    async def add(self, lease: Lease, proposal: NewProposal) -> Proposal | None:
+        with self._session.guarded():
+            items = sorted(proposal.items, key=lambda item: item.claim_id)
+            verdict = primary_verdict(item.verdict for item in items)
+            confidence = proposal_confidence(item.confidence for item in items)
+            scope = await _lock_held(self._session, self._admission, lease)
+            if scope is None:
+                return None
+            # The conflict is on change_sets_one_open_judged_per_record, named by its columns and predicate.
+            query = sql.SQL(
+                "INSERT INTO change_sets (record_id, org_id, scope_type, owner_id, base_release_id,"
+                " read_revision_ids, touched_revision_ids, items, unclaimed_sentences, primary_verdict,"
+                " verbalized_confidence, effective_confidence, confidence_formula_version, judge_version,"
+                " diff_hmac, pending_reason, previous_change_set_id)"
+                " VALUES (%(record_id)s, %(org)s, %(scope_type)s, %(owner)s, %(base)s, %(read)s::bigint[],"
+                " %(touched)s::bigint[], %(items)s::jsonb, %(unclaimed)s::jsonb, %(verdict)s, %(confidence)s,"
+                " %(confidence)s, %(formula)s, %(judge_version)s, %(diff_hmac)s, %(reason)s, %(previous)s)"
+                " ON CONFLICT (record_id) WHERE status = 'pending' AND {judged} DO NOTHING"
+                " RETURNING {columns}, %(reasons)s::jsonb AS decision_reasons"
+            ).format(judged=_JUDGED, columns=_PROPOSAL_COLUMNS)
+            params = {
+                **scope_params(scope),
+                "record_id": lease.record_id,
+                "base": proposal.base_release_id,
+                "read": sorted(set(proposal.read_revision_ids)),
+                "touched": sorted({item.target_revision_id for item in items if item.target_revision_id is not None}),
+                "items": _items_json(items),
+                "unclaimed": json.dumps(list(proposal.unclaimed_sentences)),
+                "verdict": verdict,
+                "confidence": confidence,
+                "formula": CONFIDENCE_FORMULA_VERSION,
+                "judge_version": proposal.judge_version,
+                "diff_hmac": proposal.diff_hmac,
+                "reason": proposal.reasons[0],
+                "reasons": json.dumps(list(proposal.reasons)),
+                "previous": proposal.previous_change_set_id,
+            }
+            match await self._session.rows(query, params, _ProposalRow):
+                case [row]:
+                    stored = row.to_proposal()
+                case _:
+                    return None
+            held, held_params = _held(self._admission, lease)
+            ended = await self._session.run(
+                sql.SQL(
+                    "UPDATE raw_records SET ingest_status = 'judged', next_retry_at = NULL,"
+                    " provenance = provenance || jsonb_build_object('decision_reasons', %(reasons)s::jsonb)"
+                    " WHERE {}"
+                ).format(held),
+                {**held_params, "reasons": params["reasons"]},
+            )
+            if ended != 1:
+                raise StoreError("a record whose row is locked for its lease could not be ended with its proposal")
+            return stored
+
+    async def waiting_of(self, record_id: int) -> Waiting | None:
+        with self._session.guarded():
+            scope, params = own_scope_filter(self._admission)
+            query = sql.SQL(
+                "SELECT {columns}, {reasons} AS decision_reasons FROM change_sets"
+                " WHERE record_id = %(record_id)s AND {scope} AND status = 'pending' AND {judged}"
+            ).format(columns=_PROPOSAL_COLUMNS, reasons=_REASONS_OF_RECORD, scope=scope, judged=_JUDGED)
+            match await self._session.rows(query, {**params, "record_id": record_id}, _ProposalRow):
+                case [row]:
+                    proposal = row.to_proposal()
+                case _:
+                    return None
+            targets = [item.target_revision_id for item in proposal.items if item.target_revision_id is not None]
+            return Waiting(proposal, await self._quotes(proposal.scope, targets))
+
+    async def target_quotes(self, scope: ScopeRef, revision_ids: Collection[int]) -> Mapping[int, str]:
+        with self._session.guarded():
+            check_visible(self._admission, scope)
+            return await self._quotes(scope, revision_ids)
+
+    async def _quotes(self, scope: ScopeRef, revision_ids: Collection[int]) -> Mapping[int, str]:
+        """The quotes target_quotes gives, for a scope the caller was already found to see."""
+        if not revision_ids:
+            return {}
+        query = sql.SQL(
+            "SELECT revision_id, quote_text FROM knowledge_revisions"
+            " WHERE revision_id = ANY (%(revision_ids)s::bigint[]) AND {scope}"
+            " AND status <> 'retracted' AND quote_text IS NOT NULL"
+        ).format(scope=SAME_SCOPE)
+        params = {**scope_params(scope), "revision_ids": list(revision_ids)}
+        return {row.revision_id: row.quote_text for row in await self._session.rows(query, params, _TargetQuote)}
 
 
 @dataclass(frozen=True)

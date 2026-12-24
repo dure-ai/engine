@@ -6,6 +6,7 @@ from types import MappingProxyType
 from typing import TypeGuard, TypeIs, cast
 
 from dure_mem.domain.models import Condition
+from dure_mem.domain.proposals import Verdict
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.upstage.prompts import RATIONALE_CODES, VERDICTS
 from dure_mem.ports.llm import (
@@ -13,7 +14,6 @@ from dure_mem.ports.llm import (
     Inconsistency,
     LlmComparisonResult,
     RationaleCode,
-    Verdict,
 )
 
 # Model output quoted in an error message is cut to this length: it derives from the source text.

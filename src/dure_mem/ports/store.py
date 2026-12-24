@@ -4,7 +4,7 @@ and the startup model check are the exceptions, each a registered module that re
 The port is async: every method that reaches the database is awaited, so a request waiting on the database does not
 hold the event loop that every other request runs on."""
 
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -20,9 +20,10 @@ from dure_mem.domain.models import (
     ScopeRef,
     ScopeType,
 )
+from dure_mem.domain.proposals import PendingReason, Verdict
 from dure_mem.errors import LlmFailureReason
 from dure_mem.ports.embedder import Vector
-from dure_mem.ports.llm import ExistingKnowledgeBrief
+from dure_mem.ports.llm import ExistingKnowledgeBrief, Inconsistency
 
 # The raw_records.ingest_status values of a record that a new submission of the same text answers with, rather
 # than storing the text again. A discarded record is judged again when its text comes back, and a tombstoned one
@@ -120,7 +121,8 @@ class LiveRecord:
     """lease_expired: a collected record whose lease has run out, because its request stopped (a crash, or a database
     error after the record committed) or is still running slowly; the next request for the same text takes it over.
     no_change_reasons: what mark_judged stored for a record that ended with no candidate left.
-    dedup_attached: a record that mark_attached ended, every candidate of which a revision already said."""
+    dedup_attached: a record that mark_attached ended, every candidate of which a revision already said.
+    proposed: a record that ended with a proposal, which ProposalStore.add stored."""
 
     record_id: int
     status: LiveStatus
@@ -128,6 +130,7 @@ class LiveRecord:
     lease_expired: bool
     no_change_reasons: tuple[str, ...]
     dedup_attached: bool
+    proposed: bool
 
 
 @dataclass(frozen=True)
@@ -320,6 +323,119 @@ class RevisionSources(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class NewClaim:
+    """A judged candidate to keep in candidate_claims: what it says, where its quote is in the record's text, and
+    the key and the extractor it came from."""
+
+    claim_text: str
+    quote_text: str
+    quote_norm_hmac: bytes
+    hmac_key_id: str
+    quote_start: int
+    quote_end: int
+    conditions: tuple[Condition, ...]
+    extractor_version: str
+
+
+@dataclass(frozen=True)
+class ProposalItem:
+    """One candidate of a proposal, as change_sets.items keeps it. It holds no text of another revision: the quote of
+    target_revision_id is read when an answer is built, so deleting what that revision rests on leaves no copy here."""
+
+    claim_id: int
+    claim_text: str
+    quote_text: str
+    conditions: tuple[Condition, ...]
+    verdict: Verdict
+    confidence: float
+    inconsistency: Inconsistency | None
+    target_revision_id: int | None
+
+
+@dataclass(frozen=True)
+class NewProposal:
+    """The change set to store for a judged record. read_revision_ids are the revisions the judge was shown; the
+    revisions it touches, its primary verdict and its confidence follow from items. reasons are why a person decides
+    it, every one of them, the one it is listed under first. previous_change_set_id is the closed change set of the
+    record that this one follows, as last_closed gives it, and diff_hmac was taken over it."""
+
+    base_release_id: int
+    read_revision_ids: tuple[int, ...]
+    items: tuple[ProposalItem, ...]
+    unclaimed_sentences: tuple[str, ...]
+    judge_version: str
+    diff_hmac: bytes
+    reasons: tuple[PendingReason, ...]
+    previous_change_set_id: int | None
+
+    def __post_init__(self) -> None:
+        if not self.items or not self.reasons:
+            raise ValueError("a proposal has at least one candidate and one reason a person decides it for")
+
+
+@dataclass(frozen=True)
+class Proposal:
+    """A stored change set that waits for a decision. items are in the order of claim_id. effective_confidence is the
+    value the row holds, which keeps three decimals. reason is the one it is listed under; reasons are all of them,
+    reason included, as the record keeps them, so that the same text sent again gets the same answer."""
+
+    change_set_id: int
+    record_id: int
+    scope: ScopeRef
+    base_release_id: int
+    previous_change_set_id: int | None
+    items: tuple[ProposalItem, ...]
+    primary_verdict: Verdict
+    effective_confidence: float
+    reason: PendingReason
+    reasons: tuple[str, ...]
+    diff_hmac: bytes
+
+
+@dataclass(frozen=True)
+class Waiting:
+    """A proposal that waits for a decision, as an answer shows it: the stored change set and, for each of its targets
+    that still has a quote to show, that quote as the store held it in the transaction that read both."""
+
+    proposal: Proposal
+    target_quotes: Mapping[int, str]
+
+
+class ProposalStore(Protocol):
+    """candidate_claims and the change sets made by judging a record, always in the caller's own scopes: admin review
+    does not widen what a request writes or answers its own record with. A reconfirm proposal, which a retract or a
+    delete makes, is not one of these change sets."""
+
+    async def add_claims(self, lease: Lease, claims: Sequence[NewClaim]) -> tuple[int, ...] | None:
+        """Store claims as candidates of the leased record, in its scope, and return their claim ids in the order
+        given. The record's row stays locked until the transaction ends, so nothing takes the record over before the
+        proposal made of these claims is stored with it. None, storing nothing, when the lease is no longer held."""
+        ...
+
+    async def last_closed(self, record_id: int) -> int | None:
+        """The newest change set of the record that a decision, a stale check or a conflict has closed, or None."""
+        ...
+
+    async def add(self, lease: Lease, proposal: NewProposal) -> Proposal | None:
+        """Store proposal as the pending change set of the leased record, end the record's judging with it, and
+        return it as stored: the record is judged from here on and keeps the proposal's reasons. None, storing
+        nothing and leaving the record as it is, when the lease is no longer held or the record already has a change
+        set that waits for a decision: a record has one at a time."""
+        ...
+
+    async def waiting_of(self, record_id: int) -> Waiting | None:
+        """The change set of the record that waits for a decision, with the quotes of its targets as target_quotes
+        gives them, or None when none waits."""
+        ...
+
+    async def target_quotes(self, scope: ScopeRef, revision_ids: Collection[int]) -> Mapping[int, str]:
+        """The quote of each of revision_ids that is in scope and still has one to show: a retracted revision is
+        shown on no path, and a deleted one holds no text. Read when an answer is built and when a diff_hash is taken,
+        never kept with the proposal. Raises StoreAccessError for a scope the caller may not see."""
+        ...
+
+
 class UnitOfWork(Protocol):
     """One transaction for one caller. Repositories reached through it apply the caller's scope filter
     and take the request's pinned release id as a bind parameter.
@@ -359,6 +475,9 @@ class UnitOfWork(Protocol):
 
     @property
     def revision_sources(self) -> RevisionSources: ...
+
+    @property
+    def proposals(self) -> ProposalStore: ...
 
     async def commit_release_lock(self) -> int:
         """Lock the caller's org release pointer with SELECT ... FOR UPDATE until the transaction ends, and

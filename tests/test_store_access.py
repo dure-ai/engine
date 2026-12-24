@@ -196,6 +196,7 @@ async def test_a_unit_of_work_offers_no_way_to_end_its_transaction(store: PgStor
         "commit_release_lock",
         "embed_cache",
         "knowledge",
+        "proposals",
         "records",
         "releases",
         "revision_index",
