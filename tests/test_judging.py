@@ -672,10 +672,11 @@ async def test_an_inconsistent_same_answer_does_not_attach(store: PgStore, seede
 
 
 async def test_a_candidate_that_failed_the_gate_does_not_attach(store: PgStore, seeded: Seeded) -> None:
-    revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
-    unquoted = claim(conditions=[Condition("except", "hotfix", "Not in the text.")])
+    # The revision states the condition in the same words, so nothing but the gate keeps the candidate from it.
+    unstated = [Condition("except", "hotfix", "Not in the text.")]
+    revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE, unstated)
 
-    result = only(await judge(ingest(store, Judge([unquoted], says("same")))))
+    result = only(await judge(ingest(store, Judge([claim(conditions=unstated)], says("same")))))
 
     # A person has to see a candidate whose condition the text does not state, whatever the judge says of it.
     assert (result.candidate.conditions_quoted, sources(seeded, revision)) == (False, [])
