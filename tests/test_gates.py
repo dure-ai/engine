@@ -326,6 +326,7 @@ def test_a_changed_date_is_not_preserved(new: str, target: str) -> None:
         ("보안 패치를 주말에도 배포하자는 제안이 승인됐다", "보안 패치는 주말에 배포 안 한다"),
         ("잘못된 설정은 바꾼다", "설정을 바꾸지 못한다"),
         ("Deploys run on Fridays, see the note.", "Deploys do not run on Fridays."),
+        ("A는 안 하고 B는 한다", "A는 안 하고 B도 안 한다"),
     ],
     ids=[
         "ko-anh",
@@ -343,6 +344,7 @@ def test_a_changed_date_is_not_preserved(new: str, target: str) -> None:
         "ko-an-goes-and-a-word-holding-it-comes",
         "ko-mot-goes-and-a-word-holding-it-comes",
         "en-not-goes-and-a-word-holding-it-comes",
+        "ko-one-of-two-goes",
     ],
 )
 def test_a_changed_negation_is_not_preserved(new: str, target: str) -> None:
@@ -387,6 +389,8 @@ def test_a_changed_exception_marker_is_not_preserved(new: str, target: str) -> N
         ("Deploys can't run", "Deploys cannot run"),
         ("금요일에는 배포하지 않는다.", "배포는 금요일에 하지 않는다"),
         ("단 핫픽스는 한다", "단, 핫픽스는 한다"),
+        ("Deploys run (not on Friday)", "Deploys run, not on Friday"),
+        ("Lunch is at midday", "Lunch is at noon"),
         (FRIDAY_DECOMPOSED + "에 멈춘다", FRIDAY_COMPOSED + "에 멈춘다"),
         ("보관 온도는 \u22125°C다", "보관 온도는 -5°C다"),
         ("모델 X-5를 쓴다", "모델 X5를 쓴다"),
@@ -401,6 +405,8 @@ def test_a_changed_exception_marker_is_not_preserved(new: str, target: str) -> N
         "contraction-of-cannot",
         "full-stop-after-a-negation",
         "comma-after-an-exception-marker",
+        "bracket-before-a-negation",
+        "no-inside-a-word",
         "decomposed-hangul",
         "minus-sign-for-a-hyphen",
         "hyphen-after-a-letter",
