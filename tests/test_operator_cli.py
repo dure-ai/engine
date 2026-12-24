@@ -1043,6 +1043,79 @@ def test_unusable_arguments_are_usage_errors(db: DbUnderTest, capsys: pytest.Cap
     assert snapshot(db) == NOTHING
 
 
+ISSUE = ("token", "issue", "--org", "acme", "--principal", "ada", "--kind", "agent")
+
+PARSED_COMMANDS: dict[str, tuple[tuple[str, ...], cli.Command]] = {
+    "seed-org": (_seed(), cli.SeedOrg(org_id="acme", admin_id="ada", admin_team="core", members=())),
+    "seed-org-members": (
+        _seed("ada", "core", "bob:core:member", "carol:ops:reviewer"),
+        cli.SeedOrg(
+            org_id="acme",
+            admin_id="ada",
+            admin_team="core",
+            members=(PrincipalRecord("bob", "core", "member"), PrincipalRecord("carol", "ops", "reviewer")),
+        ),
+    ),
+    "token-issue-without-scope": (
+        ISSUE,
+        cli.IssueToken(org_id="acme", principal_id="ada", kind="agent", scopes=None),
+    ),
+    "token-issue-with-a-repeated-scope": (
+        (*ISSUE, "--scope", "memory:read", "--scope", "memory:write:team", "--scope", "memory:read"),
+        cli.IssueToken(
+            org_id="acme", principal_id="ada", kind="agent", scopes=frozenset({"memory:read", "memory:write:team"})
+        ),
+    ),
+    "token-list": (("token", "list", "--org", "acme"), cli.ListTokens(org_id="acme", principal_id=None)),
+    "token-list-of-a-principal": (
+        ("token", "list", "--org", "acme", "--principal", "bob"),
+        cli.ListTokens(org_id="acme", principal_id="bob"),
+    ),
+    "token-revoke": (
+        ("token", "revoke", "--org", "acme", "--token-id", "tok_1"),
+        cli.RevokeToken(org_id="acme", token_id="tok_1"),
+    ),
+    "principal-add": (
+        _add(role="reviewer"),
+        cli.AddPrincipal(org_id="acme", principal=PrincipalRecord("carol", "core", "reviewer")),
+    ),
+    "principal-set-role": (
+        ("principal", "set-role", "--org", "acme", "--principal", "bob", "--role", "admin"),
+        cli.SetRole(org_id="acme", principal_id="bob", role="admin"),
+    ),
+}
+
+
+@pytest.mark.parametrize(("argv", "command"), list(PARSED_COMMANDS.values()), ids=list(PARSED_COMMANDS))
+def test_a_command_line_parses_to_its_typed_command(argv: tuple[str, ...], command: cli.Command) -> None:
+    assert cli.parse_command(argv) == command
+
+
+@pytest.mark.parametrize("argv", [argv for argv, _ in PARSED_COMMANDS.values()], ids=list(PARSED_COMMANDS))
+def test_a_parsed_command_is_read_only(argv: tuple[str, ...]) -> None:
+    command = cli.parse_command(argv)
+    with pytest.raises(AttributeError):
+        setattr(command, "org_id", "other")  # noqa: B010 - a plain assignment to a frozen field is a type error
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        _seed(),
+        ("token", "list", "--org", "acme"),
+        ("token", "revoke", "--org", "acme", "--token-id", "tok_1"),
+        _add(),
+        ("principal", "set-role", "--org", "acme", "--principal", "bob", "--role", "admin"),
+    ],
+    ids=["seed-org", "token-list", "token-revoke", "principal-add", "principal-set-role"],
+)
+def test_scope_is_an_option_of_token_issue_only(capsys: pytest.CaptureFixture[str], argv: tuple[str, ...]) -> None:
+    with pytest.raises(SystemExit) as exited:
+        main([*argv, "--scope", "memory:read"])
+    assert exited.value.code == 2
+    assert capsys.readouterr().err.endswith("error: unrecognized arguments: --scope memory:read\n")
+
+
 @pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
 def test_commands_need_the_migrator_url(
     fresh_db: DbUnderTest, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, value: str | None
