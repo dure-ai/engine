@@ -4,7 +4,7 @@ and the startup model check are the exceptions, each a registered module that re
 The port is async: every method that reaches the database is awaited, so a request waiting on the database does not
 hold the event loop that every other request runs on."""
 
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -13,6 +13,7 @@ from typing import Literal, Protocol
 from dure_mem.domain.access import Admission
 from dure_mem.domain.models import (
     CallerPrincipal,
+    HmacKey,
     InternalCapability,
     KnowledgeRevision,
     ScopeRef,
@@ -202,14 +203,20 @@ class RevisionIndex(Protocol):
     """The index columns of a revision, written at confirm: its vector and model, its term counts and its length in
     terms."""
 
-    async def write_at_confirm(
-        self, revision_id: int, *, model: str, text_hmac: bytes, terms: Mapping[str, int]
-    ) -> None:
-        """Index an active revision the caller may see, in the confirming transaction: copy the cached vector of its
-        passage, under model, from embed_cache in the revision's own scope, and write terms to revision_terms. It
-        makes no network call. model is the configured passage model, as for EmbedCache. Raises
-        IndexInputMissingError when the cache has no such vector, and RevisionNotIndexableError, whose reason says
-        which, when the revision is missing or hidden, not active, or already indexed."""
+    async def write_at_confirm(self, revision_id: int, *, model: str, passage: str, key: HmacKey) -> None:
+        """Index an active revision the caller may see, in the confirming transaction. passage is the revision's
+        passage, domain.terms.passage_text of its claim and conditions, as it was embedded. Everything stored is
+        derived from it here, so a caller cannot pair the vector of one text with the terms of another, nor store terms
+        a query would not meet:
+
+        - the vector is copied from embed_cache, in the revision's own scope, under model and the cache key
+          domain.text_norm.embed_text_hmac(key.secret, passage);
+        - revision_terms gets domain.terms.passage_terms(passage), and doc_len its length.
+
+        It makes no network call. model is the configured passage model, as for EmbedCache. Raises
+        IndexInputMissingError when the cache has no such vector, RevisionNotIndexableError, whose reason says which,
+        when the revision is missing or hidden, not active, or already indexed, and ValueError or TypeError for a
+        passage that is not text or a key that is not an HmacKey."""
         ...
 
 
