@@ -251,9 +251,9 @@ class RevisionSources(Protocol):
         it was read, or is in another scope.
 
         The record's row stays locked until the transaction ends. A delete of the record must lock that row before
-        it looks for the revisions that rest on the record: it then waits, and finds these. Nothing is added, and no id is returned, when the lease is no longer held or the record is
-        not in one of the caller's own scopes. Raises StoreAccessError when the transaction does not hold the
-        dedup_attach capability.
+        it looks for the revisions that rest on the record: it then waits, and finds these. Nothing is added, and no
+        id is returned, when the lease is no longer held or the record is not in one of the caller's own scopes.
+        Raises StoreAccessError when the transaction does not hold the dedup_attach capability.
         """
         ...
 

@@ -101,8 +101,8 @@ _MINUS_SIGN = "\u2212"
 
 def values_preserved(new: Iterable[str], target: Iterable[str]) -> bool:
     """Whether the texts of a new claim carry the same numbers, dates, negations and exception markers, each as many
-    times, as the texts of the revision it would change. new and target are each side's claim, quote and condition
-    quotes.
+    times, as the texts of the revision it would change. new and target are the texts of one kind on each side: the
+    claim, the quote, or the condition quotes.
 
     A claim that changes one of them changes what the knowledge says in the way that is easiest to miss, so it goes
     to a person. The comparison reads characters, not meaning, and is wrong both ways. It reads a change where there
