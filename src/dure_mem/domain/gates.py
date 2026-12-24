@@ -90,7 +90,9 @@ _WORD_MARKS: tuple[re.Pattern[str], ...] = (
 # "cannot" does once it is two words.
 _CONTRACTED_NOT = re.compile(r"n['\u2019]t")
 _CANNOT = re.compile(r"\bcannot\b")
-_EDGES = re.compile(r"^\W+|\W+$")
+# A word from its first letter or digit to its last. One pattern that starts once: two that each strip an end are
+# tried again from every place in a run of punctuation inside the word, in time that grows with the square of the run.
+_WORD_CORE = re.compile(r"\w(?:.*\w)?", re.DOTALL)
 _MINUS_SIGN = "\u2212"
 
 
@@ -117,8 +119,14 @@ def _value_marks(parts: Iterable[str]) -> tuple[Counter[str], ...]:
     # A line break between the parts, so the end of one and the start of the next never read as one number.
     text = "\n".join(nfc(part) for part in parts).casefold()
     spelled = (Counter(_spelled_once(found) for found in marks.findall(text)) for marks in _SPELLED_MARKS)
-    words = [_EDGES.sub("", word) for word in _CANNOT.sub("can not", _CONTRACTED_NOT.sub(" not", text)).split()]
+    words = [_core(word) for word in _CANNOT.sub("can not", _CONTRACTED_NOT.sub(" not", text)).split()]
     return (*spelled, *(Counter(word for word in words if marks.search(word)) for marks in _WORD_MARKS))
+
+
+def _core(word: str) -> str:
+    """word without the punctuation at its ends: "단," is "단" and "(not" is "not"."""
+    found = _WORD_CORE.search(word)
+    return found.group() if found else ""
 
 
 def _spelled_once(mark: str) -> str:
