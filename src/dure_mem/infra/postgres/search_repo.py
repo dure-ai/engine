@@ -62,8 +62,8 @@ _BM25 = sql.SQL(
 # which this ORDER BY does not use. revision_id breaks ties so the result is repeatable.
 _NEAREST = sql.SQL(
     "SELECT revision_id, emb <=> %(query)s::vector AS cosine_distance FROM knowledge_revisions"
-    + " WHERE {scope} AND {narrow} AND {live} AND emb_model = %(model)s"
-    + " ORDER BY cosine_distance, revision_id LIMIT %(k)s"
+    " WHERE {scope} AND {narrow} AND {live} AND emb_model = %(model)s"
+    " ORDER BY cosine_distance, revision_id LIMIT %(k)s"
 )
 
 
@@ -171,12 +171,12 @@ class PgRevisionSearch:
             # column as nearest does, so the search is exact here too.
             query = sql.SQL(
                 "SELECT q.query_no, n.revision_id, n.claim_text, n.quote_text, n.conditions"
-                + " FROM unnest(%(queries)s::vector[]) WITH ORDINALITY AS q (query, query_no)"
-                + " CROSS JOIN LATERAL ("
-                + "SELECT revision_id, claim_text, quote_text, conditions, emb <=> q.query AS cosine_distance"
-                + " FROM knowledge_revisions WHERE {scope} AND {live} AND emb_model = %(model)s"
-                + " ORDER BY cosine_distance, revision_id LIMIT %(k)s) AS n"
-                + " ORDER BY q.query_no, n.cosine_distance, n.revision_id"
+                " FROM unnest(%(queries)s::vector[]) WITH ORDINALITY AS q (query, query_no)"
+                " CROSS JOIN LATERAL ("
+                "SELECT revision_id, claim_text, quote_text, conditions, emb <=> q.query AS cosine_distance"
+                " FROM knowledge_revisions WHERE {scope} AND {live} AND emb_model = %(model)s"
+                " ORDER BY cosine_distance, revision_id LIMIT %(k)s) AS n"
+                " ORDER BY q.query_no, n.cosine_distance, n.revision_id"
             ).format(scope=SAME_SCOPE, live=LIVE_AT)
             params = {**scope_params(scope), "release_id": release_id, "model": model, "queries": literals, "k": k}
             found: list[list[ExistingKnowledgeBrief]] = [[] for _ in literals]

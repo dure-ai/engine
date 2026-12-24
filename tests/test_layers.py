@@ -204,7 +204,7 @@ SYNC_POOL_IMPORT = "from psycopg_pool import ConnectionPool\n"
 
 def _ruff_on(path: str, source: str) -> subprocess.CompletedProcess[str]:
     """ruff check on source as if it were the file at path, with the configuration that file gets."""
-    return subprocess.run(
+    return subprocess.run(  # noqa: S603 - this interpreter running ruff on text the test wrote
         [sys.executable, "-m", "ruff", "check", "--no-cache", "--stdin-filename", path, "-"],
         input=source,
         capture_output=True,
@@ -245,3 +245,43 @@ def test_no_module_in_src_is_excepted_from_the_sync_pool_rule() -> None:
     excepted = [str(path.relative_to(SRC)) for path in SRC.rglob("*.py") if "TID251" in path.read_text(encoding="utf-8")]
 
     assert excepted == []
+
+
+# flake8-bandit (S) in pyproject.toml: on for the package, and for tests except the rules listed there.
+SHELL_CALL = "import subprocess\n\nsubprocess.run('ls -l', shell=True, check=True)\n"
+ASSERTION = "def checked(value: int) -> None:\n    assert value\n"
+QUERY_FROM_A_VALUE = 'def query(table: str) -> str:\n    return f"SELECT * FROM {table}"\n'
+QUERY_IN_ADJACENT_LITERALS = 'QUERY = (\n    "SELECT revision_id FROM knowledge_revisions"\n    " WHERE org_id = %(org)s"\n)\n'
+
+
+@pytest.mark.parametrize(
+    ("source", "rule"),
+    [(SHELL_CALL, "S602"), (ASSERTION, "S101"), (QUERY_FROM_A_VALUE, "S608")],
+    ids=["shell-call", "assert", "query-from-a-value"],
+)
+def test_an_insecure_pattern_is_reported_in_src(source: str, rule: str) -> None:
+    result = _ruff_on("src/dure_mem/app/new_service.py", source)
+
+    assert rule in result.stdout
+
+
+def test_a_query_split_over_adjacent_literals_is_not_reported_in_src() -> None:
+    """The form the store's SQL is written in: one constant, with nothing joined into it."""
+    result = _ruff_on("src/dure_mem/infra/postgres/new_repo.py", QUERY_IN_ADJACENT_LITERALS)
+
+    assert result.stdout == "All checks passed!\n"
+
+
+def test_an_assertion_is_allowed_in_tests() -> None:
+    result = _ruff_on("tests/test_new.py", ASSERTION)
+
+    assert result.stdout == "All checks passed!\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "rule"), [(SHELL_CALL, "S602"), (QUERY_FROM_A_VALUE, "S608")], ids=["shell-call", "query-from-a-value"]
+)
+def test_an_insecure_pattern_is_reported_in_tests_too(source: str, rule: str) -> None:
+    result = _ruff_on("tests/test_new.py", source)
+
+    assert rule in result.stdout

@@ -49,11 +49,29 @@ line-length = 120
 
 [tool.ruff.lint]
 # Added to the defaults (E4, E7, E9, F).
-extend-select = ["B", "SIM", "UP", "PL", "C90", "RUF", "PERF", "PIE", "RET", "TID251"]
+extend-select = ["B", "SIM", "UP", "PL", "C90", "RUF", "PERF", "PIE", "RET", "S", "TID251"]
 
 [tool.ruff.lint.per-file-ignores]
-# Tests write their expected values as literals, which is what PLR2004 reports.
-"tests/**" = ["PLR2004"]
+# Tests write their expected values as literals, which is what PLR2004 reports. Of the S rules, only the ones
+# that report what a test has to do are off; the rest apply to tests too, and a line that needs one of them
+# carries a noqa with its reason.
+"tests/**" = [
+    "PLR2004",
+    "S101", # assert is how a test checks
+    "S104", # "0.0.0.0" as a host value under test; nothing binds to it
+    "S105", # made-up passwords and tokens
+    "S106", # the same, passed as arguments
+    "S311", # a seeded random.Random makes a run repeatable
+]
+# The bench is run by hand against a throwaway database on loopback. Every other S rule applies to it, and all of
+# S applies to the rest of scripts/.
+"scripts/bench_concurrency/**" = [
+    "S105", # the throwaway database's password
+    "S310", # urlopen on the health URLs of the processes the bench started
+    "S311", # a seeded random.Random makes a run repeatable
+    "S603", # the bench starts its own stub, server and load generator
+    "S607", # ps, found on PATH
+]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 # Python 3.14 evaluates annotations only when they are read (PEP 649), so the import changes nothing the code
