@@ -3,6 +3,7 @@ read the answer is built from. Each applies the caller's scopes and the pinned r
 
 import math
 from collections.abc import Awaitable, Callable, Mapping
+from typing import get_args
 
 import psycopg
 import pytest
@@ -17,7 +18,8 @@ from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.session import Query, Session
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.embedder import Vector
-from dure_mem.ports.store import KeywordHit, RecalledRevision
+from dure_mem.ports.store import DecisionMode, KeywordHit, RecalledRevision
+from tests.migration_sql import sql_check_values
 from tests.recall_db import (
     ACME,
     BOB_PERSONAL,
@@ -417,6 +419,10 @@ async def test_a_human_decision_is_read_as_human(store: PgStore, recall_seed: Re
     revision = await recall_seed.confirmed(TEAM_A, "deploy freeze", mode="human")
 
     assert [row.decision_mode for row in await recalled(store, BOB, [revision])] == ["human"]
+
+
+def test_the_decision_modes_are_the_ones_the_schema_allows() -> None:
+    assert set(get_args(DecisionMode)) == sql_check_values("decision_records", "decision_mode")
 
 
 async def test_a_live_revision_without_a_decision_record_fails_the_read(store: PgStore, seeded: Seeded) -> None:
