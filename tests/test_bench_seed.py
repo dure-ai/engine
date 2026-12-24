@@ -1,13 +1,23 @@
 """The bench seed's guard on the server it changes: it sets the cluster-wide dure_app password, so it runs only
-against a server its --admin-url names by a local address, and with a password made for that run. Nothing here
-connects to a database."""
+against a server its --admin-url names by a local address and that the connection did reach, and with a password
+made for that run, kept in a file of its owner's. Nothing here connects to a database."""
 
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import TracebackType
+from typing import Self
 
 import pytest
 
 from scripts.bench_concurrency import seed as bench_seed
-from scripts.bench_concurrency.seed import AdminUrlRefusedError, new_app_password, require_local_server, seed
+from scripts.bench_concurrency.seed import (
+    AdminUrlRefusedError,
+    is_local_peer,
+    new_app_password,
+    require_local_server,
+    seed,
+    write_private,
+)
 
 SECRET = "s3cr3t-migrator-password"
 
@@ -121,3 +131,78 @@ def test_each_run_gets_a_password_of_its_own() -> None:
     first, second = new_app_password(), new_app_password()
     assert first != second
     assert len(first) >= 32
+
+
+@dataclass(frozen=True)
+class Peer:
+    host: str
+    hostaddr: str
+
+
+@dataclass
+class ConnectionElsewhere:
+    """What psycopg gives for a URL naming localhost when PGHOSTADDR sends the connection to another server."""
+
+    info: Peer = Peer(host="localhost", hostaddr="192.0.2.10")
+    statements: list[object] = field(default_factory=list[object])
+
+    def execute(self, statement: object, params: object = None) -> None:
+        self.statements.append(statement)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, kind: type[BaseException] | None, error: BaseException | None, tb: TracebackType | None) -> None:
+        return None
+
+
+def test_seed_runs_nothing_on_a_connection_that_reached_another_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    elsewhere = ConnectionElsewhere()
+    monkeypatch.setattr(bench_seed, "connect", lambda url, autocommit: elsewhere)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    with pytest.raises(AdminUrlRefusedError) as caught:
+        _ = seed("postgresql://dure_migrator:pw@localhost:55530/dure", 1)
+    assert "'192.0.2.10'" in str(caught.value)
+    assert elsewhere.statements == []
+
+
+@pytest.mark.parametrize(
+    ("host", "hostaddr", "local"),
+    [
+        ("127.0.0.1", "127.0.0.1", True),
+        ("localhost", "::1", True),
+        ("/var/run/postgresql", "", True),
+        ("localhost", "192.0.2.10", False),
+        ("127.0.0.1", "192.0.2.10", False),
+        ("/var/run/postgresql", "192.0.2.10", False),
+        ("localhost", "", False),
+        ("", "", False),
+    ],
+    ids=[
+        "loopback-ipv4",
+        "loopback-ipv6",
+        "socket",
+        "local-name-at-a-remote-address",
+        "loopback-host-at-a-remote-address",
+        "socket-directory-at-a-remote-address",
+        "a-name-without-an-address",
+        "nothing-reported",
+    ],
+)
+def test_a_connection_is_local_by_the_address_it_reached(host: str, hostaddr: str, local: bool) -> None:
+    assert is_local_peer(host, hostaddr) is local
+
+
+def test_a_written_file_is_readable_by_its_owner_only(tmp_path: Path) -> None:
+    path = tmp_path / "app_url"
+    write_private(path, "postgresql://dure_app:pw@127.0.0.1/dure_bench")
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.read_text(encoding="utf-8") == "postgresql://dure_app:pw@127.0.0.1/dure_bench"
+
+
+def test_a_file_that_was_readable_by_others_is_closed_before_it_is_written(tmp_path: Path) -> None:
+    path = tmp_path / "app_url"
+    _ = path.write_text("old", encoding="utf-8")
+    path.chmod(0o644)
+    write_private(path, "new")
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.read_text(encoding="utf-8") == "new"

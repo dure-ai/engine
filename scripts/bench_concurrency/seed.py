@@ -3,8 +3,9 @@ through the operator code, issues an agent token for a member, and inserts the k
 
 dure_app is a cluster-wide role, and this sets its password. So --admin-url has to name every host it may connect
 to, each by a loopback address, `localhost` or a socket directory, and the password is made for the run and
-written into --out-dir/app_url. The check reads the URL only: a tunnel or a forwarded port on a loopback address
-passes it, so run this against the bench's own Postgres.
+written into --out-dir/app_url, a file only its owner can read. Each connection's own address is checked again
+before any statement, since PGHOSTADDR or a service file can send a URL that names a local host elsewhere. A tunnel
+or a forwarded port on a loopback address passes both checks, so run this against the bench's own Postgres.
 
     uv run python -m scripts.bench_concurrency.seed \\
         --admin-url postgresql://dure_migrator:dure_migrator@127.0.0.1:55469/dure --out-dir /tmp/bench
@@ -13,7 +14,8 @@ passes it, so run this against the bench's own Postgres.
 import argparse
 import ipaddress
 import secrets
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 import psycopg
@@ -21,12 +23,14 @@ from psycopg import conninfo, sql
 
 from dure_mem.domain.principals import OrgSeed, PrincipalRecord
 from dure_mem.infra.postgres.connection import connect
+from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.migrate import apply_migrations
 from dure_mem.infra.postgres.operator_registry import OrgOperator
 
 SQL_DIR = Path(__file__).resolve().parents[2] / "sql"
 BENCH_DB = "dure_bench"
 APP_PASSWORD_BYTES = 32
+OWNER_ONLY = 0o600
 ORG = "bench-org"
 TEAM = "team-a"
 ADMIN = "admin-1"
@@ -55,15 +59,21 @@ class AdminUrlRefusedError(Exception):
     """The admin URL may reach a server that is not on this machine, or cannot be read."""
 
 
+def is_socket_directory(host: str) -> bool:
+    return host.startswith("/")
+
+
+def is_loopback(address: str) -> bool:
+    try:
+        return ipaddress.ip_address(address).is_loopback
+    except ValueError:
+        return False
+
+
 def is_local(host: str) -> bool:
     """A socket directory, `localhost`, or a loopback address. Any other name is not local, since only the
     connection would show what it resolves to."""
-    if host.startswith("/") or host.lower() == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+    return is_socket_directory(host) or host.lower() == "localhost" or is_loopback(host)
 
 
 def named_hosts(admin_url: str) -> tuple[str, ...]:
@@ -94,24 +104,44 @@ def require_local_server(admin_url: str) -> None:
             )
 
 
+def is_local_peer(host: str, hostaddr: str) -> bool:
+    """For the host and the address a connection reports: a loopback address, or a socket, which has no address."""
+    return is_loopback(hostaddr) if hostaddr else is_socket_directory(host)
+
+
+@contextmanager
+def local_connection(url: str) -> Generator[Connection]:
+    """An autocommit connection, given only once the server it reached is local. Raises AdminUrlRefusedError
+    otherwise, with nothing run on it."""
+    with connect(url, autocommit=True) as conn:
+        host, hostaddr = conn.info.host, conn.info.hostaddr
+        if not is_local_peer(host, hostaddr):
+            raise AdminUrlRefusedError(
+                f"--admin-url connected to {hostaddr or host!r}, which is not a loopback address or a socket;"
+                " PGHOSTADDR or a service file may have chosen it"
+            )
+        yield conn
+
+
 def new_app_password() -> str:
     return secrets.token_urlsafe(APP_PASSWORD_BYTES)
 
 
 def recreate_database(admin_url: str) -> None:
-    with psycopg.connect(admin_url, autocommit=True) as conn:
+    with local_connection(admin_url) as conn:
         _ = conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(BENCH_DB)))
         _ = conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(BENCH_DB)))
 
 
 def seed(admin_url: str, rows: int) -> tuple[str, str]:
-    """Returns the app role's URL and the member's agent token. Raises AdminUrlRefusedError, before it connects,
-    for an admin URL that may reach a server that is not local."""
+    """Returns the app role's URL and the member's agent token. Raises AdminUrlRefusedError for an admin URL that
+    may reach a server that is not local, before it connects, and for a connection that did reach one, before any
+    statement."""
     require_local_server(admin_url)
     app_password = new_app_password()
     recreate_database(admin_url)
     bench_url = conninfo.make_conninfo(admin_url, dbname=BENCH_DB)
-    with connect(bench_url, autocommit=True) as conn:
+    with local_connection(bench_url) as conn:
         _ = apply_migrations(conn, SQL_DIR)
         _ = conn.execute(sql.SQL("ALTER ROLE dure_app PASSWORD {}").format(sql.Literal(app_password)))
         operator = OrgOperator(conn, ORG)
@@ -127,6 +157,13 @@ def seed(admin_url: str, rows: int) -> tuple[str, str]:
     return app_url, token
 
 
+def write_private(path: Path, text: str) -> None:
+    """Writes a file only its owner can read, also when the file was there with a wider mode."""
+    path.touch(mode=OWNER_ONLY)
+    path.chmod(OWNER_ONLY)
+    _ = path.write_text(text, encoding="utf-8")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="bench-seed", description=__doc__)
     parser.add_argument("--admin-url", required=True, help="the migration role on the bench Postgres, by a local address")
@@ -138,8 +175,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except AdminUrlRefusedError as e:
         parser.error(str(e))
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    _ = (args.out_dir / "app_url").write_text(app_url, encoding="utf-8")
-    _ = (args.out_dir / "token").write_text(token, encoding="utf-8")
+    write_private(args.out_dir / "app_url", app_url)
+    write_private(args.out_dir / "token", token)
     print(f"seeded {args.rows} knowledge rows in {BENCH_DB}")
     return 0
 
