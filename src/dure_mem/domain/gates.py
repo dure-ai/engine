@@ -64,10 +64,9 @@ def same_condition_quotes(quotes: Iterable[str], others: Iterable[str]) -> bool:
 
 
 # What the value-preservation gate counts, in text that is in NFC and case-folded. Each kind is found by its
-# characters, not by its meaning, so it finds too much: the "안" of "안내" counts as a negation. That is why
-# occurrences are counted and not only noted. Were a marker only present or absent, the "안" of "안내" would hide the
-# one that "안내 메일을 안 보낸다" adds.
-_VALUE_MARKS: tuple[re.Pattern[str], ...] = (
+# characters, not by its meaning, so it finds too much: the "안" of "안내" counts as a negation. Occurrences are counted
+# and not only noted, so a value that one side states once more than the other is a change.
+_SPELLED_MARKS: tuple[re.Pattern[str], ...] = (
     # Numbers. What is written between the digits (a point, a comma, a colon, a slash, a hyphen) stays in the number,
     # and so does a minus sign before it: 1.5 is not 5.1, 2027-03-04 is not 2027-04-03, and -5 is not 5. A hyphen
     # right after a letter or a digit joins two words and is no sign.
@@ -77,13 +76,21 @@ _VALUE_MARKS: tuple[re.Pattern[str], ...] = (
         r"[월화수목금토일]요일|오늘|내일|모레|어제|(?:이번|다음|지난)\s*[주달]"
         + r"|(?:mon|tues|wednes|thurs|fri|satur|sun)day|today|tomorrow|yesterday|(?:next|last)\s+(?:week|month)"
     ),
-    # Negations. "not" is found inside a word too, which takes in "cannot"; "no" only as a word, since most English
-    # text holds the letters. A contraction is spelled with either apostrophe, U+0027 or U+2019.
-    re.compile(r"않|안|못|없|금지|불가|not|n['\u2019]t|\bno\b|never"),
+)
+# Negations and exception markers are short and sit inside everyday words, so each is counted as the word it is found
+# in, not as the mark: counted alone, the "안" of a "제안" that comes in would stand in for the "안" of an "안 한다" that
+# goes, and the two sides would count the same.
+_WORD_MARKS: tuple[re.Pattern[str], ...] = (
+    # Negations. "not" is found inside a word too; "no" only as a word, since most English text holds the letters.
+    re.compile(r"않|안|못|없|금지|불가|not|\bno\b|never"),
     # Exception markers.
     re.compile(r"단|다만|제외|예외|경우|except|unless"),
 )
+# A contraction is spelled with either apostrophe, U+0027 or U+2019. Written out, it negates with the word "not", as
+# "cannot" does once it is two words.
 _CONTRACTED_NOT = re.compile(r"n['\u2019]t")
+_CANNOT = re.compile(r"\bcannot\b")
+_EDGES = re.compile(r"^\W+|\W+$")
 _MINUS_SIGN = "\u2212"
 
 
@@ -93,9 +100,12 @@ def values_preserved(new: Iterable[str], target: Iterable[str]) -> bool:
     quotes.
 
     A claim that changes one of them changes what the knowledge says in the way that is easiest to miss, so it goes
-    to a person. The comparison errs to that side only: a difference in spelling that it cannot see through, such
-    as "1,000" for "1000" or "2027/03/04" for "2027-03-04", reads as a change. The order of the values is not
-    compared, so "3 of 5" and "5 of 3" carry the same numbers.
+    to a person. The comparison reads characters, not meaning, and is wrong both ways. It reads a change where there
+    is none: a spelling it cannot see through, such as "1,000" for "1000" or "2027/03/04" for "2027-03-04", and
+    another ending on a word that negates or excepts, such as "않습니다" for "않는다". It misses a change when what
+    goes and what comes are spelled alike: a number or a date found inside a word, as the 3 of "S3" for that of
+    "3개" or "다음 주소" for "다음 주", and a word that negates on one side and means something else on the other. The
+    order of the values is not compared, so "3 of 5" and "5 of 3" carry the same numbers.
     """
     return _value_marks(new) == _value_marks(target)
 
@@ -106,10 +116,12 @@ def _value_marks(parts: Iterable[str]) -> tuple[Counter[str], ...]:
         raise TypeError("the texts must be a collection of texts, not one string")
     # A line break between the parts, so the end of one and the start of the next never read as one number.
     text = "\n".join(nfc(part) for part in parts).casefold()
-    return tuple(Counter(_spelled_once(found) for found in marks.findall(text)) for marks in _VALUE_MARKS)
+    spelled = (Counter(_spelled_once(found) for found in marks.findall(text)) for marks in _SPELLED_MARKS)
+    words = [_EDGES.sub("", word) for word in _CANNOT.sub("can not", _CONTRACTED_NOT.sub(" not", text)).split()]
+    return (*spelled, *(Counter(word for word in words if marks.search(word)) for marks in _WORD_MARKS))
 
 
 def _spelled_once(mark: str) -> str:
-    """One spelling for a mark that has several: no spacing inside it, "not" for its contraction, and a hyphen for
-    the minus sign."""
-    return _CONTRACTED_NOT.sub("not", "".join(mark.split())).replace(_MINUS_SIGN, "-")
+    """One spelling for a number or a date that has several: no spacing inside it, and a hyphen for the minus
+    sign."""
+    return "".join(mark.split()).replace(_MINUS_SIGN, "-")

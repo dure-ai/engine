@@ -315,6 +315,9 @@ def test_a_changed_date_is_not_preserved(new: str, target: str) -> None:
         ("Deploys cannot run on Friday", "Deploys can run on Friday"),
         ("No deploys run on Friday", "Deploys run on Friday"),
         ("Deploys never run on Friday", "Deploys run on Friday"),
+        ("보안 패치를 주말에도 배포하자는 제안이 승인됐다", "보안 패치는 주말에 배포 안 한다"),
+        ("잘못된 설정은 바꾼다", "설정을 바꾸지 못한다"),
+        ("Deploys run on Fridays, see the note.", "Deploys do not run on Fridays."),
     ],
     ids=[
         "ko-anh",
@@ -329,6 +332,9 @@ def test_a_changed_date_is_not_preserved(new: str, target: str) -> None:
         "en-cannot",
         "en-no",
         "en-never",
+        "ko-an-goes-and-a-word-holding-it-comes",
+        "ko-mot-goes-and-a-word-holding-it-comes",
+        "en-not-goes-and-a-word-holding-it-comes",
     ],
 )
 def test_a_changed_negation_is_not_preserved(new: str, target: str) -> None:
@@ -345,8 +351,18 @@ def test_a_changed_negation_is_not_preserved(new: str, target: str) -> None:
         ("장애가 난 경우 배포한다", "배포한다"),
         ("Deploys stop, except hotfixes", "Deploys stop"),
         ("Deploys stop unless a hotfix is due", "Deploys stop"),
+        ("금요일 판단 기준에서 제외", "단, 금요일은 제외"),
     ],
-    ids=["ko-dan", "ko-daman", "ko-excluding", "ko-exception", "ko-in-case", "en-except", "en-unless"],
+    ids=[
+        "ko-dan",
+        "ko-daman",
+        "ko-excluding",
+        "ko-exception",
+        "ko-in-case",
+        "en-except",
+        "en-unless",
+        "ko-dan-goes-and-a-word-holding-it-comes",
+    ],
 )
 def test_a_changed_exception_marker_is_not_preserved(new: str, target: str) -> None:
     assert values_preserved([new], [target]) is False
@@ -359,6 +375,10 @@ def test_a_changed_exception_marker_is_not_preserved(new: str, target: str) -> N
         ("Deploys stop on Thursdays", "Deploys stop on Thursday"),
         ("다음주에 배포한다", "다음 주에 배포한다"),
         ("Deploys don't run", "Deploys do not run"),
+        ("Deploys don\u2019t run", "Deploys do not run"),
+        ("Deploys can't run", "Deploys cannot run"),
+        ("금요일에는 배포하지 않는다.", "배포는 금요일에 하지 않는다"),
+        ("단 핫픽스는 한다", "단, 핫픽스는 한다"),
         (FRIDAY_DECOMPOSED + "에 멈춘다", FRIDAY_COMPOSED + "에 멈춘다"),
         ("보관 온도는 \u22125°C다", "보관 온도는 -5°C다"),
         ("모델 X-5를 쓴다", "모델 X5를 쓴다"),
@@ -369,6 +389,10 @@ def test_a_changed_exception_marker_is_not_preserved(new: str, target: str) -> N
         "plural-weekday",
         "spacing-in-a-relative-date",
         "contraction-of-not",
+        "typographic-contraction-of-not",
+        "contraction-of-cannot",
+        "full-stop-after-a-negation",
+        "comma-after-an-exception-marker",
         "decomposed-hangul",
         "minus-sign-for-a-hyphen",
         "hyphen-after-a-letter",
@@ -377,6 +401,16 @@ def test_a_changed_exception_marker_is_not_preserved(new: str, target: str) -> N
 )
 def test_another_spelling_of_the_same_value_preserves_it(new: str, target: str) -> None:
     assert values_preserved([new], [target]) is True
+
+
+@pytest.mark.parametrize(
+    ("new", "target"),
+    [("금요일에 배포하지 않습니다", "금요일에 배포하지 않는다"), ("핫픽스는 제외한다", "핫픽스는 제외")],
+    ids=["negation", "exception-marker"],
+)
+def test_another_ending_on_a_word_that_negates_or_excepts_reads_as_a_change(new: str, target: str) -> None:
+    # The price of counting the word: the mark alone would let an unrelated word that holds it stand in for it.
+    assert values_preserved([new], [target]) is False
 
 
 def test_the_values_of_every_part_count_together() -> None:
