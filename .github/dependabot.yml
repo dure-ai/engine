@@ -19,6 +19,20 @@ updates:
       prefix: build
       include: scope
 
+  # The uv that CI installs, pinned in .github/uv/requirements.txt. This entry is the only thing that moves it:
+  # the uv entry above does not read that directory, and the github-actions entry updates setup-uv, not the uv
+  # it installs.
+  - package-ecosystem: pip
+    directory: /.github/uv
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    # `ci(deps): ...`, as for the actions: the file changes only what CI runs.
+    commit-message:
+      prefix: ci
+      include: scope
+
   # Actions used in .github/workflows/.
   - package-ecosystem: github-actions
     directory: /
