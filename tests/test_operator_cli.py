@@ -1163,8 +1163,78 @@ def test_wrong_password_fails_without_leaking_it(
     secret = "not-the-password-9q8w7e"
     monkeypatch.setenv(MIGRATOR_URL_ENV, conninfo.make_conninfo(fresh_db.migrator_url, password=secret))
     code, out, err = run(capsys, *SEED)
-    assert code == 2
+    # The driver gives a login refused while connecting no sqlstate, so it cannot be told from a server still starting.
+    assert code == 5
     assert secret not in out + err
+
+
+def test_a_migrator_url_that_cannot_be_used_is_a_setup_error(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(MIGRATOR_URL_ENV, "postgresql://dure_migrator:pa@ss@db.invalid:5432/dure")
+    code, out, err = run(capsys, *SEED)
+    assert code == 2
+    assert err == (
+        f"dure: {MIGRATOR_URL_ENV} is not a usable database url:"
+        " <ambiguous database url: percent-encode @, / and ? anywhere in the url>\n"
+    )
+    assert out == ""
+
+
+def test_a_database_that_does_not_answer_exits_5(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(MIGRATOR_URL_ENV, "postgresql://dure_migrator:pw@127.0.0.1:1/dure?connect_timeout=1")
+    code, out, err = run(capsys, *SEED)
+    assert code == 5
+    assert err.startswith("dure: cannot connect to dure_migrator@127.0.0.1:1/dure")
+    assert out == ""
+
+
+def test_a_privilege_the_database_refuses_mid_command_is_the_permission_error(
+    db: DbUnderTest, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(self: object, principal_id: str | None) -> object:
+        raise psycopg.errors.InsufficientPrivilege("permission denied for table api_tokens")
+
+    run(capsys, *SEED)
+    monkeypatch.setattr(operator_registry._OrgTokens, "listing", refused)  # pyright: ignore[reportPrivateUsage]
+    code, out, err = run(capsys, "token", "list", "--org", "acme")
+    assert code == 2
+    assert err == f"dure: permission denied; {MIGRATOR_URL_ENV} must be the migration role\n"
+    assert out == ""
+
+
+def test_the_operator_turns_a_driver_error_into_its_own_error_without_the_driver_detail(db: DbUnderTest) -> None:
+    execute(
+        db, "INSERT INTO scope_policies (org_id, scope_type, owner_id, updated_by) VALUES ('acme', 'org', '*', 'x')"
+    )
+    with autocommit(db) as conn, pytest.raises(operator_registry.OperatorDatabaseError) as caught:
+        operator_registry.OrgOperator(conn, "acme").seed(OrgSeed("ada", "core"))
+    assert caught.value.sqlstate == "23505"
+    assert str(caught.value) == (
+        'unexpected database error (23505): duplicate key value violates unique constraint "scope_policies_pkey"'
+    )
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__
+
+
+def test_a_busy_org_is_a_refusal_that_wrote_nothing() -> None:
+    assert issubclass(operator_registry.OrgBusyError, OperatorError)
+
+
+def test_the_cli_does_not_import_the_database_driver() -> None:
+    tree = ast.parse(Path(str(cli.__file__)).read_text(encoding="utf-8"))
+    imported = [
+        name
+        for node in ast.walk(tree)
+        for name in (
+            [alias.name for alias in node.names] if isinstance(node, ast.Import)
+            else [node.module or ""] if isinstance(node, ast.ImportFrom)
+            else []
+        )
+    ]
+    assert [name for name in imported if name.split(".")[0] == "psycopg"] == []
 
 
 def test_unexpected_database_error_prints_one_line_without_the_driver_detail(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:

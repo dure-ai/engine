@@ -27,24 +27,28 @@ from typing import Literal, assert_never
 
 # SQLSTATE classes of a database failure that starting again does not fix: 42, a privilege or an object the check
 # needs is missing, and 28, an authorization the server refused on an open connection. A login refused while
-# connecting carries no sqlstate in the driver, so it is not among them (see DbConnectError.is_permanent).
+# connecting carries no sqlstate in the driver, so it is not among them (see DbConnectError.from_driver).
 _PERMANENT_SQLSTATE_CLASSES = frozenset({"28", "42"})
 
 
 class DbConnectError(Exception):
     """A database connection failed. The message names the host and database but never the password.
-    sqlstate is the server's error code when the driver reports one."""
+    retryable says whether starting again later may succeed; the place that raises knows, so it says. sqlstate is
+    the server's error code when the driver reports one."""
 
-    def __init__(self, message: str, *, sqlstate: str | None = None) -> None:
+    def __init__(self, message: str, *, retryable: bool, sqlstate: str | None = None) -> None:
         super().__init__(message)
+        self.retryable: bool = retryable
         self.sqlstate: str | None = sqlstate
 
-    @property
-    def is_permanent(self) -> bool:
-        """Whether starting again cannot fix it, by its sqlstate. A failure to connect at all carries no sqlstate in
-        the driver, so a wrong password or database name counts as not permanent: it cannot be told apart from a
-        server that is still starting."""
-        return self.sqlstate is not None and self.sqlstate[:2] in _PERMANENT_SQLSTATE_CLASSES
+    @classmethod
+    def from_driver(cls, message: str, sqlstate: str | None) -> DbConnectError:
+        """For a failure the driver reported: retryable unless its sqlstate is of a class starting again does not
+        fix. A failure to connect at all carries no sqlstate in the driver, so every one counts as retryable, a
+        wrong password, database name or connection option too: by class it cannot be told apart from a server that
+        is still starting."""
+        permanent = sqlstate is not None and sqlstate[:2] in _PERMANENT_SQLSTATE_CLASSES
+        return cls(message, retryable=not permanent, sqlstate=sqlstate)
 
 
 class DbRoleError(Exception):

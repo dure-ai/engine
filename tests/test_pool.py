@@ -389,6 +389,27 @@ async def test_an_open_that_fails_with_another_error_leaves_no_pool_task_running
 
 
 @pytest.mark.anyio
+async def test_open_pool_marks_a_server_that_does_not_answer_as_retryable() -> None:
+    with pytest.raises(DbConnectError) as caught:
+        _ = await open_pool(UNREACHABLE, PoolSettings(checkout_timeout_s=0.2))
+
+    assert caught.value.retryable is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "url",
+    ["postgresql://app:pa@ss@db.invalid:5432/dure", "postgresql://dure_app:pw@[::1"],
+    ids=["split-inside-the-password", "malformed-host"],
+)
+async def test_open_pool_marks_a_url_that_cannot_be_used_as_not_retryable(url: str) -> None:
+    with pytest.raises(DbConnectError) as caught:
+        _ = await open_pool(url, PoolSettings(checkout_timeout_s=0.2))
+
+    assert caught.value.retryable is False
+
+
+@pytest.mark.anyio
 async def test_an_open_that_times_out_leaves_no_pool_task_running() -> None:
     before = asyncio.all_tasks()
     with pytest.raises(DbConnectError):

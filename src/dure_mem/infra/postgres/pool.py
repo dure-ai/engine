@@ -66,7 +66,7 @@ def checked_url(url: str) -> DbUrl:
     that libpq may have split inside the password, or quote one it cannot parse."""
     db_url = DbUrl(url)
     if not db_url.is_unambiguous:
-        raise DbConnectError(f"cannot connect to {db_url.redacted()}")
+        raise DbConnectError(f"cannot connect to {db_url.redacted()}", retryable=False)
     return db_url
 
 
@@ -109,8 +109,11 @@ async def open_pool(url: str, settings: PoolSettings, *, open_wait_s: float | No
         await pool.open(wait=True, timeout=wait_s)
     except PoolTimeout as e:
         await close_pool(pool)
-        # The pool logs why each attempt failed; the timeout itself carries no server detail or secret.
-        raise DbConnectError(f"cannot connect to {db_url.redacted()}: no connection within {wait_s} s") from e
+        # The pool logs why each attempt failed; the timeout itself carries no server detail or secret. It does not
+        # say why no attempt succeeded either, so it counts as a server that may answer later.
+        raise DbConnectError(
+            f"cannot connect to {db_url.redacted()}: no connection within {wait_s} s", retryable=True
+        ) from e
     except BaseException:
         # The open starts the pool's tasks before it waits, so a cancel scope or wait_for around it, or any other
         # failure of the wait, would leave them running.
