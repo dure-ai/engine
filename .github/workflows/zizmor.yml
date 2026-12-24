@@ -1,0 +1,28 @@
+name: zizmor
+
+# Audits the workflows and dependabot.yml, and fails on any finding. ci.yml calls it for every pull request and
+# push to main. The schedule covers weeks without either: the online audits compare the pinned actions with
+# advisories published since the last run.
+on:
+  workflow_call:
+  schedule:
+    - cron: "43 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  zizmor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          # Without this the action uploads the findings to code scanning and passes; off, it fails on them.
+          advanced-security: false
+          annotations: true
+          # A file zizmor cannot parse or validate fails the job; by default it is skipped with a warning and
+          # passes unaudited.
+          strict-collection: true
