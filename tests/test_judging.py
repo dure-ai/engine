@@ -834,6 +834,29 @@ async def test_a_candidate_whose_inconsistent_answer_names_a_revision_keeps_one_
     assert (inconsistencies(result), sources(seeded, revision)) == (["duplicate_target", "new_with_target"], [])
 
 
+@pytest.mark.parametrize(
+    ("flag", "marks"),
+    [("unread_target", ["duplicate_target", "unread_target"]), (None, ["duplicate_target", "duplicate_target"])],
+    ids=["flagged", "not-flagged"],
+)
+async def test_a_candidate_that_names_a_revision_it_was_not_shown_keeps_one_that_repeats_it_from_attaching(
+    store: PgStore, seeded: Seeded, flag: Inconsistency | None, marks: list[Inconsistency]
+) -> None:
+    """The Upstage adapter flags such an answer unread_target, and it keeps that mark. Whether or not the port flags
+    it, the id an answer gives is what names a revision: the two candidates go to a person together."""
+    revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
+    for week in range(5):
+        _ = add_knowledge(seeded.db, TEAM_A, f"{LUNCH_CLAIM} in week {week}")  # nearer to the lunch claim
+    unread = says("update", target=revision, inconsistency=flag)
+    llm = Judge([claim(), claim(LUNCH, LUNCH_CLAIM)], by_claim({FREEZE_CLAIM: says("same"), LUNCH_CLAIM: unread}))
+
+    result = await judge(ingest(store, llm))
+
+    [_, shown_for_lunch] = llm.shown_ids()
+    assert revision not in shown_for_lunch
+    assert (inconsistencies(result), sources(seeded, revision)) == (marks, [])
+
+
 async def test_an_answer_that_was_inconsistent_already_keeps_its_own_mark(store: PgStore, seeded: Seeded) -> None:
     _ = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
     answers = by_claim({FREEZE_CLAIM: says("new", inconsistency="new_with_target"), LUNCH_CLAIM: says("update")})

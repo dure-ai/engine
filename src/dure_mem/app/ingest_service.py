@@ -254,6 +254,9 @@ class JudgedCandidate:
     None when it named none or one it was not shown; comparison keeps the answer as the judge gave it, so the id to
     show or to store is target's, never comparison's. The one value judging sets in comparison is the inconsistency
     duplicate_target, for a candidate that names a revision another candidate left for the proposal names too.
+    There, and where candidates are attached, a candidate names the revision whose id its answer gives, shown to
+    the judge or not: an answer about a revision the judge did not read still keeps the others from being settled
+    without a person.
     value_changed says that the candidate would change a number, a date, a negation or an exception marker of
     target."""
 
@@ -621,7 +624,8 @@ def _value_changed(draft: ExtractedClaimDraft, verdict: Verdict, target: Existin
 
 def _with_duplicate_targets(judged: Sequence[JudgedCandidate]) -> list[JudgedCandidate]:
     """judged, with duplicate_target as the inconsistency of each candidate that names a revision another of them
-    names too. An answer that was inconsistent already keeps its own.
+    names too. An answer that was inconsistent already keeps its own. As in _repeated_by_all, a candidate names the
+    revision whose id its answer gives, shown to the judge or not.
 
     A proposal that held two candidates for one revision would apply one and drop the other without a word, so such
     candidates may only be rejected. judged is what the attach left for the proposal. The attach takes every
@@ -651,6 +655,8 @@ def _repeated_by_all(judged: Sequence[JudgedCandidate]) -> list[int | None]:
     they would leave it looking like the only candidate that names the revision.
     """
     repeated = [_repeated_revision(one) for one in judged]
+    # The id in the answer, also when the judge was not shown that revision: an answer about a revision it did not
+    # read decides nothing, but with it the candidates do not all repeat the revision, and a person sees them.
     named, repeats = Counter(one.comparison.target_revision_id for one in judged), Counter(repeated)
     return [revision if repeats[revision] == named[revision] else None for revision in repeated]
 
