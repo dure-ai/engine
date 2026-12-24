@@ -610,6 +610,18 @@ async def test_a_refused_call_with_no_ledger_purpose_is_a_bug_not_an_unnamed_mod
             raise NoTimeForCallError("rerank", "2.0 s left before the request's time limit")
 
 
+async def test_a_refused_call_with_no_ledger_purpose_logs_the_id_of_the_record_it_held(
+    store: PgStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    lease = Lease(7, datetime(2026, 1, 1, tzinfo=UTC))
+
+    with pytest.raises(ValueError, match="not a ledger purpose: 'rerank'"):
+        async with service(store).holding(writer(), lease):
+            raise NoTimeForCallError("rerank", "2.0 s left before the request's time limit")
+
+    assert error_lines(caplog) == ["memory_record failed on stored record 7: ValueError"]
+
+
 @pytest.mark.parametrize(
     ("purpose", "call"), [("judge", "judging"), ("embed", "embedding")], ids=["judging", "embedding"]
 )

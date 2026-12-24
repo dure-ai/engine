@@ -482,7 +482,9 @@ class IngestService:
         A model call refused for too little time before the request's limit ends the lease the same way: that call was
         not made, so the record is not queued for judging, and the caller gets NOT_ENOUGH_TIME, which it may send
         again. A call made before it in the request, such as the extraction before judging, keeps its charge.
-        Any other failure leaves the record collected until its lease runs out, and its id is logged."""
+        Any other failure leaves the record collected until its lease runs out, and its id is logged. A refused call
+        whose purpose is not a ledger purpose is such a failure, a bug in the adapter that raised it: its id is logged
+        too, with its lease already ended."""
         hold = LeaseHold(() if lease is None else (lease,))
         try:
             yield hold
@@ -491,12 +493,23 @@ class IngestService:
             raise
         except NoTimeForCallError as e:
             await self._release(caller, hold.leases)
-            raise DureError("NOT_ENOUGH_TIME", _not_enough_time(e.purpose)) from None
+            try:
+                message = _not_enough_time(e.purpose)
+            except ValueError as unnamed:
+                # A sibling except clause does not see an error raised in this one, so it is logged from here.
+                self._log_failure(hold, unnamed)
+                raise
+            raise DureError("NOT_ENOUGH_TIME", message) from None
         except Exception as e:
-            if hold.leases:
-                # Only the class: the message, or that of an error it was raised from, can repeat the recorded text.
-                logger.error("%s failed on stored record %d: %s", TOOL, hold.leases[0].record_id, type(e).__name__)
+            self._log_failure(hold, e)
             raise
+
+    @staticmethod
+    def _log_failure(hold: LeaseHold, error: Exception) -> None:
+        """Log the id of the record a failed request held, so the failure can be traced to it."""
+        if hold.leases:
+            # Only the class: the message, or that of an error it was raised from, can repeat the recorded text.
+            logger.error("%s failed on stored record %d: %s", TOOL, hold.leases[0].record_id, type(error).__name__)
 
     async def _release(self, caller: CallerPrincipal, leases: Sequence[Lease]) -> None:
         """End the lease a stopped request's record holds, whichever of leases (newest first) that is: each release

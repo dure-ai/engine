@@ -165,7 +165,7 @@ def test_the_ledger_purposes_match_the_purpose_check() -> None:
     assert set(get_args(LedgerPurpose)) == sql_check_values("llm_usage_ledger", "purpose")
 
 
-@pytest.mark.parametrize("purpose", ["extract", "judge", "embed"])
+@pytest.mark.parametrize("purpose", get_args(LedgerPurpose))
 async def test_each_purpose_is_stored(pool: AsyncPool, fresh_db: DbUnderTest, purpose: LedgerPurpose) -> None:
     await pg_ledger_sink(pool, TEST_SETTINGS)(replace(ROW, purpose=purpose))
 
