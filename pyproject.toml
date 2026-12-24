@@ -69,7 +69,7 @@ extend-select = ["B", "SIM", "UP", "PL", "C90", "RUF", "PERF", "PIE", "RET", "S"
     "S105", # the throwaway database's password
     "S310", # urlopen on the health URLs of the processes the bench started
     "S311", # a seeded random.Random makes a run repeatable
-    "S603", # the bench starts its own stub, server and load generator; reported for every subprocess call
+    "S603", # the bench starts its own stub, server and load generator
     "S607", # ps, found on PATH
 ]
 
