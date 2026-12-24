@@ -751,13 +751,59 @@ async def test_candidates_that_name_one_revision_are_marked_and_none_is_attached
     assert sources(seeded, revision) == []
 
 
-async def test_two_candidates_that_repeat_one_revision_are_marked_too(store: PgStore, seeded: Seeded) -> None:
+FREEZE_AGAIN = "No deploys at the end of the week"  # another claim drawn from the FREEZE quote
+TWICE = [claim(), claim(text=FREEZE_AGAIN)]
+
+
+async def test_candidates_that_all_repeat_one_revision_attach_the_record_to_it_once(
+    store: PgStore, seeded: Seeded
+) -> None:
     revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
-    twice = [claim(), claim(text="No deploys at the end of the week")]
+    service = ingest(store, Judge(TWICE, says("same")))
+    admitted = await admit(service)
 
-    result = await judge(ingest(store, Judge(twice, says("same"))))
+    result = await judge_admitted(service, admitted)
 
+    # Attaching drops neither candidate, so a proposal would leave a person nothing to decide.
+    assert (answer_of(result).outcome, sources(seeded, revision)) == ("dedup_attached", [admitted.record_id])
+
+
+async def test_candidates_that_repeat_one_revision_that_was_replaced_meanwhile_are_marked(
+    store: PgStore, seeded: Seeded
+) -> None:
+    revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
+
+    def retract() -> None:
+        _ = rows(
+            seeded, "UPDATE knowledge_revisions SET status = 'retracted' WHERE revision_id = %s RETURNING 1", revision
+        )
+
+    result = await judge(ingest(store, Judge(TWICE, says("same"), before_answer=retract)))
+
+    # Neither was attached, so the proposal holds two candidates for one revision after all.
     assert (inconsistencies(result), sources(seeded, revision)) == (["duplicate_target", "duplicate_target"], [])
+
+
+async def test_a_candidate_that_changes_a_revision_keeps_those_that_repeat_it_from_attaching(
+    store: PgStore, seeded: Seeded
+) -> None:
+    revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
+    answers = by_claim({FREEZE_CLAIM: says("same"), FREEZE_AGAIN: says("same"), LUNCH_CLAIM: says("update")})
+
+    result = await judge(ingest(store, Judge([*TWICE, claim(LUNCH, LUNCH_CLAIM)], answers)))
+
+    assert (inconsistencies(result), sources(seeded, revision)) == (["duplicate_target"] * 3, [])
+
+
+async def test_a_candidate_whose_inconsistent_answer_names_a_revision_keeps_one_that_repeats_it_from_attaching(
+    store: PgStore, seeded: Seeded
+) -> None:
+    revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
+    answers = by_claim({FREEZE_CLAIM: says("same"), LUNCH_CLAIM: says("new", inconsistency="new_with_target")})
+
+    result = await judge(ingest(store, Judge([claim(), claim(LUNCH, LUNCH_CLAIM)], answers)))
+
+    assert (inconsistencies(result), sources(seeded, revision)) == (["duplicate_target", "new_with_target"], [])
 
 
 async def test_an_answer_that_was_inconsistent_already_keeps_its_own_mark(store: PgStore, seeded: Seeded) -> None:

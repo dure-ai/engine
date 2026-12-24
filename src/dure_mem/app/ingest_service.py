@@ -253,7 +253,7 @@ class JudgedCandidate:
     read_revision_ids are the revisions the judge was shown for it, nearest first. target is the one it named, and
     None when it named none or one it was not shown; comparison keeps the answer as the judge gave it, so the id to
     show or to store is target's, never comparison's. The one value judging sets in comparison is the inconsistency
-    duplicate_target, for a candidate that names a revision another candidate of the record names too.
+    duplicate_target, for a candidate that names a revision another candidate left for the proposal names too.
     value_changed says that the candidate would change a number, a date, a negation or an exception marker of
     target."""
 
@@ -358,11 +358,11 @@ class IngestService:
         decides it. Call it inside holding, with the LeaseHold that yields.
 
         Each candidate is compared with the NEIGHBOURS nearest active revisions of the record's own scope, at the
-        release pinned here. Candidates that name one revision are marked duplicate_target first. A candidate the
-        judge then calls the same as a revision that quotes the same words, for the claim and for its conditions,
-        joins that revision's sources and needs no proposal; when every candidate does, the record is judged and
-        the answer is dedup_attached. Otherwise the candidates left are handed on as a Judged under a fresh lease,
-        their passage vectors cached for the confirm.
+        release pinned here. A candidate the judge calls the same as a revision that quotes the same words, for the
+        claim and for its conditions, joins that revision's sources and needs no proposal, unless another candidate
+        names the revision without repeating it; when every candidate joins one, the record is judged and the
+        answer is dedup_attached. Otherwise the candidates left are handed on as a Judged under a fresh lease,
+        those that name one revision marked duplicate_target, their passage vectors cached for the confirm.
 
         Every model call is made before anything is written. When one fails, the record waits in judging_pending
         and the answer is queued_for_judging: nothing is kept of a judging that did not end, and no candidate goes
@@ -383,7 +383,7 @@ class IngestService:
             ]
         except LlmUnavailableError as e:
             return await self._wait(caller, admitted.lease, e.reason)
-        pairs = list(zip(_with_duplicate_targets(judged), vectors, strict=True))
+        pairs = list(zip(judged, vectors, strict=True))
         return await self._attach_or_hand_on(caller, admitted, release_id, pairs, hold)
 
     async def _neighbours(
@@ -424,9 +424,10 @@ class IngestService:
     ) -> RecordOutcome | Judged:
         """One transaction: add the record to the sources of the revisions its candidates repeat, then end the
         record as attached, or renew its lease and cache the passage vector of each candidate left. judged pairs
-        each candidate with its passage vector."""
+        each candidate with its passage vector. Those left that name one revision are handed on marked
+        duplicate_target."""
         lease, scope = admitted.lease, admitted.scope
-        repeated = [_repeated_revision(one) for one, _ in judged]
+        repeated = _repeated_by_all([one for one, _ in judged])
         revisions = sorted({revision for revision in repeated if revision is not None})
         capability = InternalCapability("dedup_attach", caller.org_id, "same_quote") if revisions else None
         async with self._store.write_tx(caller, internal_capability=capability) as uow:
@@ -452,7 +453,7 @@ class IngestService:
                     by_key[key],
                     lineage=[LineageInput("record", str(lease.record_id))],
                 )
-        candidates = tuple(one for one, _ in left)
+        candidates = tuple(_with_duplicate_targets([one for one, _ in left]))
         return Judged(renewed, scope, release_id, self._llm.version_tag, candidates, admitted.unclaimed_sentences)
 
     async def _wait(self, caller: CallerPrincipal, lease: Lease, reason: LlmFailureReason) -> RecordOutcome:
@@ -617,12 +618,13 @@ def _value_changed(draft: ExtractedClaimDraft, verdict: Verdict, target: Existin
 
 
 def _with_duplicate_targets(judged: Sequence[JudgedCandidate]) -> list[JudgedCandidate]:
-    """judged, with duplicate_target as the inconsistency of each candidate that names a revision another candidate
-    of the record names too. An answer that was inconsistent already keeps its own.
+    """judged, with duplicate_target as the inconsistency of each candidate that names a revision another of them
+    names too. An answer that was inconsistent already keeps its own.
 
     A proposal that held two candidates for one revision would apply one and drop the other without a word, so such
-    candidates may only be rejected. This is looked at over every candidate before any is attached: attaching the
-    one that repeats the revision would leave the other looking like the only one that names it.
+    candidates may only be rejected. judged is what the attach left for the proposal. The attach takes every
+    candidate that names a revision or none of them (_repeated_by_all), so those left that name one revision are
+    all that named it. Candidates that all repeat a revision are among them when the revision took no source.
     """
     named = Counter(one.comparison.target_revision_id for one in judged)
     return [
@@ -636,6 +638,19 @@ def _with_duplicate_targets(judged: Sequence[JudgedCandidate]) -> list[JudgedCan
 def _names_a_shared_revision(comparison: LlmComparisonResult, named: Mapping[int | None, int]) -> bool:
     revision = comparison.target_revision_id
     return revision is not None and comparison.inconsistency is None and named[revision] > 1
+
+
+def _repeated_by_all(judged: Sequence[JudgedCandidate]) -> list[int | None]:
+    """For each candidate, the revision it only repeats (_repeated_revision), or None when another candidate names
+    that revision without repeating it.
+
+    Candidates that all repeat one revision say nothing it does not, and attaching the record to it once drops none
+    of them. One that would change the revision has to reach a person together with those that repeat it: attached,
+    they would leave it looking like the only candidate that names the revision.
+    """
+    repeated = [_repeated_revision(one) for one in judged]
+    named, repeats = Counter(one.comparison.target_revision_id for one in judged), Counter(repeated)
+    return [revision if repeats[revision] == named[revision] else None for revision in repeated]
 
 
 def _repeated_revision(judged: JudgedCandidate) -> int | None:
