@@ -5,10 +5,10 @@ from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import TypeGuard, TypeIs, cast
 
+from dure_mem.domain.models import Condition
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.upstage.prompts import RATIONALE_CODES, VERDICTS
 from dure_mem.ports.llm import (
-    Condition,
     ExtractedClaimDraft,
     Inconsistency,
     LlmComparisonResult,
@@ -61,14 +61,10 @@ def _claim(item: object) -> ExtractedClaimDraft:
 
 
 def _condition(item: object) -> Condition:
-    fields = _fields(item)
-    if fields is None:
-        raise LlmUnavailableError("invalid_response", "extract: a condition has the wrong shape")
-    match fields.get("key"), fields.get("value"), fields.get("quote_text"):
-        case str() as key, str() as value, str() as quote:
-            return Condition(key, value, quote)
-        case _:
-            raise LlmUnavailableError("invalid_response", "extract: a condition has the wrong shape")
+    try:
+        return Condition.from_json(item)
+    except ValueError:
+        raise LlmUnavailableError("invalid_response", "extract: a condition has the wrong shape") from None
 
 
 def _fields(value: object) -> Mapping[str, object] | None:

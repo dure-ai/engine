@@ -55,12 +55,14 @@ SETTLE_S = 5.0
 # A read transaction runs READ ONLY; a write transaction may write, and a write lost at COMMIT may have committed.
 type TxMode = Literal["read", "write"]
 
-# A write runs in READ COMMITTED whatever the server's default. Under REPEATABLE READ the snapshot is taken by the
+# Both modes run in READ COMMITTED whatever the server's default. Under REPEATABLE READ the snapshot is taken by the
 # first statement, before any lock wait, so a write that waited for a lock (the content lock of memory_record, a
-# record's row lock, the release pointer) would not see what the lock's previous holder committed.
+# record's row lock, the release pointer) would not see what the lock's previous holder committed. A read relies on
+# each statement taking its own snapshot too: recall's final read must leave out a revision retracted after the
+# searches that came before it in the same transaction.
 _BEGIN: Mapping[TxMode, sql.SQL] = MappingProxyType(
     {
-        "read": sql.SQL("SET TRANSACTION READ ONLY"),
+        "read": sql.SQL("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY"),
         "write": sql.SQL("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"),
     }
 )

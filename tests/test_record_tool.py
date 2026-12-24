@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import AsyncIterator, Sequence
+from functools import partial
 from typing import override
 
 import anyio
@@ -25,7 +26,7 @@ from dure_mem.ports.llm import ExtractedClaimDraft, LlmComparisonResult
 from tests.auth_world import MemoryAudit, World
 from tests.db import DbUnderTest
 from tests.knowledge_db import add_knowledge
-from tests.mcp_http_client import apost, rpc, serving
+from tests.mcp_http_client import answer, apost, call_tool, rpc, serving
 from tests.record_world import KEY, TEXT, Proposing
 from tests.store_db import add_org, open_store
 from tests.untyped import JsonObject, json_list, json_object
@@ -108,15 +109,7 @@ async def client(
         yield c
 
 
-async def call(client: AsyncClient, token: str, arguments: dict[str, object]) -> JsonObject:
-    response = await apost(client, rpc("tools/call", {"name": "memory_record", "arguments": arguments}, 3), token)
-    assert response.status_code == 200
-    return json_object(response.json()["result"])
-
-
-def answer(result: JsonObject) -> JsonObject:
-    assert result.get("isError") is not True, result
-    return json_object(result["structuredContent"])
+call = partial(call_tool, "memory_record")
 
 
 def error_code(result: JsonObject) -> object:

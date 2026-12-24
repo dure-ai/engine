@@ -6,12 +6,12 @@ import psycopg
 import pytest
 
 from dure_mem.domain.access import can_see_scope
-from dure_mem.domain.models import CallerPrincipal, ScopeRef
+from dure_mem.domain.models import CallerPrincipal, Condition, ScopeRef
 from dure_mem.errors import StoreAccessError, StoreError
 from dure_mem.infra.hash_embedder import HASH_MODEL
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.embedder import EMBEDDING_DIM, Vector
-from dure_mem.ports.llm import Condition, ExistingKnowledgeBrief
+from dure_mem.ports.llm import ExistingKnowledgeBrief
 from tests.knowledge_db import add_knowledge, index_seeded, vector_of
 from tests.store_db import Seeded, add_release, buckets, caller, callers, current_release
 

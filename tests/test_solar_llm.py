@@ -16,7 +16,7 @@ import pytest
 
 from dure_mem.config import CHAT_MIN_SECONDS_LEFT, LlmSettings, UpstageEndpoint
 from dure_mem.domain.gates import quote_span
-from dure_mem.domain.models import ScopeRef
+from dure_mem.domain.models import Condition, ScopeRef
 from dure_mem.errors import LlmUnavailableError, NoTimeForCallError
 from dure_mem.infra.upstage import pricing
 from dure_mem.infra.upstage.fake import FakeLlm
@@ -28,7 +28,6 @@ from dure_mem.ports.deadline import REQUEST_DEADLINE
 from dure_mem.ports.ledger import LedgerRow, TokenUsage
 from dure_mem.ports.llm import (
     Comparison,
-    Condition,
     ExistingKnowledgeBrief,
     ExtractedClaimDraft,
     Extraction,

@@ -24,6 +24,7 @@ from dure_mem.infra.postgres.uow import PgStore
 from tests.async_barrier import Barrier
 from tests.auth_world import World
 from tests.db import SQL_DIR, DbUnderTest, temporary_database, with_db
+from tests.recall_db import RecallSeed, open_seed
 from tests.store_db import Seeded, open_store, seed
 
 APP_PASSWORD = "dure-app-test-password"
@@ -97,6 +98,13 @@ async def store(seeded: Seeded) -> AsyncIterator[PgStore]:
     """An app-role store on the seeded database, with the short test timeouts."""
     async with open_store(seeded.db.app_url) as (pg_store, _):
         yield pg_store
+
+
+@pytest.fixture
+async def recall_seed(seeded: Seeded) -> AsyncIterator[RecallSeed]:
+    """Indexed recall passages on the seeded database, written as confirm writes them."""
+    async with open_seed(seeded.db) as seed_on_db:
+        yield seed_on_db
 
 
 @pytest.fixture

@@ -1,4 +1,4 @@
-"""Identity and scope values. Standard library only.
+"""Identity and scope values, and the parts of knowledge every layer passes around. Standard library only.
 
 Each value checks its fields at construction and reports every problem at once, so ordinary code cannot
 build an invalid principal, scope or capability. Ids follow the NameRules of domain/principals.py, the same
@@ -8,7 +8,7 @@ rules the operator commands apply, and other fields must be one of their Literal
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Literal, get_args
+from typing import Literal, Self, get_args
 
 from dure_mem.domain.principals import ORG_ID, ORG_WIDE_OWNER, PRINCIPAL_ID, TEAM_ID, NameRule
 from dure_mem.domain.tokens import ALL_SCOPES, ROLES, TOKEN_KINDS, Role, Scope, TokenKind
@@ -128,6 +128,29 @@ class KnowledgeRevision:
     scope: ScopeRef
     claim_text: str
     quote_text: str
+
+
+@dataclass(frozen=True)
+class Condition:
+    """One condition or exception of a claim. Strict JSON schemas allow no free-key objects, so in JSON it is an
+    array item {key, value, quote_text}: in the model's answer, in knowledge_revisions.conditions and in a tool's
+    answer alike."""
+
+    key: str
+    value: str
+    quote_text: str  # copied from the same text as its claim's quote_text
+
+    def to_json(self) -> dict[str, str]:
+        return {"key": self.key, "value": self.value, "quote_text": self.quote_text}
+
+    @classmethod
+    def from_json(cls, item: object) -> Self:
+        """Raises ValueError when item is not an object with string key, value and quote_text."""
+        match item:
+            case {"key": str(key), "value": str(value), "quote_text": str(quote)}:
+                return cls(key, value, quote)
+            case _:
+                raise ValueError("a condition is not an object with string key, value and quote_text")
 
 
 # The shortest key the engine accepts: HMAC-SHA256 gains nothing from a longer one, and a shorter one is weaker.

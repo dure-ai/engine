@@ -12,12 +12,11 @@ from typing import Literal, get_args, override
 import anyio
 import psycopg
 import pytest
-from psycopg import sql
 
 from dure_mem.app import ingest_service
 from dure_mem.app.ingest_service import Admitted, IngestService, LeaseHold, RecordOutcome
 from dure_mem.config import LlmSettings, PoolSettings, UpstageEndpoint
-from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
+from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac
 from dure_mem.domain.tokens import Scope
 from dure_mem.errors import DureError, LlmFailureReason, NoTimeForCallError, StoreAccessError, StoreError
@@ -29,13 +28,13 @@ from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.transport import HttpResponse
 from dure_mem.ports.deadline import REQUEST_DEADLINE
 from dure_mem.ports.ledger import LedgerPurpose
-from dure_mem.ports.llm import Condition, ExtractedClaimDraft, Extraction, LlmPort
+from dure_mem.ports.llm import ExtractedClaimDraft, Extraction, LlmPort
 from dure_mem.ports.store import Lease, LiveRecord, NewRecord, RecordWriter
 from tests.async_barrier import Barrier
 from tests.auth_world import MemoryAudit
 from tests.db import DbUnderTest
 from tests.solar_doubles import API_KEY, PROMPT_HMAC, Script, rig
-from tests.store_db import Seeded, caller, open_store, slow_commits_of
+from tests.store_db import Seeded, caller, default_to_repeatable_read, open_store, slow_commits_of
 
 KEY = HmacKey("test-key-1", b"k" * 32)
 TEXT = "Deploys stop on Thursdays. Hotfixes are the exception."
@@ -732,15 +731,6 @@ async def test_another_teams_record_cannot_be_marked(seeded: Seeded, store: PgSt
 
 
 LONG_LOCKS = PoolSettings(min_size=2, max_size=2, checkout_timeout_s=5.0, lock_timeout_s=5.0)
-
-
-def default_to_repeatable_read(db: DbUnderTest) -> None:
-    with psycopg.connect(db.migrator_url, autocommit=True) as conn:
-        _ = conn.execute(
-            sql.SQL("ALTER DATABASE {} SET default_transaction_isolation TO 'repeatable read'").format(
-                sql.Identifier(db.name)
-            )
-        )
 
 
 async def wait_for_advisory_lock_wait(db: DbUnderTest) -> None:

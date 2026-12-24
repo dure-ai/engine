@@ -13,10 +13,12 @@ from typing import Literal, Protocol
 from dure_mem.domain.access import Admission
 from dure_mem.domain.models import (
     CallerPrincipal,
+    Condition,
     HmacKey,
     InternalCapability,
     KnowledgeRevision,
     ScopeRef,
+    ScopeType,
 )
 from dure_mem.errors import LlmFailureReason
 from dure_mem.ports.embedder import Vector
@@ -47,10 +49,37 @@ class Neighbour:
     cosine_distance: float  # 0 for the same direction, up to 2 for the opposite one
 
 
+@dataclass(frozen=True)
+class KeywordHit:
+    revision_id: int
+    score: float  # BM25 over the rows the search covered; only comparable within one search
+
+
+# decision_records.decision_mode: who confirmed a revision, the engine or a person.
+DecisionMode = Literal["auto", "human"]
+
+
+@dataclass(frozen=True)
+class RecalledRevision:
+    """A revision as memory_recall answers with it. The scope travels with it, so the check before the answer leaves
+    can compare each item with the caller."""
+
+    revision_id: int
+    knowledge_id: int
+    scope: ScopeRef
+    claim_text: str
+    quote_text: str
+    conditions: tuple[Condition, ...]
+    source_record_ids: tuple[int, ...]
+    external_source_ids: tuple[str, ...]
+    decision_mode: DecisionMode  # of the decision that confirmed it
+
+
 class ReleaseReader(Protocol):
     async def current_id(self) -> int:
-        """The caller's org release that the request pins. Read it once at the start of a request and pass it
-        to every query of that request."""
+        """The caller's org release that the request pins. Read it once per request, as the first statement of the
+        transaction the request reads in, and pass it to every query of that request. A request may do work that
+        reads nothing before it, such as embedding a query."""
         ...
 
 
@@ -61,6 +90,16 @@ class KnowledgeReader(Protocol):
 
     async def get(self, revision_id: int, release_id: int) -> KnowledgeRevision | None:
         """None both when the revision does not exist and when the caller may not see it."""
+        ...
+
+    async def recalled(self, revision_ids: Collection[int], release_id: int) -> list[RecalledRevision]:
+        """Those of revision_ids that are still active, live at release_id and in the caller's own scopes, in no
+        particular order; an id that is not is left out. Admin review does not widen it. memory_recall builds its answer from this read only, and makes it last,
+        so a revision retracted, held or deleted after its search is not answered.
+
+        Raises StoreError for a returned revision whose adding release has no decision record. The schema requires
+        one for every confirm release, so such a revision was added by some other release, which is a data error. It
+        fails the whole read, even when the revision is a candidate the answer would not have kept."""
         ...
 
 
@@ -221,11 +260,27 @@ class RevisionIndex(Protocol):
 
 
 class RevisionSearch(Protocol):
-    """Search over the indexed revisions the caller may see."""
+    """Search over the indexed revisions in the caller's own scopes: its personal scope, its team's and its org's.
+    Admin review does not widen a search. scope_type narrows a search to the caller's own scope of that type; it never
+    names a scope, so it cannot widen one. Both searches apply the caller's scopes, scope_type and the release before
+    they rank or limit, so a row the caller may not see neither takes a place nor moves a score."""
 
-    async def nearest(self, emb: Vector, release_id: int, *, model: str, k: int) -> list[Neighbour]:
-        """The k active revisions live at release_id, visible to the caller and embedded by model, closest to emb
-        by cosine distance, closest first, and by revision_id on a tie. The search is exact.
+    async def by_terms(
+        self, terms: Collection[str], release_id: int, *, scope_type: ScopeType | None = None, k: int
+    ) -> list[KeywordHit]:
+        """The k revisions with the best BM25 score for terms, best first, by revision_id on a tie: active, live
+        at release_id, in the caller's own scopes, indexed, and of scope_type when it is given. The document count, the
+        average length and each term's document frequency are counted over exactly those revisions, at the same
+        moment, so adding or removing a row outside them changes no score. Each distinct term counts once. No terms
+        give no hits. Raises TypeError for a single str, which would otherwise be read as its letters."""
+        ...
+
+    async def nearest(
+        self, emb: Vector, release_id: int, *, model: str, k: int, scope_type: ScopeType | None = None
+    ) -> list[Neighbour]:
+        """The k active revisions live at release_id, in the caller's own scopes, embedded by model and of scope_type
+        when it is given, closest to emb by cosine distance, closest first, and by revision_id on a tie. The search is
+        exact.
 
         Raises ValueError for a query vector the store cannot compare, a zero vector included: its distance to
         anything is undefined. The embedder never answers one (it fails the call instead), so a zero query here is
@@ -353,9 +408,10 @@ class StorePort(Protocol):
     async def read[T](
         self, caller: CallerPrincipal, block: Callable[[UnitOfWork], Awaitable[T]], *, admin_review: bool = False
     ) -> T:
-        """Run block in a read-only transaction, at the server's default isolation, and return what it returns; a
-        write through the unit of work fails with a StoreError. When the connection is lost, block runs once more on
-        a new connection, so it must have no effect outside the transaction. A second loss in a row raises a
+        """Run block in a read-only transaction and return what it returns; a write through the unit of work fails
+        with a StoreError. The transaction runs in READ COMMITTED whatever the server's default, so each statement
+        sees what committed before it started. When the connection is lost, block runs once more on a new
+        connection, so it must have no effect outside the transaction. A second loss in a row raises a
         retryable ConnectionLostError. A session the server ended because the block sat idle is not run again, and
         its ConnectionLostError is not retryable. A cancelled block is not run again."""
         ...

@@ -31,7 +31,7 @@ from dure_mem.domain.gates import (
     same_quote,
     values_preserved,
 )
-from dure_mem.domain.models import CallerPrincipal, HmacKey, InternalCapability, ScopeRef, ScopeType
+from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, InternalCapability, ScopeRef, ScopeType
 from dure_mem.domain.terms import passage_text
 from dure_mem.domain.text_norm import content_hmac, embed_text_hmac, fold_whitespace, nfc, quote_norm_hmac
 from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError, NoTimeForCallError
@@ -39,7 +39,6 @@ from dure_mem.ports.audit import ROLE_REFUSAL, SCOPE_REFUSAL, AuditPort, EntryRe
 from dure_mem.ports.embedder import EmbedderPort, Vector
 from dure_mem.ports.ledger import LedgerPurpose
 from dure_mem.ports.llm import (
-    Condition,
     ExistingKnowledgeBrief,
     ExtractedClaimDraft,
     LlmComparisonResult,
@@ -203,7 +202,7 @@ def _candidate_json(candidate: CandidateView) -> dict[str, object]:
         "claim_id": candidate.claim_id,
         "claim_text": candidate.claim_text,
         "quote_text": candidate.quote_text,
-        "conditions": [{"key": c.key, "value": c.value, "quote_text": c.quote_text} for c in candidate.conditions],
+        "conditions": [c.to_json() for c in candidate.conditions],
         "verdict": candidate.verdict,
         "confidence": candidate.confidence,
         "inconsistency": candidate.inconsistency,
