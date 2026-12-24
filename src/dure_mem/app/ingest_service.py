@@ -436,7 +436,7 @@ class IngestService:
         async with self._store.write_tx(caller, internal_capability=capability) as uow:
             attached = await uow.revision_sources.attach(lease, revisions) if revisions else frozenset[int]()
             # A revision that was replaced, held or retracted since it was read takes no source. Its candidate stays
-            # for the proposal, whose confirm finds the revision stale.
+            # for the proposal: a confirm must find that revision stale.
             left = [pair for pair, revision in zip(judged, repeated, strict=True) if revision not in attached]
             if not left:
                 held = await uow.records.mark_attached(lease)

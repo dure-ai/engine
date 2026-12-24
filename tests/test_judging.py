@@ -750,7 +750,7 @@ async def test_a_revision_that_is_replaced_while_the_judge_answers_is_left_for_a
 
     result = only(await judge(ingest(store, Judge([claim()], says("same"), before_answer=retract))))
 
-    # The answer was about a revision that is no longer current: the proposal keeps it, and its confirm finds it stale.
+    # The answer was about a revision that is no longer current: the proposal keeps it, for a confirm to find stale.
     assert (result.comparison.target_revision_id, sources(seeded, revision)) == (revision, [])
     assert [state for state, _, _ in record_states(seeded)] == ["collected"]
 

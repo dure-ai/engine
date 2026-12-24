@@ -748,8 +748,8 @@ class PgRevisionSources:
             if not revision_ids:
                 return frozenset()
             held, params = _held(self._admission, lease)
-            # The row lock is taken first and kept: a delete of the record locks the same row before it looks for
-            # the revisions that rest on the record.
+            # The row lock is taken first and kept. A delete of the record must lock the same row before it looks
+            # for the revisions that rest on the record, so that it waits for this transaction and finds them.
             lock = sql.SQL("SELECT org_id, scope_type, owner_id FROM raw_records WHERE {} FOR NO KEY UPDATE")
             match await self._session.rows(lock.format(held), params, _RecordScope):
                 case [record]:

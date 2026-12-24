@@ -137,7 +137,8 @@ class RecordWriter(Protocol):
 
     async def renew(self, lease: Lease) -> Lease | None:
         """A fresh lease on the same record, or None when the lease is no longer held: another request took the
-        record over, or it is no longer collected. Taken before judging starts, so that only the holder judges."""
+        record over, or it is no longer collected. Taken where one step on the record ends and the next starts,
+        before judging and before the proposal, so that only the holder goes on."""
         ...
 
     async def mark_judging_pending(self, lease: Lease, reason: LlmFailureReason) -> bool:
@@ -240,8 +241,8 @@ class RevisionSearch(Protocol):
 
 
 class RevisionSources(Protocol):
-    """The source records of revisions: the records whose text says what a revision says. A delete finds the
-    revisions that rest on a record here."""
+    """The source records of revisions: the records whose text says what a revision says. A delete of a record
+    must find the revisions that rest on it here."""
 
     async def attach(self, lease: Lease, revision_ids: Collection[int]) -> frozenset[int]:
         """Add the leased record to the sources of each of revision_ids that is still current (active, and closed
@@ -249,8 +250,8 @@ class RevisionSources(Protocol):
         the record is returned too. A revision that is not returned was replaced, held, retracted or deleted since
         it was read, or is in another scope.
 
-        The record's row stays locked until the transaction ends, so a delete of the record waits and then finds
-        these revisions. Nothing is added, and no id is returned, when the lease is no longer held or the record is
+        The record's row stays locked until the transaction ends. A delete of the record must lock that row before
+        it looks for the revisions that rest on the record: it then waits, and finds these. Nothing is added, and no id is returned, when the lease is no longer held or the record is
         not in one of the caller's own scopes. Raises StoreAccessError when the transaction does not hold the
         dedup_attach capability.
         """
