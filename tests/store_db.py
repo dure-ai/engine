@@ -192,6 +192,16 @@ async def open_store(
         await close_pool(pool)
 
 
+def default_to_repeatable_read(db: DbUnderTest) -> None:
+    """Make REPEATABLE READ the default isolation of db's new sessions, as a server may be configured."""
+    with psycopg.connect(db.migrator_url, autocommit=True) as conn:
+        _ = conn.execute(
+            sql.SQL("ALTER DATABASE {} SET default_transaction_isolation TO 'repeatable read'").format(
+                sql.Identifier(db.name)
+            )
+        )
+
+
 def terminate_backend(migrator_url: str, pid: int) -> None:
     """End one backend's session from another session, and wait until it has exited."""
     with psycopg.connect(migrator_url, autocommit=True) as conn:

@@ -27,7 +27,14 @@ from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.embedder import EmbeddedPassages, EmbeddedQuery
 from dure_mem.ports.store import KeywordHit, RecalledRevision
 from tests.recall_db import ACME, BOB_PERSONAL, TEAM_A, RecallSeed, retract
-from tests.store_db import Seeded, caller, current_release, terminate_app_connections
+from tests.store_db import (
+    Seeded,
+    caller,
+    current_release,
+    default_to_repeatable_read,
+    open_store,
+    terminate_app_connections,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -176,6 +183,22 @@ async def test_a_revision_retracted_after_the_searches_is_not_answered(
 ) -> None:
     recall = await service.recall(BOB, "deploy freeze friday", k=6)
 
+    assert passages["freeze"] not in ids(recall)
+    assert passages["window"] in ids(recall)
+
+
+@pytest.mark.usefixtures("freeze_retracted_before_the_final_read")
+async def test_a_revision_retracted_after_the_searches_is_not_answered_under_a_repeatable_read_default(
+    seeded: Seeded, passages: dict[str, int]
+) -> None:
+    """The final read takes a snapshot of its own, whatever isolation the server gives a transaction by default."""
+    default_to_repeatable_read(seeded.db)
+    async with open_store(seeded.db.app_url) as (store, pool):
+        async with pool.connection() as conn:
+            [(default,)] = await (await conn.execute("SHOW default_transaction_isolation")).fetchall()
+        recall = await RecallService(store, HashEmbedder()).recall(BOB, "deploy freeze friday", k=6)
+
+    assert default == "repeatable read"
     assert passages["freeze"] not in ids(recall)
     assert passages["window"] in ids(recall)
 

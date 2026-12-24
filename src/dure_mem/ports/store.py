@@ -408,9 +408,10 @@ class StorePort(Protocol):
     async def read[T](
         self, caller: CallerPrincipal, block: Callable[[UnitOfWork], Awaitable[T]], *, admin_review: bool = False
     ) -> T:
-        """Run block in a read-only transaction, at the server's default isolation, and return what it returns; a
-        write through the unit of work fails with a StoreError. When the connection is lost, block runs once more on
-        a new connection, so it must have no effect outside the transaction. A second loss in a row raises a
+        """Run block in a read-only transaction and return what it returns; a write through the unit of work fails
+        with a StoreError. The transaction runs in READ COMMITTED whatever the server's default, so each statement
+        sees what committed before it started. When the connection is lost, block runs once more on a new
+        connection, so it must have no effect outside the transaction. A second loss in a row raises a
         retryable ConnectionLostError. A session the server ended because the block sat idle is not run again, and
         its ConnectionLostError is not retryable. A cancelled block is not run again."""
         ...
