@@ -18,6 +18,9 @@
 /ruff.toml @HJinS @Jh-jaehyuk @sunm2n
 /.ruff.toml @HJinS @Jh-jaehyuk @sunm2n
 /pyrightconfig.json @HJinS @Jh-jaehyuk @sunm2n
+# zizmor reads either from the root or from .github/, and an ignore or a disabled audit there turns its check off.
+/zizmor.yml @HJinS @Jh-jaehyuk @sunm2n
+/zizmor.yaml @HJinS @Jh-jaehyuk @sunm2n
 
 # The Postgres service CI starts, an override file docker compose would merge into it, and the .env it reads.
 /compose*.yaml @HJinS @Jh-jaehyuk @sunm2n
