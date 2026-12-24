@@ -9,7 +9,9 @@ Every method takes the job's judging_retry capability and refuses any other with
 reaches these rows across scopes.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Literal, Protocol
 
 from dure_mem.domain.models import CallerPrincipal, InternalCapability, ScopeRef
@@ -19,13 +21,14 @@ from dure_mem.ports.store import Lease
 # abandoned: a collected record whose lease ran out with no request left working on it (a cancel, a crash, a database
 # error after the record committed). Nothing is known about the provider, so its retry is not one of the timed ones.
 # retry_time_limit: a retry that did not finish within its own time bound.
-# retry_error: a retry that failed for a reason other than the model's answer, such as a database error.
+# retry_error: a retry that failed for a reason other than the model's answer, such as a database error, or that left
+# the record leased without putting it back, such as when the server stopped.
 # author_unreachable: the record's author is gone, or no longer writes to the record's scope, so no retry can run as
 # them; the record waits for an admin.
 RetryCode = Literal["abandoned", "retry_time_limit", "retry_error", "author_unreachable"]
 
-# How many timed retries a record gets before it waits for an admin.
-TIMED_RETRIES = 3
+# How long a record waits before each of its timed retries. Once it has had them all, it waits for an admin.
+TIMED_WAITS = (timedelta(minutes=1), timedelta(minutes=10), timedelta(hours=1))
 
 
 @dataclass(frozen=True)
@@ -51,7 +54,7 @@ class AdminNotice:
 
     org_id: str
     record_id: int
-    code: str
+    code: str | None
     retry_count: int
 
 
@@ -61,9 +64,11 @@ class RetryQueue(Protocol):
         ...
 
     async def sweep(self, capability: InternalCapability) -> int:
-        """Move the org's collected records whose lease ran out with no request working on them to judging_pending,
-        as abandoned and due now. A request that took the record over in time keeps it: the move compares the lease.
-        Returns how many moved."""
+        """Move the org's collected records whose lease ran out with no request working on them to judging_pending.
+        A record that has not been retried yet moves as abandoned and is due now. One that has was left by a retry
+        that did not put it back: it moves as retry_error and waits like any failed retry, so a record that keeps
+        failing that way still ends with an admin. A request that took the record over in time keeps it: the move
+        compares the lease. Returns how many moved."""
         ...
 
     async def claim_due(self, capability: InternalCapability, *, limit: int) -> list[DueRecord]:
@@ -73,13 +78,16 @@ class RetryQueue(Protocol):
         moved to wait for an admin as author_unreachable."""
         ...
 
-    async def requeue(self, capability: InternalCapability, lease: Lease, code: RetryCode) -> bool:
+    async def requeue(self, capability: InternalCapability, leases: Sequence[Lease], code: RetryCode) -> bool:
         """Put a record whose retry failed for code back to wait, counted like a model failure: due after its next
-        timed wait, or for an admin once its timed retries are spent. It matches the lease, or a lease the retry has
-        already ended that no request has taken since; False, changing nothing, when another request holds it."""
+        timed wait, or for an admin once its timed retries are spent. leases are all those the retry may hold on the
+        one record, since the newest may be one whose COMMIT did not go through. It matches whichever of them the
+        record holds, or a lease the retry has already ended that no request has taken since. False, changing nothing,
+        when it holds none of them: another request has it, or it is no longer collected."""
         ...
 
     async def take_notices(self, capability: InternalCapability) -> list[AdminNotice]:
         """The org's records that wait for an admin and have not been reported, each marked reported as it is
-        returned, so each is reported once."""
+        returned. So each is reported at most once: one whose notice then fails to go out is not returned again, and
+        an admin still finds it among the waiting records."""
         ...

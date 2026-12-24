@@ -16,9 +16,17 @@ from dure_mem.app.ingest_service import Admitted, IngestService, Judged, RecordO
 from dure_mem.app.judging_retry import JudgingRetry, RetrySettings, log_admin_notice
 from dure_mem.domain.models import CallerPrincipal, HmacKey, InternalCapability, ScopeRef, ScopeType
 from dure_mem.domain.tokens import Role, Scope
-from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError, NoTimeForCallError, StoreAccessError
+from dure_mem.errors import (
+    DureError,
+    LlmFailureReason,
+    LlmUnavailableError,
+    NoTimeForCallError,
+    StoreAccessError,
+    StoreError,
+)
 from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.pool import AsyncPool
+from dure_mem.infra.postgres.repos import PgEmbedCache
 from dure_mem.infra.postgres.retry_queue import PgRetryQueue, author_caller
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.upstage.fake import FakeLlm
@@ -31,7 +39,8 @@ from dure_mem.ports.llm import (
     LlmCallMeta,
     LlmComparisonResult,
 )
-from dure_mem.ports.retry import AdminNotice
+from dure_mem.ports.retry import AdminNotice, RetryCode
+from dure_mem.ports.store import Lease
 from tests.async_barrier import Barrier
 from tests.auth_world import MemoryAudit, World
 from tests.knowledge_db import add_knowledge
@@ -140,6 +149,14 @@ class Judging:
             if not await uow.records.mark_judged(admitted.lease):
                 raise AssertionError("the judge lost its lease")
         return RecordOutcome("no_change", admitted.record_id)
+
+
+class LosingQueue(PgRetryQueue):
+    """A queue whose requeue fails, as when the database is away, so a failed retry leaves its record leased."""
+
+    @override
+    async def requeue(self, capability: InternalCapability, leases: Sequence[Lease], code: RetryCode) -> bool:
+        raise StoreError("scripted")
 
 
 @dataclass
@@ -366,6 +383,35 @@ async def test_a_record_left_by_a_request_refused_for_time_is_retried_without_co
     assert (len(judge.seen), rig.state(record_id)) == (1, ("judged", "abandoned", 0))
 
 
+async def test_a_record_a_retry_left_leased_takes_its_next_timed_wait(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    judge = Judging(rig.store, before=[RuntimeError("judging broke")])
+    await JudgingRetry(LosingQueue(rig.pool), rig.ingest(StepLlm()), judge, rig.notices).visit("acme-org")
+    assert rig.state(record_id) == ("collected", "llm_error", 1)
+    rig.make_due(record_id)
+
+    swept = await PgRetryQueue(rig.pool).sweep(retry_capability())
+
+    assert (swept, rig.state(record_id), rig.wait_minutes(record_id)) == (1, ("judging_pending", "retry_error", 1), 10)
+
+
+async def test_a_record_every_retry_leaves_leased_ends_with_an_admin(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.abandon(record_id)
+    judge = Judging(rig.store, before=[RuntimeError("judging broke") for _ in range(10)])
+    job = JudgingRetry(LosingQueue(rig.pool), rig.ingest(StepLlm()), judge, rig.notices)
+
+    # Each round lets a lease run out or a wait pass, whichever the record is in. The retry of the abandoned record is
+    # not counted, so four retries end with an admin; ten rounds would let more of them run.
+    for _ in range(10):
+        if rig.wait_minutes(record_id) is not None:
+            rig.make_due(record_id)
+        await job.visit("acme-org")
+
+    assert (len(judge.seen), rig.notices.got) == (4, [AdminNotice("acme-org", record_id, "retry_error", 3)])
+
+
 async def test_a_record_whose_lease_ran_out_waits_as_abandoned_and_due_now(rig: Rig) -> None:
     record_id = await rig.waiting()
     rig.abandon(record_id)
@@ -491,6 +537,37 @@ async def test_a_retry_that_fails_while_judging_waits_counted(rig: Rig) -> None:
     assert (rig.state(record_id), rig.wait_minutes(record_id)) == (("judging_pending", "retry_error", 1), 10)
 
 
+async def test_a_refusal_from_the_proposal_step_waits_counted_and_leaves_the_retry_beside_it_running(rig: Rig) -> None:
+    team = await rig.waiting()
+    personal = await rig.waiting(scope="personal")
+    rig.make_due(team, personal)
+    judge = Judging(rig.store, before=[DureError("STALE_CHANGE_SET", "scripted"), lambda: anyio.sleep(0.2)])
+
+    await rig.job(StepLlm(), judge).visit("acme-org")
+
+    assert sorted((str(status), str(code)) for status, code, _ in (rig.state(team), rig.state(personal))) == [
+        ("judged", "llm_error"),
+        ("judging_pending", "retry_error"),
+    ]
+
+
+async def test_a_retry_whose_renewed_lease_was_never_committed_waits_counted(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+
+    # Judging renews the lease and then caches the passage in the same transaction, so this rolls the renewal back.
+    async def fail(*_: object, **__: object) -> bool:
+        raise StoreError("scripted")
+
+    monkeypatch.setattr(PgEmbedCache, "put", fail)
+
+    await rig.job(StepLlm(), Judging(rig.store)).visit("acme-org")
+
+    assert (rig.state(record_id), rig.wait_minutes(record_id)) == (("judging_pending", "retry_error", 1), 10)
+
+
 async def test_the_log_of_a_failed_retry_names_the_record_and_not_the_text(
     rig: Rig, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -514,6 +591,27 @@ async def test_one_failed_retry_does_not_stop_the_other_in_the_same_visit(rig: R
     await rig.job(StepLlm(), Judging(rig.store, before=[RuntimeError("first"), None])).visit("acme-org")
 
     assert sorted(str(rig.state(r)[0]) for r in (team, personal)) == ["judged", "judging_pending"]
+
+
+async def test_a_notice_that_cannot_be_sent_does_not_stop_the_others(
+    rig: Rig, caplog: pytest.LogCaptureFixture
+) -> None:
+    ids = {await rig.waiting("invalid_response"), await rig.waiting("invalid_response", scope="personal")}
+    sent: list[int] = []
+
+    async def notify(notice: AdminNotice) -> None:
+        sent.append(notice.record_id)
+        if len(sent) == 1:
+            raise RuntimeError(TEXT)
+
+    job = JudgingRetry(PgRetryQueue(rig.pool), rig.ingest(StepLlm()), Judging(rig.store), notify)
+    with caplog.at_level(logging.ERROR):
+        await job.visit("acme-org")
+
+    assert set(sent) == ids
+    assert [r.getMessage() for r in caplog.records] == [
+        f"judging retry could not tell an admin about record {sent[0]}: RuntimeError"
+    ]
 
 
 # Who the retry runs as
@@ -571,6 +669,57 @@ async def test_a_visit_to_one_org_leaves_another_orgs_records_alone(rig: Rig) ->
     await rig.job(StepLlm(), Judging(rig.store)).visit("acme-org")
 
     assert rig.state(record_id) == ("judging_pending", "llm_error", 0)
+
+
+async def test_a_sweep_of_one_org_leaves_another_orgs_records_alone(rig: Rig) -> None:
+    record_id = await rig.waiting(who=writer(org="globex-org"))
+    rig.abandon(record_id)
+
+    swept = await PgRetryQueue(rig.pool).sweep(retry_capability())
+
+    assert (swept, rig.state(record_id)[0]) == (0, "collected")
+
+
+async def test_a_record_is_reported_for_its_own_org_only(rig: Rig) -> None:
+    record_id = await rig.waiting("invalid_response", who=writer(org="globex-org"))
+    job = rig.job(StepLlm(), Judging(rig.store))
+
+    await job.visit("acme-org")
+    reported_for_acme = list(rig.notices.got)
+    await job.visit("globex-org")
+
+    assert (reported_for_acme, rig.notices.got) == (
+        [],
+        [AdminNotice("globex-org", record_id, "invalid_response", 0)],
+    )
+
+
+async def test_an_org_whose_visit_fails_does_not_stop_the_next(rig: Rig) -> None:
+    class AcmeDown(PgRetryQueue):
+        @override
+        async def sweep(self, capability: InternalCapability) -> int:
+            if capability.org_id == "acme-org":
+                raise StoreError("scripted")
+            return await super().sweep(capability)
+
+    record_id = await rig.waiting(who=writer(org="globex-org"))
+    rig.make_due(record_id)
+
+    await JudgingRetry(AcmeDown(rig.pool), rig.ingest(StepLlm()), Judging(rig.store), rig.notices).visit_all()
+
+    assert rig.state(record_id)[0] == "judged"
+
+
+async def test_a_failed_retry_does_not_pull_back_a_record_a_request_took_over(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    [claimed] = await PgRetryQueue(rig.pool).claim_due(retry_capability(), limit=1)
+    rig.make_due(record_id)  # the retry's lease runs out
+    assert isinstance(await rig.ingest(StepLlm()).record(writer(), TEXT), Admitted)
+
+    requeued = await PgRetryQueue(rig.pool).requeue(retry_capability(), [claimed.lease], "retry_error")
+
+    assert (requeued, rig.state(record_id)[0]) == (False, "collected")
 
 
 async def test_no_claim_runs_while_another_claim_for_the_org_holds_its_lock(rig: Rig) -> None:
@@ -701,6 +850,7 @@ async def test_the_server_runs_its_jobs_while_it_serves_and_cancels_them_when_it
         {"interval_s": float("nan")},
         {"time_limit_s": float("inf")},
         {"time_limit_s": -1},
+        {"time_limit_s": 600},
         {"concurrency": 0},
     ],
 )

@@ -43,7 +43,9 @@ from dure_mem.infra.postgres.session import Query, Session
 from dure_mem.infra.postgres.vector_ops import check_model, parse_vector, vector_literal
 from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRefusal
 from dure_mem.ports.embedder import Vector
+from dure_mem.ports.retry import TIMED_WAITS
 from dure_mem.ports.store import (
+    LEASE_LENGTH,
     DecisionMode,
     DiscardReason,
     Lease,
@@ -52,6 +54,7 @@ from dure_mem.ports.store import (
     LiveRecord,
     LiveStatus,
     NewRecord,
+    Opened,
     RecalledRevision,
     WaitingRecord,
 )
@@ -239,6 +242,31 @@ class PgAuditLog:
                 "error_code": refusal.error_code,
             }
             await self._session.run(_AUDIT_INSERT, params)
+
+    async def add_admin_review(self, tool: str, opened: Sequence[Opened]) -> None:
+        with self._session.guarded():
+            if not self._admission.admin_review:
+                raise StoreAccessError("only a transaction with admin review records what admin review opened")
+            if not opened:
+                return
+            caller = self._admission.caller
+            # No error went with a call that succeeded, and the column takes no NULL.
+            query = sql.SQL(
+                "INSERT INTO decision_audit_log"
+                " (org_id, actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code)"
+                " SELECT %(org)s, %(principal)s, %(role)s, %(tool)s, kind, target_id, 'admin_review_used', 'NONE'"
+                " FROM unnest(%(kinds)s::text[], %(ids)s::text[]) WITH ORDINALITY AS opened (kind, target_id, place)"
+                " ORDER BY place"
+            )
+            params = {
+                "org": caller.org_id,
+                "principal": caller.principal_id,
+                "role": caller.role,
+                "tool": tool,
+                "kinds": [one.kind for one in opened],
+                "ids": [str(one.target_id) for one in opened],
+            }
+            await self._session.run(query, params)
 
 
 # The length of an HMAC-SHA256, the only digest embed_cache keys on.
@@ -452,19 +480,21 @@ def _content_lock_key(scope: ScopeRef, content_hmac: bytes) -> str:
 
 # While a request works on a collected record, next_retry_at holds the end of its lease. A cancelled request ends its
 # lease itself (release), but one that crashed, or whose last write failed, leaves it running, and nothing ends a
-# request's work when its lease runs out. So a record whose lease has run out was left by a request
-# that either stopped or is still running slowly, and the next request for the same text takes it over. Every state
-# write compares the lease, so after a takeover the slow request writes nothing; the length only sets how long an
-# abandoned record waits for that next request.
-LEASE_END = sql.SQL("now() + interval '10 minutes'")
+# request's work when its lease runs out. So a record whose lease has run out was left by a request that either
+# stopped or is still running slowly. The next request for the same text takes it over, or the judging retry job moves
+# it to wait, whichever comes first. Every state write compares the lease, so from then on the slow request writes
+# nothing; the length only sets how long an abandoned record waits for one of the two.
+LEASE_END = sql.SQL("now() + {}").format(LEASE_LENGTH)
+# A record with no lease, or one that has run out. Requests and the judging retry job both go by this one condition, so
+# they agree on which records are free.
+LEASE_RAN_OUT = sql.SQL("ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())")
 
-# When a record whose model call failed is due again, by the timed retries made so far (retry_count): a minute, then
-# ten minutes, then an hour. Once ports.retry.TIMED_RETRIES are spent it waits for an admin (NULL). The judging retry
-# job counts a retry when it claims the record, so a failed first attempt waits a minute, and a failed third retry
-# waits for an admin.
-NEXT_RETRY = sql.SQL(
-    "CASE retry_count WHEN 0 THEN now() + interval '1 minute' WHEN 1 THEN now() + interval '10 minutes'"
-    " WHEN 2 THEN now() + interval '1 hour' END"
+# When a record whose model call failed is due again, by the timed retries made so far (retry_count): after the wait of
+# ports.retry.TIMED_WAITS in that place, and for an admin (NULL) once they are spent. The judging retry job counts a
+# retry when it claims the record, so a failed first attempt takes the first wait, and a failed last retry waits for an
+# admin.
+NEXT_RETRY = sql.SQL("CASE retry_count {} END").format(
+    sql.SQL(" ").join(sql.SQL("WHEN {} THEN now() + {}").format(made, wait) for made, wait in enumerate(TIMED_WAITS))
 )
 
 
@@ -551,12 +581,17 @@ class PgRecords:
             _require_own_scope(self._admission, scope)
             query = sql.SQL(
                 "SELECT record_id, ingest_status, last_error_code,"
-                " (ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())) AS expired,"
+                " ({ran_out}) AS expired,"
                 " provenance -> 'no_change_reasons' AS no_change_reasons,"
                 " provenance @> {attached} AS dedup_attached"
                 " FROM raw_records WHERE {scope}"
                 " AND ingest_status IN ('collected', 'judging_pending', 'judged') ORDER BY record_id LIMIT 1{lock}"
-            ).format(attached=_ATTACHED, scope=_SAME_CONTENT, lock=sql.SQL(" FOR NO KEY UPDATE" if locking else ""))
+            ).format(
+                ran_out=LEASE_RAN_OUT,
+                attached=_ATTACHED,
+                scope=_SAME_CONTENT,
+                lock=sql.SQL(" FOR NO KEY UPDATE" if locking else ""),
+            )
             match await self._session.rows(query, {**scope_params(scope), "content_hmac": content_hmac}, _LiveRow):
                 case [row]:
                     return row.to_live_record()
@@ -599,9 +634,8 @@ class PgRecords:
             scope, params = own_scope_filter(self._admission)
             query = sql.SQL(
                 "UPDATE raw_records SET next_retry_at = {lease} WHERE record_id = %(record_id)s AND {scope}"
-                " AND ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())"
-                " RETURNING {columns}"
-            ).format(lease=LEASE_END, scope=scope, columns=_LEASE_COLUMNS)
+                " AND {ran_out} RETURNING {columns}"
+            ).format(lease=LEASE_END, scope=scope, ran_out=LEASE_RAN_OUT, columns=_LEASE_COLUMNS)
             match await self._session.rows(query, {**params, "record_id": record_id}, Lease):
                 case [lease]:
                     return lease
@@ -739,12 +773,7 @@ class _WaitingRow:
 
     def to_waiting_record(self) -> WaitingRecord:
         scope = ScopeRef(self.org_id, self.scope_type, self.owner_id)
-        return WaitingRecord(self.record_id, scope, self.code or "", self.retry_count, self.due_at)
-
-
-@dataclass(frozen=True)
-class _RecordId:
-    record_id: int
+        return WaitingRecord(self.record_id, scope, self.code, self.retry_count, self.due_at)
 
 
 @dataclass(frozen=True)
@@ -770,14 +799,14 @@ class PgWaitingRecords:
             rows = await self._session.rows(query, {**params, "limit": limit}, _WaitingRow)
             return [row.to_waiting_record() for row in rows]
 
-    async def retry_now(self, record_id: int) -> bool:
+    async def retry_now(self, record_id: int) -> ScopeRef | None:
         return await self._update(
             record_id,
             sql.SQL("next_retry_at = now(), retry_count = 0, provenance = provenance - 'admin_notified_at'"),
             {},
         )
 
-    async def discard(self, record_id: int, reason: DiscardReason) -> bool:
+    async def discard(self, record_id: int, reason: DiscardReason) -> ScopeRef | None:
         assignments = sql.SQL(
             "ingest_status = 'discarded', next_retry_at = NULL, provenance = provenance || jsonb_build_object("
             "'discard_reason', %(reason)s::text, 'discarded_by', %(admin)s::text, 'discarded_at', now())"
@@ -786,11 +815,15 @@ class PgWaitingRecords:
             record_id, assignments, {"reason": reason, "admin": self._admission.caller.principal_id}
         )
 
-    async def _update(self, record_id: int, assignments: Query, extra: dict[str, object]) -> bool:
+    async def _update(self, record_id: int, assignments: Query, extra: dict[str, object]) -> ScopeRef | None:
         with self._session.guarded():
             scope, params = self._visible()
             query = sql.SQL(
                 "UPDATE raw_records SET {assignments} WHERE record_id = %(record_id)s AND {scope} AND {waiting}"
-                " RETURNING record_id"
+                " RETURNING org_id, scope_type, owner_id"
             ).format(assignments=assignments, scope=scope, waiting=_WAITING)
-            return bool(await self._session.rows(query, {**params, **extra, "record_id": record_id}, _RecordId))
+            match await self._session.rows(query, {**params, **extra, "record_id": record_id}, _RecordScope):
+                case [record]:
+                    return record.to_scope()
+                case _:
+                    return None

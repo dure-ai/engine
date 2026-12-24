@@ -8,7 +8,8 @@ would see. Each method is one short transaction of its own on a connection from 
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -21,21 +22,25 @@ from dure_mem.domain.tokens import KIND_CAPS, ROLE_CAPS, Role, Scope
 from dure_mem.errors import StoreAccessError
 from dure_mem.infra.postgres.connection_type import AsyncConnection
 from dure_mem.infra.postgres.pool import AsyncPool
-from dure_mem.infra.postgres.repos import LEASE_END, NEXT_RETRY
-from dure_mem.infra.postgres.session import Query, pooled
+from dure_mem.infra.postgres.repos import LEASE_END, LEASE_RAN_OUT, NEXT_RETRY
+from dure_mem.infra.postgres.session import Query, TxMode, begin, pooled
 from dure_mem.ports.retry import AdminNotice, DueRecord, RetryCode
 from dure_mem.ports.store import Lease
 
 # The records this job retries: those memory_record stores. Other sources come with their own jobs and identities.
 _OWN_ROWS = sql.SQL("org_id = %(org)s AND source_kind = 'mcp_record'")
-_LEASE_RAN_OUT = sql.SQL("ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())")
 
 _ORGS = sql.SQL("SELECT DISTINCT org_id FROM principals ORDER BY org_id")
 
+# A record this job has claimed keeps the code it waited with, and one only a request has worked on has none. So a code
+# says that a retry left the record behind, and it takes its next wait instead of being due at once: without that, a
+# retry that always ends this way would run again every time its lease ran out, and never reach an admin.
 _SWEEP = sql.SQL(
-    "UPDATE raw_records SET ingest_status = 'judging_pending', last_error_code = 'abandoned', next_retry_at = now()"
+    "UPDATE raw_records SET ingest_status = 'judging_pending',"
+    " last_error_code = CASE WHEN last_error_code IS NULL THEN 'abandoned' ELSE 'retry_error' END,"
+    " next_retry_at = CASE WHEN last_error_code IS NULL THEN now() ELSE {next} END"
     " WHERE {own} AND {ran_out}"
-).format(own=_OWN_ROWS, ran_out=_LEASE_RAN_OUT)
+).format(next=NEXT_RETRY, own=_OWN_ROWS, ran_out=LEASE_RAN_OUT)
 
 # Held until the claim's transaction ends, so two claims for one org do not run at once; a second one finds it taken
 # and claims nothing. Records are also leased one by one, with SKIP LOCKED, so even two claims that did overlap could
@@ -67,12 +72,12 @@ _UNREACHABLE = sql.SQL(
     " AND next_retry_at = %(until)s"
 ).format(own=_OWN_ROWS)
 
-# The lease the retry held, or one it ended on its way out (holding releases a stopped request's lease to now()) that
+# A lease the retry held, or one it ended on its way out (holding releases a stopped request's lease to now()) that
 # no request has taken over since: a request that did take it over holds a lease that has not run out.
 _REQUEUE = sql.SQL(
     "UPDATE raw_records SET ingest_status = 'judging_pending', last_error_code = %(code)s, next_retry_at = {next}"
     " WHERE record_id = %(record_id)s AND {own} AND ingest_status = 'collected'"
-    " AND (next_retry_at = %(until)s OR next_retry_at <= now())"
+    " AND (next_retry_at = ANY(%(untils)s::timestamptz[]) OR next_retry_at <= now())"
 ).format(next=NEXT_RETRY, own=_OWN_ROWS)
 
 _NOTICES = sql.SQL(
@@ -142,7 +147,7 @@ def author_caller(org_id: str, principal_id: str, team_id: str, role: Role, scop
         principal_id=principal_id,
         team_id=team_id,
         role=role,
-        token_kind="agent",
+        token_kind="agent",  # noqa: S106 - a kind of token, not a token
         scopes=frozenset[Scope]({WRITE_SCOPE[scope.scope_type]}) & KIND_CAPS["agent"] & ROLE_CAPS[role],
     )
     if not caller.scopes or own_scope(caller, scope.scope_type) != scope or not may_write(caller, scope.scope_type):
@@ -154,20 +159,28 @@ class PgRetryQueue:
     def __init__(self, pool: AsyncPool) -> None:
         self._pool: AsyncPool = pool
 
+    @asynccontextmanager
+    async def _transaction(self, mode: TxMode) -> AsyncGenerator[AsyncConnection]:
+        """One transaction, at the isolation level every store transaction runs at: a statement that waited for a row
+        another transaction held sees what that transaction committed."""
+        async with pooled(self._pool, mode) as conn, conn.transaction():
+            await begin(conn, mode)
+            yield conn
+
     async def orgs(self) -> list[str]:
-        async with pooled(self._pool, "read") as conn:
+        async with self._transaction("read") as conn:
             return [row.org_id for row in await _rows(conn, _ORGS, {}, _Org)]
 
     async def sweep(self, capability: InternalCapability) -> int:
         params = {"org": _org_of(capability)}
-        async with pooled(self._pool, "write") as conn, conn.transaction():
+        async with self._transaction("write") as conn:
             return (await conn.execute(_SWEEP, params)).rowcount
 
     async def claim_due(self, capability: InternalCapability, *, limit: int) -> list[DueRecord]:
         org = _org_of(capability)
         if limit < 1:
             return []
-        async with pooled(self._pool, "write") as conn, conn.transaction():
+        async with self._transaction("write") as conn:
             [lock] = await _rows(conn, _CLAIM_LOCK, {"key": json.dumps(["judging_retry.claim", org])}, _Taken)
             if not lock.taken:
                 return []
@@ -196,18 +209,21 @@ class PgRetryQueue:
         lease = Lease(row.record_id, row.until)
         return DueRecord(caller, lease, scope, author.raw_text, row.retry_count)
 
-    async def requeue(self, capability: InternalCapability, lease: Lease, code: RetryCode) -> bool:
+    async def requeue(self, capability: InternalCapability, leases: Sequence[Lease], code: RetryCode) -> bool:
+        org = _org_of(capability)
+        # One record: the leases of two would let one record's lease match the other's row.
+        [record_id] = {lease.record_id for lease in leases}
         params: Mapping[str, object] = {
-            "org": _org_of(capability),
-            "record_id": lease.record_id,
-            "until": lease.until,
+            "org": org,
+            "record_id": record_id,
+            "untils": [lease.until for lease in leases],
             "code": code,
         }
-        async with pooled(self._pool, "write") as conn, conn.transaction():
+        async with self._transaction("write") as conn:
             return (await conn.execute(_REQUEUE, params)).rowcount == 1
 
     async def take_notices(self, capability: InternalCapability) -> list[AdminNotice]:
         org = _org_of(capability)
-        async with pooled(self._pool, "write") as conn, conn.transaction():
+        async with self._transaction("write") as conn:
             rows = await _rows(conn, _NOTICES, {"org": org}, _Notice)
-        return [AdminNotice(org, row.record_id, row.code or "", row.retry_count) for row in rows]
+        return [AdminNotice(org, row.record_id, row.code, row.retry_count) for row in rows]

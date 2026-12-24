@@ -4,9 +4,10 @@ judge them against the knowledge of the record's scope.
 The record is stored and committed before a model is called, so no transaction waits on the network, and a failed
 call leaves the record in judging_pending rather than losing it. While a request works on a collected record it holds
 a lease on it. Once the lease has run out, whether its request stopped (a crash, a database error after the record
-committed) or is only slow, the next request for the same text takes the record over, and the earlier request's
-writes change nothing from then on. A request that is cancelled (the time limit, a client that went away) ends its
-lease itself, so the next request does not wait for it to run out.
+committed) or is only slow, the next request for the same text takes the record over, or the judging retry job
+(app.judging_retry) moves it to wait and runs it again, whichever comes first; the earlier request's writes change
+nothing from then on. A request that is cancelled (the time limit, a client that went away) ends its lease itself, so
+neither waits for it to run out.
 
 record() hands the kept candidates over as an Admitted and judge() takes them from there. A record whose candidates
 only repeat what revisions already say ends in judge(); making a proposal of the rest is the next step, which gets
@@ -493,8 +494,8 @@ class IngestService:
         in record(), and what the tool does after it, judging and making the proposal. The yielded LeaseHold starts
         with lease, and every write that sets a lease notes it there. When the request is cancelled (the time limit,
         a client that went away), the lease the record holds ends before the cancel goes on, also when the cancel
-        arrived during the COMMIT that set it, and the record stays collected: the next request for the same text
-        takes it over at once, rather than once a lease nobody holds has run out. No model call is shielded; only
+        arrived during the COMMIT that set it, and the record stays collected: the next request for the same text,
+        or the judging retry job, takes it at once, rather than once a lease nobody holds has run out. No model call is shielded; only
         that one write is.
 
         A model call refused for too little time before the request's limit ends the lease the same way: that call was
@@ -552,7 +553,7 @@ class IngestService:
         if bound.cancelled_caught:
             logger.warning("%s ran out of time releasing stopped record %d", TOOL, record_id)
         elif not held:
-            logger.info("%s left stopped record %d to the request that took it over", TOOL, record_id)
+            logger.info("%s did not end the lease of stopped record %d: it no longer holds the record", TOOL, record_id)
 
     async def _claim(self, caller: CallerPrincipal, record: NewRecord, hold: LeaseHold) -> Lease | RecordOutcome:
         """Under the content lock: refuse a deleted text, answer for a text that a live record holds, and otherwise

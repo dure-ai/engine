@@ -7,7 +7,7 @@ hold the event loop that every other request runs on."""
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal, Protocol
 
 from dure_mem.domain.access import Admission
@@ -118,7 +118,8 @@ class NewRecord:
 @dataclass(frozen=True)
 class LiveRecord:
     """lease_expired: a collected record whose lease has run out, because its request stopped (a crash, or a database
-    error after the record committed) or is still running slowly; the next request for the same text takes it over.
+    error after the record committed) or is still running slowly; the next request for the same text takes it over, or
+    the judging retry job moves it to judging_pending, whichever comes first.
     no_change_reasons: what mark_judged stored for a record that ended with no candidate left.
     dedup_attached: a record that mark_attached ended, every candidate of which a revision already said."""
 
@@ -128,6 +129,10 @@ class LiveRecord:
     lease_expired: bool
     no_change_reasons: tuple[str, ...]
     dedup_attached: bool
+
+
+# How long a lease holds a collected record. Work under one lease has to end within it.
+LEASE_LENGTH = timedelta(minutes=10)
 
 
 @dataclass(frozen=True)
@@ -189,8 +194,8 @@ class RecordWriter(Protocol):
 
     async def release(self, lease: Lease) -> bool:
         """End a leased record's lease now and leave it collected, for a request that stopped before its judging
-        ended: the next request for the same text takes the record over at once, rather than once the lease has run
-        out. False, changing nothing, when the lease is no longer held."""
+        ended: the next request for the same text, or the judging retry job, takes the record at once, rather than
+        once the lease has run out. False, changing nothing, when the lease is no longer held."""
         ...
 
     async def mark_judged(self, lease: Lease, *, no_change_reasons: Sequence[str] = ()) -> bool:
@@ -220,7 +225,7 @@ class WaitingRecord:
 
     record_id: int
     scope: ScopeRef
-    code: str
+    code: str | None
     retry_count: int
     due_at: datetime | None
 
@@ -234,14 +239,32 @@ class WaitingRecords(Protocol):
         """Those waiting for an admin first, then the rest by when they are due, each group by record id."""
         ...
 
-    async def retry_now(self, record_id: int) -> bool:
+    async def retry_now(self, record_id: int) -> ScopeRef | None:
         """Make the record due now with its timed retries reset, so the judging retry job takes it at its next visit
-        and an admin is told again if it comes back. False, changing nothing, when no such record waits."""
+        and an admin is told again if it comes back. Returns the record's scope, or None, changing nothing, when no
+        such record waits."""
         ...
 
-    async def discard(self, record_id: int, reason: DiscardReason) -> bool:
+    async def discard(self, record_id: int, reason: DiscardReason) -> ScopeRef | None:
         """Set the record discarded and keep reason, the admin and the time in its provenance. The text is kept, and
-        the same text sent again makes a new record. False, changing nothing, when no such record waits."""
+        the same text sent again makes a new record. Returns the record's scope, or None, changing nothing, when no
+        such record waits."""
+        ...
+
+
+@dataclass(frozen=True)
+class Opened:
+    """A record that admin review showed a caller, or let them change, outside their own scopes."""
+
+    kind: Literal["record"]
+    target_id: int
+
+
+class AuditWriter(Protocol):
+    async def add_admin_review(self, tool: str, opened: Sequence[Opened]) -> None:
+        """Record, as the transaction's caller, that tool opened each of opened through admin review: one
+        admin_review_used row for each, none of which holds any text. Raises StoreAccessError in a transaction
+        without admin review."""
         ...
 
 
@@ -401,6 +424,9 @@ class UnitOfWork(Protocol):
 
     @property
     def revision_sources(self) -> RevisionSources: ...
+
+    @property
+    def audit(self) -> AuditWriter: ...
 
     async def commit_release_lock(self) -> int:
         """Lock the caller's org release pointer with SELECT ... FOR UPDATE until the transaction ends, and

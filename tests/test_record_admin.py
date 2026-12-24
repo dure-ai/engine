@@ -23,6 +23,7 @@ from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.upstage.fake import FakeLlm
 from dure_mem.ports.llm import ExtractedClaimDraft
+from dure_mem.ports.store import Opened
 from tests.auth_world import MemoryAudit, World
 from tests.db import DbUnderTest
 from tests.mcp_http_client import apost, rpc, serving
@@ -174,6 +175,75 @@ async def test_the_same_text_sent_after_a_discard_makes_a_new_record(store: PgSt
     again = await waiting_record(store)
 
     assert again != record_id
+
+
+# The audit log
+
+
+def reviewed(seeded: Seeded) -> list[tuple[object, ...]]:
+    return sql(
+        seeded,
+        "SELECT actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code"
+        " FROM decision_audit_log ORDER BY audit_id",
+    )
+
+
+def row_for(record_id: int) -> tuple[object, ...]:
+    return ("alice", "admin", "memory_admin", "record", str(record_id), "admin_review_used", "NONE")
+
+
+async def test_a_listing_is_audited_for_each_record_outside_the_admins_own_scopes(
+    seeded: Seeded, store: PgStore
+) -> None:
+    _ = await waiting_record(store)  # alice's own team
+    others = [await waiting_record(store, scope="personal"), await waiting_record(store, who=writer("dave"))]
+
+    _ = await RecordAdmin(store).waiting(admin_of())
+
+    assert reviewed(seeded) == [row_for(record_id) for record_id in others]
+
+
+async def test_a_retry_outside_the_admins_own_scopes_is_audited(seeded: Seeded, store: PgStore) -> None:
+    record_id = await waiting_record(store, who=writer("dave"))
+
+    await RecordAdmin(store).retry(admin_of(), record_id)
+
+    assert reviewed(seeded) == [row_for(record_id)]
+
+
+async def test_a_discard_outside_the_admins_own_scopes_is_audited(seeded: Seeded, store: PgStore) -> None:
+    record_id = await waiting_record(store, who=writer("dave"))
+
+    await RecordAdmin(store).discard(admin_of(), record_id, "other")
+
+    assert reviewed(seeded) == [row_for(record_id)]
+
+
+async def test_a_change_in_the_admins_own_team_is_not_audited(seeded: Seeded, store: PgStore) -> None:
+    record_id = await waiting_record(store)
+
+    await RecordAdmin(store).retry(admin_of(), record_id)
+    await RecordAdmin(store).discard(admin_of(), record_id, "other")
+
+    assert reviewed(seeded) == []
+
+
+async def test_a_change_that_finds_no_record_is_not_audited(seeded: Seeded, store: PgStore) -> None:
+    record_id = await waiting_record(store, who=writer(org="globex-org"))
+
+    with pytest.raises(DureError):
+        await RecordAdmin(store).discard(admin_of(), record_id, "other")
+
+    assert reviewed(seeded) == []
+
+
+async def test_the_store_refuses_an_admin_review_row_without_admin_review(store: PgStore) -> None:
+    async def note() -> None:
+        async with store.write_tx(admin_of()) as uow:
+            await uow.audit.add_admin_review("memory_admin", [Opened("record", 1)])
+
+    with pytest.raises(StoreAccessError):
+        await note()
 
 
 # What an admin cannot reach
