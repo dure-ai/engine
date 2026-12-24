@@ -22,6 +22,14 @@ word or a number, a lone syllable that is a particle ("를" in "API를") is not 
 one ("에서" in "API에서") gives no first syllable. Any other syllable there is a word and is kept: "A팀", "3월",
 "API키를". After a number, "도" and "만" are units ("30도", "3만"), not particles.
 
+passage_text writes a line break inside a claim or a value as a backslash and "n". passage_terms reads that escape as
+the line break it stands for, so the "n" is no term and the next line does not start right after a Latin word.
+
+Two kinds of one-syllable word are not found yet. One inside a compound written without a space ("팀" in "개발팀이")
+is neither a first syllable nor a piece of its own. A query that carries its own particle shares no term with the
+passage: "키는" against "키를" and "키". Splitting by rule cannot reach either without the noise that first syllables in
+the query would bring ("배포" meeting "배열"); a Korean morphological analyzer is the way to cover them.
+
 Standard library only.
 """
 
@@ -40,6 +48,8 @@ _RUN = re.compile(rf"(?P<hangul>[{_HANGUL}]+)|[^\W_{_HANGUL}]+")
 _PARTICLES = frozenset("은는이가을를에의와과도로만랑")
 # Particles that mean a unit after a number: "30도" is thirty degrees, "3만" thirty thousand.
 _UNITS_AFTER_NUMBER = frozenset("도만")
+# The two escapes passage_text writes, read left to right so an escaped backslash before an "n" stays one escape.
+_PASSAGE_ESCAPE = re.compile(r"\\[\\n]")
 
 
 def passage_text(claim_text: str, conditions: Iterable[tuple[str, str]]) -> str:
@@ -103,8 +113,12 @@ def index_terms(text: str) -> Counter[str]:
 
 def passage_terms(text: str) -> Counter[str]:
     """The terms revision_terms stores for a passage: index_terms and the first syllable of each Hangul run of two or
-    more syllables that a particle does not start."""
-    runs = _runs(text)
+    more syllables that a particle does not start.
+
+    text is passage_text's output, so its escapes are read as the line break and the backslash they stand for, which
+    separate terms as a space does. Read as written, the "n" of an escaped line break would be a term, and the
+    Hangul run after it would count as attached to a Latin word."""
+    runs = _runs(_PASSAGE_ESCAPE.sub(" ", text))
     firsts = (run.text[0] for run in runs if run.hangul and len(run.text) > 1 and not run.particle_first)
     return Counter(piece for run in runs for piece in _pieces(run)) + Counter(firsts)
 

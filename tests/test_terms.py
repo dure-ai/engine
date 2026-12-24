@@ -153,3 +153,29 @@ def test_condition_order_and_values_change_the_passage():
     assert passage_text(claim, [("region", "eu"), ("env", "prod")]) != base
     assert passage_text(claim, [("env", "dev"), ("region", "eu")]) != base
     assert index_terms(base) - index_terms(claim) == Counter({"env": 1, "prod": 1, "region": 1, "eu": 1})
+
+
+@pytest.mark.parametrize(
+    ("passage", "one_line"),
+    [
+        (passage_text("집계 규칙\n도 단위로 집계한다", []), passage_text("집계 규칙 도 단위로 집계한다", [])),
+        (passage_text("양치 규칙\n이를 닦는다", []), passage_text("양치 규칙 이를 닦는다", [])),
+        (passage_text("범위", [("대상", "운영\n만 해당")]), passage_text("범위", [("대상", "운영 만 해당")])),
+    ],
+    ids=["do-on-the-next-line", "first-syllable-on-the-next-line", "man-in-a-condition-value"],
+)
+def test_a_line_break_in_a_claim_or_a_value_splits_the_passage_like_a_space(passage: str, one_line: str):
+    """passage_text writes the line break as a backslash and "n"; neither is a term, and the next line's first
+    syllable is not taken for a particle after a Latin word "n"."""
+    terms = passage_terms(passage)
+
+    assert terms == passage_terms(one_line)
+    assert "n" not in terms
+    assert doc_len(terms) == doc_len(passage_terms(one_line))
+
+
+def test_an_escaped_backslash_before_an_n_keeps_the_word_that_follows():
+    passage = passage_text("C:\\new 경로", [])
+
+    assert passage_terms(passage) == Counter({"c": 1, "new": 1, "경로": 1, "경": 1})
+    assert index_terms("C:\\new") == Counter({"c": 1, "new": 1})
