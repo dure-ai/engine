@@ -71,11 +71,13 @@ _SPELLED_MARKS: tuple[re.Pattern[str], ...] = (
     # and so does a minus sign before it: 1.5 is not 5.1, 2027-03-04 is not 2027-04-03, and -5 is not 5. A hyphen
     # right after a letter or a digit joins two words and is no sign.
     re.compile(r"(?:(?<!\w)[-\u2212])?\d+(?:[.,:/-]\d+)*"),
-    # Dates: weekdays and relative days, weeks and months. Dates written in digits are numbers. An English week or
-    # month ends where no letter follows: "weekend" is no week, and a Korean particle may follow at once.
+    # Dates: weekdays and relative days, weeks, weekends and months. Dates written in digits are numbers. An English
+    # week, weekend or month ends where no letter follows; a Korean particle may follow at once, and is no word
+    # boundary.
     re.compile(
         r"[월화수목금토일]요일|오늘|내일|모레|어제|(?:이번|다음|지난)\s*[주달]"
-        + r"|(?:mon|tues|wednes|thurs|fri|satur|sun)day|today|tomorrow|yesterday|(?:this|next|last)\s+(?:week|month)(?![a-z])"
+        + r"|(?:mon|tues|wednes|thurs|fri|satur|sun)day|today|tomorrow|yesterday"
+        + r"|(?:this|next|last)\s+(?:week(?:end)?|month)(?![a-z])"
     ),
 )
 # Negations and exception markers are short and sit inside everyday words, so each is counted as the word it is found
