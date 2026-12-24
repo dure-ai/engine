@@ -209,6 +209,27 @@ async def test_a_query_within_the_limit_in_nfc_is_taken_when_sent_decomposed(
     assert result["abstained"] is False
 
 
+async def test_the_longest_query_in_nfc_is_taken_when_sent_decomposed_into_three_jamo_a_syllable(
+    client: AsyncClient, world: World, visible: dict[str, int]
+) -> None:
+    query = unicodedata.normalize("NFD", "각" * 2000)
+
+    result = answer(await call(client, world.issue(), {"query": query}))
+
+    assert len(query) == 6000
+    assert result["abstained"] is False
+
+
+async def test_a_query_sent_longer_than_four_times_the_limit_is_refused_by_the_schema(
+    client: AsyncClient, world: World, visible: dict[str, int]
+) -> None:
+    """The bound on what is sent keeps the normalization of an oversized query from running at all."""
+    refused = tool_error(await call(client, world.issue(), {"query": "x" * 8001}))
+
+    assert (refused["error_code"], refused["message"]) == ("INVALID_ARGUMENT", "the arguments do not match the tool schema")
+    assert json_object(refused["details"])["field"] == "query"
+
+
 async def test_a_token_without_read_is_refused_and_audited(
     client: AsyncClient, world: World, audit: MemoryAudit, visible: dict[str, int]
 ) -> None:

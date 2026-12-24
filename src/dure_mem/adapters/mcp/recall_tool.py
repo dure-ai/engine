@@ -6,7 +6,7 @@ from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from dure_mem.adapters.mcp.entry import DureMCPServer, tool_caller
-from dure_mem.app.recall_service import DEFAULT_K, MAX_K, TOOL, RecallService
+from dure_mem.app.recall_service import DEFAULT_K, MAX_K, MAX_SENT_QUERY_CHARS, TOOL, RecallService
 from dure_mem.domain.models import ScopeType
 
 _DESCRIPTION = """Search the confirmed knowledge you may see: your personal scope, your team's and your org's.
@@ -22,9 +22,9 @@ def add_recall_tool(mcp: DureMCPServer, recall: RecallService) -> None:
     @mcp.tool(name=TOOL, description=_DESCRIPTION)
     async def memory_recall(
         ctx: Context,
-        # No max_length: the schema would count the text as sent, and an NFD query is longer than its NFC form. The
+        # The schema counts the text as sent, longer in NFD than in NFC, so it bounds only what may be sent. The
         # service bounds the NFC form, the text that is embedded.
-        query: Annotated[str, Field(min_length=1)],
+        query: Annotated[str, Field(min_length=1, max_length=MAX_SENT_QUERY_CHARS)],
         scope: ScopeType | None = None,
         k: Annotated[int, Field(ge=1, le=MAX_K, strict=True)] = DEFAULT_K,
     ) -> dict[str, object]:

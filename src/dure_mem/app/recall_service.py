@@ -32,6 +32,10 @@ logger = logging.getLogger(__name__)
 
 TOOL = "memory_recall"
 MAX_QUERY_CHARS = 2000  # the query is embedded and paid for, so its length is bounded
+# The most characters a query may be sent with, before it is normalized. A Hangul syllable decomposes into at most
+# three characters, so a query within MAX_QUERY_CHARS in NFC fits when sent in NFD; four leaves room for letters with
+# stacked marks.
+MAX_SENT_QUERY_CHARS = 4 * MAX_QUERY_CHARS
 MAX_K = 50
 DEFAULT_K = 6
 # How deep each candidate list goes: the largest k, so the answer for a smaller k is a prefix of the answer for a
