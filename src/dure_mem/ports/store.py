@@ -19,6 +19,7 @@ from dure_mem.domain.models import (
 )
 from dure_mem.errors import LlmFailureReason
 from dure_mem.ports.embedder import Vector
+from dure_mem.ports.llm import ExistingKnowledgeBrief
 
 # The raw_records.ingest_status values of a record that a new submission of the same text answers with, rather
 # than storing the text again. A discarded record is judged again when its text comes back, and a tombstoned one
@@ -78,13 +79,15 @@ class NewRecord:
 class LiveRecord:
     """lease_expired: a collected record whose lease has run out, because its request stopped (a crash, or a database
     error after the record committed) or is still running slowly; the next request for the same text takes it over.
-    no_change_reasons: what mark_judged stored for a record that ended with no candidate left."""
+    no_change_reasons: what mark_judged stored for a record that ended with no candidate left.
+    dedup_attached: a record that mark_attached ended, every candidate of which a revision already said."""
 
     record_id: int
     status: LiveStatus
     last_error_code: str | None
     lease_expired: bool
     no_change_reasons: tuple[str, ...]
+    dedup_attached: bool
 
 
 @dataclass(frozen=True)
@@ -101,7 +104,7 @@ class Lease:
 class RecordWriter(Protocol):
     """raw_records and record_blobs, always in the caller's own scopes: admin review does not widen them. A method that
     takes a scope refuses another one with StoreAccessError. take_over raises StoreError for a record in another
-    scope; renew, mark_judging_pending and mark_judged change nothing and answer None or False, as for a lease that is
+    scope; renew and the methods that mark a record change nothing and answer None or False, as for a lease that is
     no longer held."""
 
     async def lock_content(self, scope: ScopeRef, content_hmac: bytes) -> None:
@@ -134,7 +137,8 @@ class RecordWriter(Protocol):
 
     async def renew(self, lease: Lease) -> Lease | None:
         """A fresh lease on the same record, or None when the lease is no longer held: another request took the
-        record over, or it is no longer collected. Taken before judging starts, so that only the holder judges."""
+        record over, or it is no longer collected. Taken where one step on the record ends and the next starts,
+        before judging and before the proposal, so that only the holder goes on."""
         ...
 
     async def mark_judging_pending(self, lease: Lease, reason: LlmFailureReason) -> bool:
@@ -153,6 +157,12 @@ class RecordWriter(Protocol):
         """A leased record whose judging has ended. no_change_reasons are the gate's drop reasons of a record that
         ended with no candidate left, kept so that the same text sent again gets the same answer. False, changing
         nothing, when the lease is no longer held."""
+        ...
+
+    async def mark_attached(self, lease: Lease) -> bool:
+        """A leased record whose judging has ended with every candidate attached to a revision that already says
+        the same. The record is judged, and remembers how it ended so that the same text sent again gets the same
+        answer. False, changing nothing, when the lease is no longer held."""
         ...
 
 
@@ -216,6 +226,37 @@ class RevisionSearch(Protocol):
         """
         ...
 
+    async def nearest_in_scope(
+        self, scope: ScopeRef, queries: Sequence[Vector], release_id: int, *, model: str, k: int
+    ) -> list[list[ExistingKnowledgeBrief]]:
+        """For each query vector, in the order given, the k active revisions of scope that are live at release_id
+        and embedded by model, in the order of nearest, each as what a judge compares a candidate with.
+
+        Only scope is searched, not the caller's other scopes: a candidate is judged against the knowledge of the
+        scope it was recorded in, and one judgement reads one scope. Raises StoreAccessError for a scope the caller
+        may not see, ValueError as nearest does, and StoreError for a revision whose stored conditions are not a
+        list of key, value and quote_text.
+        """
+        ...
+
+
+class RevisionSources(Protocol):
+    """The source records of revisions: the records whose text says what a revision says. A delete of a record
+    must find the revisions that rest on it here."""
+
+    async def attach(self, lease: Lease, revision_ids: Collection[int]) -> frozenset[int]:
+        """Add the leased record to the sources of each of revision_ids that is still current (active, and closed
+        by no release) and in the record's own scope, and return the ids of those revisions; one that already named
+        the record is returned too. A revision that is not returned was replaced, held, retracted or deleted since
+        it was read, or is in another scope.
+
+        The record's row stays locked until the transaction ends. A delete of the record must lock that row before
+        it looks for the revisions that rest on the record: it then waits, and finds these. Nothing is added, and no
+        id is returned, when the lease is no longer held or the record is not in one of the caller's own scopes.
+        Raises StoreAccessError when the transaction does not hold the dedup_attach capability.
+        """
+        ...
+
 
 class UnitOfWork(Protocol):
     """One transaction for one caller. Repositories reached through it apply the caller's scope filter
@@ -253,6 +294,9 @@ class UnitOfWork(Protocol):
 
     @property
     def revision_search(self) -> RevisionSearch: ...
+
+    @property
+    def revision_sources(self) -> RevisionSources: ...
 
     async def commit_release_lock(self) -> int:
         """Lock the caller's org release pointer with SELECT ... FOR UPDATE until the transaction ends, and

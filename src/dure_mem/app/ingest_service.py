@@ -1,15 +1,20 @@
-"""memory_record up to judging: store the text once, extract candidates and keep those whose quotes are in it.
+"""memory_record up to the proposal: store the text once, extract candidates, keep those whose quotes are in it and
+judge them against the knowledge of the record's scope.
 
-The record is stored and committed before the LLM is called, so no transaction waits on the network, and a failed
+The record is stored and committed before a model is called, so no transaction waits on the network, and a failed
 call leaves the record in judging_pending rather than losing it. While a request works on a collected record it holds
 a lease on it. Once the lease has run out, whether its request stopped (a crash, a database error after the record
 committed) or is only slow, the next request for the same text takes the record over, and the earlier request's
 writes change nothing from then on. A request that is cancelled (the time limit, a client that went away) ends its
-lease itself, so the next request does not wait for it to run out. Judging the kept candidates against current
-knowledge is the next step; record() hands them over as an Admitted.
+lease itself, so the next request does not wait for it to run out.
+
+record() hands the kept candidates over as an Admitted and judge() takes them from there. A record whose candidates
+only repeat what revisions already say ends in judge(); making a proposal of the rest is the next step, which gets
+them as a Judged.
 """
 
 import logging
+from collections import Counter
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -18,13 +23,28 @@ from typing import Literal, TypeIs, get_args
 import anyio
 
 from dure_mem.domain.access import WRITE_SCOPE, may_write, own_scope
-from dure_mem.domain.gates import conditions_quoted, quote_span
-from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef, ScopeType
-from dure_mem.domain.text_norm import content_hmac, fold_whitespace, nfc, quote_norm_hmac
-from dure_mem.errors import DureError, LlmUnavailableError, NoTimeForCallError
+from dure_mem.domain.gates import (
+    conditions_quoted,
+    quote_span,
+    same_condition_quotes,
+    same_quote,
+    values_preserved,
+)
+from dure_mem.domain.models import CallerPrincipal, HmacKey, InternalCapability, ScopeRef, ScopeType
+from dure_mem.domain.terms import passage_text
+from dure_mem.domain.text_norm import content_hmac, embed_text_hmac, fold_whitespace, nfc, quote_norm_hmac
+from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError, NoTimeForCallError
 from dure_mem.ports.audit import ROLE_REFUSAL, SCOPE_REFUSAL, AuditPort, EntryRefusal
-from dure_mem.ports.llm import Condition, ExtractedClaimDraft, LlmPort, Verdict
-from dure_mem.ports.store import Lease, LiveRecord, NewRecord, StorePort
+from dure_mem.ports.embedder import EmbedderPort, Vector
+from dure_mem.ports.llm import (
+    Condition,
+    ExistingKnowledgeBrief,
+    ExtractedClaimDraft,
+    LlmComparisonResult,
+    LlmPort,
+    Verdict,
+)
+from dure_mem.ports.store import Lease, LineageInput, LiveRecord, NewRecord, StorePort, UnitOfWork
 
 logger = logging.getLogger(__name__)
 
@@ -215,9 +235,66 @@ class Admitted:
     candidates: tuple[GatedCandidate, ...]
     unclaimed_sentences: tuple[str, ...]
 
+    def __post_init__(self) -> None:
+        if not self.candidates:
+            # A record with nothing left to judge ends as no_change; judging one would end it as if every
+            # candidate had been attached.
+            raise ValueError("an admitted record has no candidate left to judge")
+
     @property
     def record_id(self) -> int:
         return self.lease.record_id
+
+
+@dataclass(frozen=True)
+class JudgedCandidate:
+    """A candidate with the judge's answer about it.
+
+    read_revision_ids are the revisions the judge was shown for it, nearest first. target is the one it named, and
+    None when it named none or one it was not shown; comparison keeps the answer as the judge gave it, so the id to
+    show or to store is target's, never comparison's. The one value judging sets in comparison is the inconsistency
+    duplicate_target, for a candidate that names a revision another candidate left for the proposal names too.
+    There, and where candidates are attached, a candidate names the revision whose id its answer gives, shown to
+    the judge or not: an answer about a revision the judge did not read still keeps the others from being settled
+    without a person.
+    value_changed says that the candidate would change a number, a date, a negation or an exception marker of
+    target."""
+
+    candidate: GatedCandidate
+    comparison: LlmComparisonResult
+    read_revision_ids: tuple[int, ...]
+    target: ExistingKnowledgeBrief | None
+    value_changed: bool
+
+
+@dataclass(frozen=True)
+class Judged:
+    """A record whose candidates were judged at base_release_id, with those a proposal is made of: a candidate that
+    only repeated a revision has joined that revision's sources and is not among them. The record stays collected
+    until the proposal is made, which writes with lease."""
+
+    lease: Lease
+    scope: ScopeRef
+    base_release_id: int
+    judge_version: str
+    candidates: tuple[JudgedCandidate, ...]
+    unclaimed_sentences: tuple[str, ...]
+
+    @property
+    def record_id(self) -> int:
+        return self.lease.record_id
+
+
+# How many revisions of the record's scope each candidate is judged against.
+NEIGHBOURS = 5
+
+# The answer for a candidate in a scope that holds no knowledge: nothing there can be the same, updated or
+# contradicted, so the candidate is new and the judge is not asked.
+_NOTHING_TO_COMPARE = LlmComparisonResult("new", None, 1.0, None, True, "unrelated")
+
+# The verdicts whose candidate would stand in its target's place. deleted retracts the target and states nothing new,
+# so it has no values to compare.
+_REPLACES_TARGET: frozenset[Verdict] = frozenset({"update", "contradict", "same"})
 
 
 @dataclass
@@ -251,9 +328,10 @@ def _write_refusal(caller: CallerPrincipal, kind: ScopeType) -> EntryRefusal | N
 
 
 class IngestService:
-    def __init__(self, store: StorePort, llm: LlmPort, audit: AuditPort, key: HmacKey) -> None:
+    def __init__(self, store: StorePort, llm: LlmPort, embedder: EmbedderPort, audit: AuditPort, key: HmacKey) -> None:
         self._store: StorePort = store
         self._llm: LlmPort = llm
+        self._embedder: EmbedderPort = embedder
         self._audit: AuditPort = audit
         self._key: HmacKey = key
 
@@ -278,14 +356,126 @@ class IngestService:
                 return claimed
             return await self._extract_and_gate(caller, claimed, scope, stored, hold)
 
+    async def judge(self, caller: CallerPrincipal, admitted: Admitted, hold: LeaseHold) -> RecordOutcome | Judged:
+        """Judge admitted's candidates against the knowledge of its scope, and end the record where that alone
+        decides it. Call it inside holding, with the LeaseHold that yields.
+
+        Each candidate is compared with the NEIGHBOURS nearest active revisions of the record's own scope, at the
+        release pinned here. A candidate the judge calls the same as a revision that quotes the same words, for the
+        claim and for its conditions, joins that revision's sources and needs no proposal, unless another candidate
+        names the revision without repeating it; when every candidate joins one, the record is judged and the
+        answer is dedup_attached. Otherwise the candidates left are handed on as a Judged under a fresh lease,
+        those that name one revision marked duplicate_target, their passage vectors cached for the confirm.
+
+        Every model call is made before anything is written. When one fails, the record waits in judging_pending
+        and the answer is queued_for_judging: nothing is kept of a judging that did not end, and no candidate goes
+        on with a guessed answer. Every write goes through the lease, so a request that another took the record
+        over from writes nothing. The renewed lease is noted in hold before its COMMIT, so a cancel during that
+        COMMIT still ends it. A model call refused for too little time is not caught here: holding ends the lease
+        and answers NOT_ENOUGH_TIME.
+        """
+        scope, record_id = admitted.scope, admitted.record_id
+        passages = [_passage(candidate.draft) for candidate in admitted.candidates]
+        try:
+            vectors = (await self._embedder.embed_passages(passages, scope=scope, record_id=record_id)).vectors
+            queries = [(await self._embedder.embed_query(passage, scope=scope)).vector for passage in passages]
+            release_id, neighbours = await self._neighbours(caller, scope, queries)
+            judged = [
+                await self._judged(candidate, existing, scope, record_id)
+                for candidate, existing in zip(admitted.candidates, neighbours, strict=True)
+            ]
+        except LlmUnavailableError as e:
+            return await self._wait(caller, admitted.lease, e.reason)
+        pairs = list(zip(judged, vectors, strict=True))
+        return await self._attach_or_hand_on(caller, admitted, release_id, pairs, hold)
+
+    async def _neighbours(
+        self, caller: CallerPrincipal, scope: ScopeRef, queries: Sequence[Vector]
+    ) -> tuple[int, list[list[ExistingKnowledgeBrief]]]:
+        """The release this judging is pinned to and, for each query, the revisions of scope nearest to it."""
+
+        async def read(uow: UnitOfWork) -> tuple[int, list[list[ExistingKnowledgeBrief]]]:
+            release_id = await uow.releases.current_id()
+            found = await uow.revision_search.nearest_in_scope(
+                scope, queries, release_id, model=self._embedder.passage_model, k=NEIGHBOURS
+            )
+            return release_id, found
+
+        return await self._store.read(caller, read)
+
+    async def _judged(
+        self, candidate: GatedCandidate, existing: Sequence[ExistingKnowledgeBrief], scope: ScopeRef, record_id: int
+    ) -> JudgedCandidate:
+        draft = candidate.draft
+        if existing:
+            comparison = (await self._llm.compare_claim(draft, existing, scope=scope, record_id=record_id)).result
+        else:
+            comparison = _NOTHING_TO_COMPARE
+        # Looked up among the revisions the judge was shown, never in the store: an id it was not shown names
+        # nothing here, whatever the port made of the answer.
+        target = next((brief for brief in existing if brief.revision_id == comparison.target_revision_id), None)
+        read = tuple(brief.revision_id for brief in existing)
+        return JudgedCandidate(candidate, comparison, read, target, _value_changed(draft, comparison.verdict, target))
+
+    async def _attach_or_hand_on(
+        self,
+        caller: CallerPrincipal,
+        admitted: Admitted,
+        release_id: int,
+        judged: Sequence[tuple[JudgedCandidate, Vector]],
+        hold: LeaseHold,
+    ) -> RecordOutcome | Judged:
+        """One transaction: add the record to the sources of the revisions its candidates repeat, then end the
+        record as attached, or renew its lease and cache the passage vector of each candidate left. judged pairs
+        each candidate with its passage vector. Those left that name one revision are handed on marked
+        duplicate_target."""
+        lease, scope = admitted.lease, admitted.scope
+        repeated = _repeated_by_all([one for one, _ in judged])
+        revisions = sorted({revision for revision in repeated if revision is not None})
+        capability = InternalCapability("dedup_attach", caller.org_id, "same_quote") if revisions else None
+        async with self._store.write_tx(caller, internal_capability=capability) as uow:
+            attached = await uow.revision_sources.attach(lease, revisions) if revisions else frozenset[int]()
+            # A revision that was replaced, held or retracted since it was read takes no source. Its candidate stays
+            # for the proposal: a confirm must find that revision stale.
+            left = [pair for pair, revision in zip(judged, repeated, strict=True) if revision not in attached]
+            if not left:
+                held = await uow.records.mark_attached(lease)
+                return RecordOutcome("dedup_attached", lease.record_id) if held else _taken_over(lease.record_id)
+            renewed = await uow.records.renew(lease)
+            if renewed is None:
+                return _taken_over(lease.record_id)
+            hold.note(renewed)
+            by_key = {embed_text_hmac(self._key.secret, _passage(one.candidate.draft)): vector for one, vector in left}
+            # In the order of the keys, not of the candidates: two requests that cache the same passages wait for
+            # each other's rows, and in one order neither holds a row the other waits for.
+            for key in sorted(by_key):
+                _ = await uow.embed_cache.put(
+                    scope,
+                    self._embedder.passage_model,
+                    key,
+                    by_key[key],
+                    lineage=[LineageInput("record", str(lease.record_id))],
+                )
+        candidates = tuple(_with_duplicate_targets([one for one, _ in left]))
+        return Judged(renewed, scope, release_id, self._llm.version_tag, candidates, admitted.unclaimed_sentences)
+
+    async def _wait(self, caller: CallerPrincipal, lease: Lease, reason: LlmFailureReason) -> RecordOutcome:
+        """Leave the record waiting for judging after a model call failed, and answer queued_for_judging."""
+        async with self._store.write_tx(caller) as uow:
+            held = await uow.records.mark_judging_pending(lease, reason)
+        if not held:
+            return _taken_over(lease.record_id)
+        return RecordOutcome("queued_for_judging", lease.record_id, reason=_QUEUED_REASON[reason])
+
     @asynccontextmanager
     async def holding(self, caller: CallerPrincipal, lease: Lease | None = None) -> AsyncGenerator[LeaseHold]:
         """The work this request does on a stored record while it holds a lease on it: claiming, extracting and gating
-        here, judging in the tool. The yielded LeaseHold starts with lease, and every write that sets a lease notes it
-        there. When the request is cancelled (the time limit, a client that went away), the lease the record holds
-        ends before the cancel goes on, also when the cancel arrived during the COMMIT that set it, and the record
-        stays collected: the next request for the same text takes it over at once, rather than once a lease nobody
-        holds has run out. No LLM call is shielded; only that one write is.
+        in record(), and what the tool does after it, judging and making the proposal. The yielded LeaseHold starts
+        with lease, and every write that sets a lease notes it there. When the request is cancelled (the time limit,
+        a client that went away), the lease the record holds ends before the cancel goes on, also when the cancel
+        arrived during the COMMIT that set it, and the record stays collected: the next request for the same text
+        takes it over at once, rather than once a lease nobody holds has run out. No model call is shielded; only
+        that one write is.
 
         A model call refused for too little time before the request's limit ends the lease the same way: that call was
         not made, so the record is not queued for judging, and the caller gets NOT_ENOUGH_TIME, which it may send
@@ -359,13 +549,7 @@ class IngestService:
         try:
             extraction = await self._llm.extract_claims(text, previous_text=None, scope=scope, record_id=record_id)
         except LlmUnavailableError as e:
-            async with self._store.write_tx(caller) as uow:
-                held = await uow.records.mark_judging_pending(lease, e.reason)
-            return (
-                RecordOutcome("queued_for_judging", record_id, reason=_QUEUED_REASON[e.reason])
-                if held
-                else _taken_over(record_id)
-            )
+            return await self._wait(caller, lease, e.reason)
 
         kept, dropped = await self._gate(caller, scope, text, extraction.claims)
         reasons = tuple(dict.fromkeys(dropped))
@@ -415,6 +599,87 @@ class IngestService:
             quoted = conditions_quoted(text, [c.quote_text for c in draft.conditions])
             kept.append(GatedCandidate(_as_stored(draft, text[start:end]), start, end, digest, quoted))
         return kept, dropped
+
+
+def _passage(draft: ExtractedClaimDraft) -> str:
+    """The text a candidate is embedded as, to be searched for and to be indexed once it is confirmed."""
+    return passage_text(draft.claim_text, [(c.key, c.value) for c in draft.conditions])
+
+
+def _value_changed(draft: ExtractedClaimDraft, verdict: Verdict, target: ExistingKnowledgeBrief | None) -> bool:
+    """Whether a candidate that would stand in target's place states other values than it: in its claim, in its
+    quote, or in its condition quotes taken together.
+
+    Each is compared with its own counterpart. Counted over all the texts of a side, a negation that comes in the
+    claim would stand in for one that goes with a dropped condition.
+    """
+    if target is None or verdict not in _REPLACES_TARGET:
+        return False
+    return not (
+        values_preserved([draft.claim_text], [target.claim_text])
+        and values_preserved([draft.quote_text], [target.quote_text])
+        and values_preserved([c.quote_text for c in draft.conditions], [c.quote_text for c in target.conditions])
+    )
+
+
+def _with_duplicate_targets(judged: Sequence[JudgedCandidate]) -> list[JudgedCandidate]:
+    """judged, with duplicate_target as the inconsistency of each candidate that names a revision another of them
+    names too. An answer that was inconsistent already keeps its own. As in _repeated_by_all, a candidate names the
+    revision whose id its answer gives, shown to the judge or not.
+
+    A proposal that held two candidates for one revision would apply one and drop the other without a word, so such
+    candidates may only be rejected. judged is what the attach left for the proposal. The attach takes every
+    candidate that names a revision or none of them (_repeated_by_all), so those left that name one revision are
+    all that named it. Candidates that all repeat a revision are among them when the revision took no source.
+    """
+    named = Counter(one.comparison.target_revision_id for one in judged)
+    return [
+        replace(one, comparison=replace(one.comparison, inconsistency="duplicate_target"))
+        if _names_a_shared_revision(one.comparison, named)
+        else one
+        for one in judged
+    ]
+
+
+def _names_a_shared_revision(comparison: LlmComparisonResult, named: Mapping[int | None, int]) -> bool:
+    revision = comparison.target_revision_id
+    return revision is not None and comparison.inconsistency is None and named[revision] > 1
+
+
+def _repeated_by_all(judged: Sequence[JudgedCandidate]) -> list[int | None]:
+    """For each candidate, the revision it only repeats (_repeated_revision), or None when another candidate names
+    that revision without repeating it.
+
+    Candidates that all repeat one revision say nothing it does not, and attaching the record to it once drops none
+    of them. One that would change the revision has to reach a person together with those that repeat it: attached,
+    they would leave it looking like the only candidate that names the revision.
+    """
+    repeated = [_repeated_revision(one) for one in judged]
+    # The id in the answer, also when the judge was not shown that revision: an answer about a revision it did not
+    # read decides nothing, but with it the candidates do not all repeat the revision, and a person sees them.
+    named, repeats = Counter(one.comparison.target_revision_id for one in judged), Counter(repeated)
+    return [revision if repeats[revision] == named[revision] else None for revision in repeated]
+
+
+def _repeated_revision(judged: JudgedCandidate) -> int | None:
+    """The revision a candidate only repeats, or None. The judge calls it the same as a revision it was shown, with
+    no inconsistency and with its conditions preserved, and the text bears that out: its quote is that revision's
+    quote, and both state their conditions in the same words. The judge's answer can only keep a candidate from
+    this; what each side quotes decides.
+
+    A candidate that failed the gate repeats nothing: a person has to see a condition the text does not state. The
+    values of the two claim texts are not compared here: with the same quotes they differ only in how each was put
+    into words, and the candidate's wording is not kept.
+    """
+    comparison, target, draft = judged.comparison, judged.target, judged.candidate.draft
+    if comparison.verdict != "same" or comparison.inconsistency is not None or target is None:
+        return None
+    if not (judged.candidate.conditions_quoted and comparison.conditions_preserved):
+        return None
+    if not same_quote(draft.quote_text, target.quote_text):
+        return None
+    stated, stored = (c.quote_text for c in draft.conditions), (c.quote_text for c in target.conditions)
+    return target.revision_id if same_condition_quotes(stated, stored) else None
 
 
 def _as_stored(draft: ExtractedClaimDraft, quote: str) -> ExtractedClaimDraft:
@@ -476,4 +741,6 @@ def _answer_for(existing: LiveRecord) -> RecordOutcome:
             # Another request holds its lease and is judging it now. Nothing has failed, so there is no reason.
             return RecordOutcome("queued_for_judging", existing.record_id)
         case "judged":
+            if existing.dedup_attached:
+                return RecordOutcome("dedup_attached", existing.record_id)
             return RecordOutcome("no_change", existing.record_id, reasons=existing.no_change_reasons)

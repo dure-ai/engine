@@ -10,6 +10,7 @@ import time
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
+from typing import Literal
 
 import anyio
 import psycopg
@@ -95,8 +96,7 @@ def seed(migrator_url: str) -> dict[ScopeRef, int]:
                 "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES (%s, %s, %s, %s)",
                 [(org, principal, team, role) for team, principal, role in MEMBERS],
             )
-            init = add_release(conn, org)
-            _ = conn.execute("INSERT INTO release_pointers (org_id, current_release_id) VALUES (%s, %s)", (org, init))
+            _ = add_org(conn, org)
         revisions = {
             scope: add_revision(conn, scope, from_release=current_release(conn, scope.org_id)) for scope in buckets()
         }
@@ -135,6 +135,14 @@ def add_release(conn: Connection, org: str) -> int:
         (org, seq, parent, action),
     ).fetchone()
     return _first_int(row)
+
+
+def add_org(conn: Connection, org: str) -> int:
+    """The org's first release and the pointer that names it, which is what a request of the org pins. Returns the
+    release."""
+    init = add_release(conn, org)
+    _ = conn.execute("INSERT INTO release_pointers (org_id, current_release_id) VALUES (%s, %s)", (org, init))
+    return init
 
 
 def add_revision(
@@ -181,6 +189,23 @@ def terminate_backend(migrator_url: str, pid: int) -> None:
     """End one backend's session from another session, and wait until it has exited."""
     with psycopg.connect(migrator_url, autocommit=True) as conn:
         _ = conn.execute("SELECT pg_terminate_backend(%s, 5000)", (pid,))
+
+
+def slow_commits_of(seeded: Seeded, event: Literal["INSERT", "UPDATE"], *, then_fail: bool = False) -> None:
+    """Make the COMMIT of a transaction that ran event on raw_records and set a lease take half a second, through a
+    deferred trigger that runs at COMMIT; with then_fail, the COMMIT then fails, so the transaction does not go
+    through. A write that ends a lease (next_retry_at = now()) is left alone, so the release itself is not slowed."""
+    end = "RAISE EXCEPTION 'refused at commit'" if then_fail else "RETURN NULL"
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        _ = conn.execute(
+            "CREATE FUNCTION slow_lease_commit() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS"
+            f" $$ BEGIN PERFORM pg_sleep(0.5); {end}; END $$"
+        )
+        _ = conn.execute(
+            f"CREATE CONSTRAINT TRIGGER slow_lease_commit AFTER {event} ON raw_records"
+            " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW"
+            " WHEN (NEW.next_retry_at > now() + interval '1 minute') EXECUTE FUNCTION slow_lease_commit()"
+        )
 
 
 def end_session_at_commit(migrator_url: str, table: sql.Identifier) -> None:

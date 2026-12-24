@@ -134,6 +134,17 @@ REGISTRY: tuple[Entry, ...] = (
         tests=("tests/test_pg_auth_store.py", "tests/test_serve.py", "tests/test_token_state.py"),
     ),
     Entry(
+        path="app/ingest_service.py",
+        allows=frozenset({"construct:InternalCapability"}),
+        reason=(
+            "Builds the dedup_attach capability for the one transaction that adds a recorded text to the sources of"
+            " a revision that already says the same. Its org is the caller's; the store checks it against the caller"
+            " again, and attaches only through the record's lease and within the record's own scope."
+        ),
+        allowed_callers=frozenset({"adapters/mcp/record_tool.py"}),
+        tests=("tests/test_judging.py", "tests/test_dedup_attach.py"),
+    ),
+    Entry(
         path="infra/postgres/embedding_check.py",
         allows=frozenset({"raw_sql"}),
         reason=(

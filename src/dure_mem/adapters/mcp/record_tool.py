@@ -1,4 +1,4 @@
-"""The memory_record MCP tool: its arguments, its answer and the hand-off from ingest to judging."""
+"""The memory_record MCP tool: its arguments, its answer and the order of its steps, storing, judging and proposing."""
 
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Literal
@@ -7,11 +7,11 @@ from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from dure_mem.adapters.mcp.entry import DureMCPServer, tool_caller
-from dure_mem.app.ingest_service import MAX_TEXT_CHARS, TOOL, Admitted, IngestService, RecordOutcome
+from dure_mem.app.ingest_service import MAX_TEXT_CHARS, TOOL, IngestService, Judged, RecordOutcome
 from dure_mem.domain.models import CallerPrincipal
 
-# Judges an admitted record's candidates and ends its judging.
-Judge = Callable[[CallerPrincipal, Admitted], Awaitable[RecordOutcome]]
+# Makes the proposal of a judged record's candidates and ends its judging.
+Propose = Callable[[CallerPrincipal, Judged], Awaitable[RecordOutcome]]
 
 _DESCRIPTION = """Record a decision, rule or fact from text you were given, in your own personal, team or org scope.
 
@@ -22,7 +22,7 @@ reason, and for no_change the reasons candidates were dropped. Sending the same 
 the first record."""
 
 
-def add_record_tool(mcp: DureMCPServer, ingest: IngestService, judge: Judge) -> None:
+def add_record_tool(mcp: DureMCPServer, ingest: IngestService, propose: Propose) -> None:
     @mcp.tool(name=TOOL, description=_DESCRIPTION)
     async def memory_record(
         ctx: Context,
@@ -31,8 +31,13 @@ def add_record_tool(mcp: DureMCPServer, ingest: IngestService, judge: Judge) -> 
         external_doc_id: Annotated[str | None, Field(min_length=1, max_length=512)] = None,
     ) -> dict[str, object]:
         caller = tool_caller(ctx)
-        result = await ingest.record(caller, text, scope_type=scope, external_doc_id=external_doc_id)
-        if isinstance(result, RecordOutcome):
-            return result.to_json()
-        async with ingest.holding(caller, result.lease):
-            return (await judge(caller, result)).to_json()
+        admitted = await ingest.record(caller, text, scope_type=scope, external_doc_id=external_doc_id)
+        if isinstance(admitted, RecordOutcome):
+            return admitted.to_json()
+        # One hold for both steps: judging notes the lease it renews there, so a request cancelled while it judges,
+        # commits the renewal or proposes ends whichever lease the record holds.
+        async with ingest.holding(caller, admitted.lease) as hold:
+            judged = await ingest.judge(caller, admitted, hold)
+            if isinstance(judged, RecordOutcome):
+                return judged.to_json()
+            return (await propose(caller, judged)).to_json()

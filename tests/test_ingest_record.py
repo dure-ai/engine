@@ -21,6 +21,7 @@ from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac
 from dure_mem.domain.tokens import Scope
 from dure_mem.errors import DureError, LlmFailureReason, NoTimeForCallError, StoreAccessError, StoreError
+from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.repos import PgRecords
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.upstage.fake import FakeLlm
@@ -33,7 +34,7 @@ from tests.async_barrier import Barrier
 from tests.auth_world import MemoryAudit
 from tests.db import DbUnderTest
 from tests.solar_doubles import API_KEY, PROMPT_HMAC, Script, rig
-from tests.store_db import Seeded, caller, open_store
+from tests.store_db import Seeded, caller, open_store, slow_commits_of
 
 KEY = HmacKey("test-key-1", b"k" * 32)
 TEXT = "Deploys stop on Thursdays. Hotfixes are the exception."
@@ -55,7 +56,7 @@ def claim(quote: str = QUOTE, conditions: Sequence[Condition] = ()) -> Extracted
 
 
 def service(store: PgStore, llm: LlmPort | None = None, audit: MemoryAudit | None = None) -> IngestService:
-    return IngestService(store, llm or FakeLlm(claims=[claim()]), audit or MemoryAudit(), KEY)
+    return IngestService(store, llm or FakeLlm(claims=[claim()]), HashEmbedder(), audit or MemoryAudit(), KEY)
 
 
 def rows(seeded: Seeded, query: str, params: Sequence[object] = ()) -> list[tuple[object, ...]]:
@@ -75,6 +76,13 @@ def admitted(result: RecordOutcome | Admitted) -> Admitted:
 def outcome(result: RecordOutcome | Admitted) -> RecordOutcome:
     assert isinstance(result, RecordOutcome)
     return result
+
+
+def test_an_admitted_record_has_a_candidate_left_to_judge() -> None:
+    lease = Lease(1, datetime.now(UTC))
+
+    with pytest.raises(ValueError, match="no candidate"):
+        _ = Admitted(lease, ScopeRef("acme-org", "team", "team-a"), TEXT, (), ())
 
 
 # Storing the text
@@ -810,6 +818,19 @@ async def test_the_same_text_within_the_lease_waits_for_the_first_request(store:
     assert (again.outcome, again.reason, [kind for kind, _ in llm.calls]) == ("queued_for_judging", None, [])
 
 
+async def test_the_same_text_after_it_was_attached_is_answered_as_attached(seeded: Seeded, store: PgStore) -> None:
+    llm = FakeLlm(claims=[claim()])
+    first = admitted(await service(store, llm).record(writer(), TEXT))
+    async with store.write_tx(writer()) as uow:
+        assert await uow.records.mark_attached(first.lease)
+
+    again = outcome(await service(store, llm).record(writer(), TEXT))
+
+    assert (again, record_count(seeded)) == (RecordOutcome("dedup_attached", first.record_id), 1)
+    # Answered from the stored record: the text is not extracted a second time.
+    assert [kind for kind, _ in llm.calls] == ["extract"]
+
+
 async def test_the_same_text_after_the_lease_ran_out_takes_the_record_over(seeded: Seeded, store: PgStore) -> None:
     ingest = service(store, Crashing())
     await crash_once(ingest)
@@ -1077,6 +1098,10 @@ async def finish_pending(records: RecordWriter, lease: Lease) -> bool:
     return await records.mark_judging_pending(lease, "llm_error")
 
 
+async def finish_attached(records: RecordWriter, lease: Lease) -> bool:
+    return await records.mark_attached(lease)
+
+
 async def finish_renew(records: RecordWriter, lease: Lease) -> bool:
     return await records.renew(lease) is not None
 
@@ -1106,7 +1131,7 @@ async def wait_until_blocked_or_done(db: DbUnderTest, done: Callable[[], bool]) 
     raise AssertionError("the holder's write neither ended nor waited")
 
 
-@pytest.mark.parametrize("finish", [finish_judged, finish_pending, finish_renew])
+@pytest.mark.parametrize("finish", [finish_judged, finish_pending, finish_attached, finish_renew])
 async def test_a_holder_that_writes_while_another_request_decides_does_not_break_the_takeover(
     fresh_db: DbUnderTest, finish: Callable[[RecordWriter, Lease], Awaitable[bool]]
 ) -> None:
@@ -1292,23 +1317,6 @@ async def test_a_cancel_right_after_the_claim_commits_still_ends_the_lease(
 
 # A cancel that arrives during the COMMIT of a write that sets the lease (the claim's, the renewal's): the reviewer's
 # case from #134, a deferred trigger slower than the cancel.
-
-
-def slow_commits_of(seeded: Seeded, event: Literal["INSERT", "UPDATE"], *, then_fail: bool = False) -> None:
-    """Make the COMMIT of a transaction that ran event on raw_records and set a lease take half a second, through a
-    deferred trigger that runs at COMMIT; with then_fail, the COMMIT then fails, so the transaction does not go
-    through. A write that ends a lease (next_retry_at = now()) is left alone, so the release itself is not slowed."""
-    end = "RAISE EXCEPTION 'refused at commit'" if then_fail else "RETURN NULL"
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        _ = conn.execute(
-            "CREATE FUNCTION slow_lease_commit() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS"
-            f" $$ BEGIN PERFORM pg_sleep(0.5); {end}; END $$"
-        )
-        _ = conn.execute(
-            f"CREATE CONSTRAINT TRIGGER slow_lease_commit AFTER {event} ON raw_records"
-            " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW"
-            " WHEN (NEW.next_retry_at > now() + interval '1 minute') EXECUTE FUNCTION slow_lease_commit()"
-        )
 
 
 async def cancel_during_the_commit_after(

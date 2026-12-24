@@ -32,6 +32,7 @@ from dure_mem.errors import (
 from dure_mem.infra.postgres.session import Query, Session
 from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRefusal
 from dure_mem.ports.embedder import EMBEDDING_DIM, Vector
+from dure_mem.ports.llm import Condition, ExistingKnowledgeBrief
 from dure_mem.ports.store import (
     Lease,
     LineageInput,
@@ -244,6 +245,10 @@ def _cache_key(table: str) -> sql.Composed:
     ).format(**column)
 
 
+# One scope exactly, with the parameters of _scope_params.
+_SAME_SCOPE = sql.SQL("org_id = %(org)s AND scope_type = %(scope_type)s AND owner_id = %(owner)s")
+
+
 def _scope_params(scope: ScopeRef) -> dict[str, object]:
     return {"org": scope.org_id, "scope_type": scope.scope_type, "owner": scope.owner_id}
 
@@ -417,6 +422,41 @@ class PgRevisionIndex:
         return row.to_scope()
 
 
+def _check_k(k: int) -> None:
+    if k < 1:
+        raise ValueError(f"k must be at least 1, got {k}")
+
+
+def _conditions(stored: object) -> tuple[Condition, ...]:
+    """The conditions column of a revision as values. The column is a JSON array of objects with a key, a value and
+    a quote_text; anything else is damaged data, and a judge shown part of a revision's conditions would compare a
+    candidate with something the revision does not say."""
+    damaged = StoreError("a revision's stored conditions are not a list of key, value and quote_text")
+    if not isinstance(stored, list):
+        raise damaged
+    items: list[object] = stored  # pyright: ignore[reportUnknownVariableType]
+    conditions: list[Condition] = []
+    for item in items:
+        match item:
+            case {"key": str() as key, "value": str() as value, "quote_text": str() as quote}:
+                conditions.append(Condition(key, value, quote))
+            case _:
+                raise damaged
+    return tuple(conditions)
+
+
+@dataclass(frozen=True)
+class _ScopeNeighbourRow:
+    query_no: int  # the query's place in the list given, from 1
+    revision_id: int
+    claim_text: str
+    quote_text: str
+    conditions: object  # the decoded JSON of the conditions column
+
+    def to_brief(self) -> ExistingKnowledgeBrief:
+        return ExistingKnowledgeBrief(self.revision_id, self.claim_text, self.quote_text, _conditions(self.conditions))
+
+
 @dataclass(frozen=True)
 class PgRevisionSearch:
     """Search over the indexed revisions the caller may see."""
@@ -426,8 +466,7 @@ class PgRevisionSearch:
 
     async def nearest(self, emb: Vector, release_id: int, *, model: str, k: int) -> list[Neighbour]:
         with self._session.guarded():
-            if k < 1:
-                raise ValueError(f"k must be at least 1, got {k}")
+            _check_k(k)
             _check_model(model)
             literal = _vector_literal(emb)
             scope, params = _scope_filter(self._admission)
@@ -441,6 +480,31 @@ class PgRevisionSearch:
             params = {**params, "release_id": release_id, "model": model, "query": literal, "k": k}
             return await self._session.rows(query, params, Neighbour)
 
+    async def nearest_in_scope(
+        self, scope: ScopeRef, queries: Sequence[Vector], release_id: int, *, model: str, k: int
+    ) -> list[list[ExistingKnowledgeBrief]]:
+        with self._session.guarded():
+            _check_visible(self._admission, scope)
+            _check_k(k)
+            _check_model(model)
+            literals = [_vector_literal(emb) for emb in queries]
+            # One statement for every query: each one's k nearest come from the subquery, which orders on the plain
+            # column as nearest does, so the search is exact here too.
+            query = sql.SQL(
+                "SELECT q.query_no, n.revision_id, n.claim_text, n.quote_text, n.conditions"
+                + " FROM unnest(%(queries)s::vector[]) WITH ORDINALITY AS q (query, query_no)"
+                + " CROSS JOIN LATERAL ("
+                + "SELECT revision_id, claim_text, quote_text, conditions, emb <=> q.query AS cosine_distance"
+                + " FROM knowledge_revisions WHERE {scope} AND {live} AND emb_model = %(model)s"
+                + " ORDER BY cosine_distance, revision_id LIMIT %(k)s) AS n"
+                + " ORDER BY q.query_no, n.cosine_distance, n.revision_id"
+            ).format(scope=_SAME_SCOPE, live=_LIVE_AT)
+            params = {**_scope_params(scope), "release_id": release_id, "model": model, "queries": literals, "k": k}
+            found: list[list[ExistingKnowledgeBrief]] = [[] for _ in literals]
+            for row in await self._session.rows(query, params, _ScopeNeighbourRow):
+                found[row.query_no - 1].append(row.to_brief())
+            return found
+
 
 def _require_own_scope(admission: Admission, scope: ScopeRef) -> None:
     """Refuse a scope that is not one of the caller's own, whatever admin review allows: raw_records, record_blobs and
@@ -449,7 +513,6 @@ def _require_own_scope(admission: Admission, scope: ScopeRef) -> None:
         raise StoreAccessError("the scope is not one of the caller's own scopes")
 
 
-_SAME_SCOPE = sql.SQL("org_id = %(org)s AND scope_type = %(scope_type)s AND owner_id = %(owner)s")
 _SAME_CONTENT = sql.SQL("{} AND content_hmac = %(content_hmac)s").format(_SAME_SCOPE)
 
 # hashtextextended maps the key to the bigint the lock takes. Two keys that collide only wait for each other.
@@ -495,6 +558,7 @@ class _LiveRow:
     last_error_code: str | None
     expired: bool
     no_change_reasons: object  # the decoded JSON of provenance -> 'no_change_reasons', or None
+    dedup_attached: bool
 
     def to_live_record(self) -> LiveRecord:
         return LiveRecord(
@@ -503,11 +567,26 @@ class _LiveRow:
             self.last_error_code,
             lease_expired=self.expired,
             no_change_reasons=_strings(self.no_change_reasons),
+            dedup_attached=self.dedup_attached,
         )
 
 
 # The columns a statement that leases a record returns, read into Lease.
 _LEASE_COLUMNS = sql.SQL("record_id, next_retry_at AS until")
+
+# What a record that ended with every candidate attached keeps in its provenance.
+_ATTACHED = sql.SQL("""'{"dedup_attached": true}'::jsonb""")
+
+
+def _held(admission: Admission, lease: Lease) -> tuple[sql.Composed, dict[str, object]]:
+    """The raw_records rows that lease still holds, as a condition and its parameters: the record, in one of the
+    caller's own scopes, collected, with this lease. An expired lease that nobody has taken over still matches: its
+    request may finish, as long as no other request has started on the record."""
+    scope, params = _own_scope_filter(admission)
+    condition = sql.SQL(
+        "record_id = %(record_id)s AND {} AND ingest_status = 'collected' AND next_retry_at = %(until)s"
+    ).format(scope)
+    return condition, {**params, "record_id": lease.record_id, "until": lease.until}
 
 
 @dataclass(frozen=True)
@@ -543,10 +622,11 @@ class PgRecords:
             query = sql.SQL(
                 "SELECT record_id, ingest_status, last_error_code,"
                 + " (ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())) AS expired,"
-                + " provenance -> 'no_change_reasons' AS no_change_reasons"
+                + " provenance -> 'no_change_reasons' AS no_change_reasons,"
+                + " provenance @> {attached} AS dedup_attached"
                 + " FROM raw_records WHERE {scope}"
                 + " AND ingest_status IN ('collected', 'judging_pending', 'judged') ORDER BY record_id LIMIT 1{lock}"
-            ).format(scope=_SAME_CONTENT, lock=sql.SQL(" FOR NO KEY UPDATE" if locking else ""))
+            ).format(attached=_ATTACHED, scope=_SAME_CONTENT, lock=sql.SQL(" FOR NO KEY UPDATE" if locking else ""))
             match await self._session.rows(query, {**_scope_params(scope), "content_hmac": content_hmac}, _LiveRow):
                 case [row]:
                     return row.to_live_record()
@@ -622,18 +702,69 @@ class PgRecords:
         )
         return bool(await self._update_leased(lease, assignments, {"reasons": json.dumps(list(no_change_reasons))}))
 
+    async def mark_attached(self, lease: Lease) -> bool:
+        assignments = sql.SQL("ingest_status = 'judged', next_retry_at = NULL, provenance = provenance || {}").format(
+            _ATTACHED
+        )
+        return bool(await self._update_leased(lease, assignments, {}))
+
     async def _update_leased(self, lease: Lease, assignments: Query, extra: dict[str, object]) -> list[Lease]:
-        """Update the record only while lease is the one it holds, and return the lease it holds afterwards. An
-        expired lease that nobody has taken over still matches: its request may finish, as long as no other request
-        has started on the record."""
+        """Update the record only while lease is the one it holds, and return the lease it holds afterwards."""
         with self._session.guarded():
-            scope, params = _own_scope_filter(self._admission)
+            held, params = _held(self._admission, lease)
+            query = sql.SQL("UPDATE raw_records SET {assignments} WHERE {held} RETURNING {columns}").format(
+                assignments=assignments, held=held, columns=_LEASE_COLUMNS
+            )
+            return await self._session.rows(query, {**params, **extra}, Lease)
+
+
+@dataclass(frozen=True)
+class _RecordScope:
+    org_id: str
+    scope_type: ScopeType
+    owner_id: str
+
+    def to_scope(self) -> ScopeRef:
+        return ScopeRef(self.org_id, self.scope_type, self.owner_id)
+
+
+@dataclass(frozen=True)
+class _AttachedRevision:
+    revision_id: int
+
+
+@dataclass(frozen=True)
+class PgRevisionSources:
+    """knowledge_revisions.source_record_ids."""
+
+    _session: Session
+    _admission: Admission
+
+    async def attach(self, lease: Lease, revision_ids: Collection[int]) -> frozenset[int]:
+        with self._session.guarded():
+            capability = self._admission.internal_capability
+            if capability is None or capability.kind != "dedup_attach":
+                raise StoreAccessError("adding a record to a revision's sources needs the dedup_attach capability")
+            if not revision_ids:
+                return frozenset()
+            held, params = _held(self._admission, lease)
+            # The row lock is taken first and kept. A delete of the record must lock the same row before it looks
+            # for the revisions that rest on the record, so that it waits for this transaction and finds them.
+            lock = sql.SQL("SELECT org_id, scope_type, owner_id FROM raw_records WHERE {} FOR NO KEY UPDATE")
+            match await self._session.rows(lock.format(held), params, _RecordScope):
+                case [record]:
+                    scope = record.to_scope()
+                case _:
+                    return frozenset()
             query = sql.SQL(
-                "UPDATE raw_records SET {assignments} WHERE record_id = %(record_id)s AND {scope}"
-                + " AND ingest_status = 'collected' AND next_retry_at = %(until)s RETURNING {columns}"
-            ).format(assignments=assignments, scope=scope, columns=_LEASE_COLUMNS)
-            params = {**params, **extra, "record_id": lease.record_id, "until": lease.until}
-            return await self._session.rows(query, params, Lease)
+                "UPDATE knowledge_revisions SET source_record_ids = CASE"
+                + " WHEN %(record_id)s::bigint = ANY (source_record_ids) THEN source_record_ids"
+                + " ELSE array_append(source_record_ids, %(record_id)s::bigint) END"
+                + " WHERE revision_id = ANY (%(revision_ids)s::bigint[]) AND {scope}"
+                + " AND status = 'active' AND to_release_id IS NULL RETURNING revision_id"
+            ).format(scope=_SAME_SCOPE)
+            params = {**_scope_params(scope), "record_id": lease.record_id, "revision_ids": list(revision_ids)}
+            return frozenset(row.revision_id for row in await self._session.rows(query, params, _AttachedRevision))
 
 
 @dataclass(frozen=True)
