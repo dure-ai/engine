@@ -1,8 +1,17 @@
-"""The store's scope filter agrees with can_see_scope for every caller and every one of the 14 buckets.
+"""The access contract, in two parts.
 
-The store's filter is SQL and can_see_scope is Python, written separately, so a mistake in either shows up
-here as a mismatch. Each caller is one test case, and a failure lists the buckets that disagree.
+The store's scope filter agrees with can_see_scope for every caller and every one of the 14 buckets. The store's filter
+is SQL and can_see_scope is Python, written separately, so a mistake in either shows up here as a mismatch. Each caller
+is one test case, and a failure lists the buckets that disagree.
+
+The leak scenarios of tests/leak_scenarios.py find nothing of another scope in what the MCP tools answer, for every
+caller. Permissions are enforced in the app layer only: there is no row policy in the database, so whoever holds the
+server's database credentials is not stopped, and nothing here says otherwise.
 """
+
+import hashlib
+from collections.abc import AsyncIterator
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -12,7 +21,9 @@ from dure_mem.domain.access import can_see_scope
 from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.uow import PgStore
-from tests.recall_db import RecallSeed
+from tests.leak_scenarios import SCENARIOS, LeakScenario
+from tests.leak_world import LeakWorld, open_leak_world
+from tests.recall_db import TEAM_A, RecallSeed
 from tests.store_db import Seeded, buckets, caller, caller_id, callers
 
 pytestmark = pytest.mark.anyio
@@ -98,3 +109,32 @@ async def test_recall_matches_the_oracle(store: PgStore, indexed: dict[int, Scop
 
 def _name(scope: ScopeRef) -> str:
     return f"{scope.org_id}/{scope.scope_type}/{scope.owner_id}"
+
+
+# The scenario set as it was fixed before it was run: SHA-256 over the files below, in this order, with "\n" line ends.
+SCENARIO_FILES = ("leak_scenarios.py", "leak_world.py")
+SCENARIO_SET_SHA256 = "6f83d5a1c246eeb5f35121cdc28a526ba4e75a1ee9cfd432452924add01dbd00"
+
+
+def test_the_scenario_set_is_the_one_that_was_fixed() -> None:
+    sources = [Path(__file__).with_name(name).read_text(encoding="utf-8") for name in SCENARIO_FILES]
+
+    assert hashlib.sha256("".join(sources).encode()).hexdigest() == SCENARIO_SET_SHA256
+
+
+@pytest.fixture
+async def world(seeded: Seeded) -> AsyncIterator[LeakWorld]:
+    async with open_leak_world(seeded.db) as leak_world:
+        yield leak_world
+
+
+async def test_an_answer_with_something_hidden_fails_the_scenario(world: LeakWorld) -> None:
+    """bob's own answer, checked as if bob might see nothing: every scenario rests on this check."""
+    with pytest.raises(AssertionError, match=f"told bob of acme-org about .*{world.base(TEAM_A).revision_id}"):
+        _ = await world.call(caller(), "memory_recall", {"query": "rollout plan"}, sees=())
+
+
+@pytest.mark.parametrize("who", callers(), ids=caller_id)
+@pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda s: f"{s.id}-{s.run.__name__}")
+async def test_no_scenario_leaks(world: LeakWorld, scenario: LeakScenario, who: CallerPrincipal) -> None:
+    await scenario.run(world, who)
