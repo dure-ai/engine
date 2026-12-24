@@ -4,6 +4,7 @@ import ipaddress
 import math
 import os
 import re
+import unicodedata
 import urllib.parse
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -420,7 +421,7 @@ class UpstageEndpoint:
     """An Upstage API key and the base URL it is sent to. It cannot exist with a key that cannot go in a header, or
     with a URL the key must not be sent to: the key goes out as a Bearer header, so the URL must be https; plain http
     is allowed only to a loopback host, for a test server on the same machine. The URL has no whitespace, no character
-    that is not printable and no @, so it holds no user info and is safe to show. The settings of each model client
+    that is not printable and no @ in any spelling, so it holds no user info and is safe to show. The settings of each model client
     hold one."""
 
     api_key: str = field(repr=False)
@@ -444,19 +445,22 @@ class UpstageEndpoint:
         return None
 
     def _base_url_problem(self) -> str | None:
-        # The text is checked before it is parsed: a parser reads a URL with such characters in its own way.
+        """Why base_url is refused, or None. The text is checked before it is parsed, because a parser reads a URL
+        with such characters in its own way."""
         return self._base_url_text_problem() or self._base_url_parts_problem()
 
     def _base_url_text_problem(self) -> str | None:
         """Why base_url has a character no base URL may have, anywhere in it, or None."""
         base_url = self.base_url
-        # Checked first and on the raw text, so no later message, each of which shows the URL, can show user info, and
-        # so it does not matter where a URL parser would end the host. httpx2 would send user info as Basic auth in
-        # place of the Bearer header, so the key would not be sent at all.
-        if "@" in base_url:
+        # Checked first and on the text, so no later message, each of which shows the URL, can show user info, and so
+        # it does not matter where a URL parser would end the host. httpx2 would send user info as Basic auth in place
+        # of the Bearer header, so the key would not be sent at all. %40 and a character that normalizes to @, such as
+        # the fullwidth one, are no user info to a parser, but what stands before them may be a secret all the same.
+        spelled_out = unicodedata.normalize("NFKC", base_url)
+        if "@" in spelled_out or "%40" in spelled_out:
             return (
-                "base_url has an @, which starts or could be read as user info; "
-                "the URL is not shown because user info may hold a secret"
+                "base_url has an @ (as written, as %40, or as a character that reads as one), which a URL reader takes "
+                "as the end of user info; the URL is not shown because user info may hold a secret"
             )
         # httpx2 would percent-encode whitespace and unprintable characters into another URL and send the key there
         # without a word; refuse them where they are read.
@@ -489,8 +493,10 @@ class UpstageEndpoint:
 
     @staticmethod
     def _written_port(parts: urllib.parse.SplitResult) -> str:
-        """The port as written in the URL, after the host (or after the brackets of an IPv6 host), or "" for none."""
-        host_and_port = parts.netloc  # no user info to skip: a URL with an @ is refused before it is parsed
+        """The port as written in the URL, after the host (or after the brackets of an IPv6 host), or "" for none.
+        It reads the whole netloc as host and port, which holds only because _base_url_text_problem runs first and
+        refuses a URL with an @, so there is no user info to skip."""
+        host_and_port = parts.netloc
         if host_and_port.startswith("["):
             host_and_port = host_and_port.partition("]")[2]
         return host_and_port.partition(":")[2]

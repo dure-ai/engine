@@ -716,8 +716,8 @@ def test_an_endpoint_refuses_a_base_url_with_whitespace_anywhere(base_url: str) 
 
 
 AT_SIGN_PROBLEM = (
-    "invalid Upstage endpoint: base_url has an @, which starts or could be read as user info; "
-    "the URL is not shown because user info may hold a secret"
+    "invalid Upstage endpoint: base_url has an @ (as written, as %40, or as a character that reads as one), "
+    "which a URL reader takes as the end of user info; the URL is not shown because user info may hold a secret"
 )
 
 
@@ -765,10 +765,25 @@ def test_an_endpoint_refuses_an_at_sign_anywhere_in_a_base_url(base_url: str) ->
     assert str(caught.value) == AT_SIGN_PROBLEM
 
 
-def test_an_endpoint_takes_a_percent_encoded_at_sign_in_the_path() -> None:
-    assert UpstageEndpoint("test-key", base_url="https://api.upstage.ai/v1/%40team").base_url == (
-        "https://api.upstage.ai/v1/%40team"
-    )
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://user:s3cret\uff20other.example/v1",
+        "https://user:s3cret\ufe6bother.example/v1",
+        "https://user:s3cret%40other.example/v1",
+        "https://user:s3cret\uff05\uff14\uff10other.example/v1",
+        "https://api.upstage.ai/v1/%40team",
+    ],
+    ids=["fullwidth", "small", "percent-encoded", "fullwidth-percent-encoded", "percent-encoded-in-path"],
+)
+def test_an_endpoint_refuses_an_at_sign_in_another_spelling_and_keeps_the_url_out_of_the_message(
+    base_url: str,
+) -> None:
+    with pytest.raises(ValueError) as caught:
+        UpstageEndpoint("test-key", base_url=base_url)
+    message = str(caught.value)
+    assert message == AT_SIGN_PROBLEM
+    assert "s3cret" not in message
 
 
 def test_an_endpoint_names_a_bad_key_together_with_user_info_and_shows_neither() -> None:
@@ -776,8 +791,8 @@ def test_an_endpoint_names_a_bad_key_together_with_user_info_and_shows_neither()
         UpstageEndpoint("has space", base_url="https://user:s3cret@host/v1")
     assert str(caught.value) == (
         "invalid Upstage endpoint: the API key has whitespace, control or non-ASCII characters: "
-        "check UPSTAGE_API_KEY; base_url has an @, which starts or could be read as user info; "
-        "the URL is not shown because user info may hold a secret"
+        "check UPSTAGE_API_KEY; base_url has an @ (as written, as %40, or as a character that reads as one), "
+        "which a URL reader takes as the end of user info; the URL is not shown because user info may hold a secret"
     )
 
 
