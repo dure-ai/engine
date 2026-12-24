@@ -14,6 +14,7 @@ import json
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from typing import TypeIs, get_args
 
@@ -23,6 +24,7 @@ from dure_mem.domain.access import Admission
 from dure_mem.domain.models import Condition, HmacKey, KnowledgeRevision, ScopeRef, ScopeType
 from dure_mem.domain.proposals import (
     CONFIDENCE_FORMULA_VERSION,
+    REVIEW_ORDER,
     PendingReason,
     Verdict,
 )
@@ -51,6 +53,8 @@ from dure_mem.ports.embedder import Vector
 from dure_mem.ports.llm import Inconsistency
 from dure_mem.ports.store import (
     DecisionMode,
+    HeldRevision,
+    HoldReason,
     Lease,
     LineageInput,
     LineageInputType,
@@ -59,9 +63,12 @@ from dure_mem.ports.store import (
     NewClaim,
     NewProposal,
     NewRecord,
+    Opened,
     Proposal,
     ProposalItem,
+    Queued,
     RecalledRevision,
+    ReviewQueue,
     Waiting,
 )
 
@@ -248,6 +255,31 @@ class PgAuditLog:
                 "error_code": refusal.error_code,
             }
             await self._session.run(_AUDIT_INSERT, params)
+
+    async def add_admin_review(self, tool: str, opened: Sequence[Opened]) -> None:
+        with self._session.guarded():
+            if not self._admission.admin_review:
+                raise StoreAccessError("only a transaction with admin review records what admin review opened")
+            if not opened:
+                return
+            caller = self._admission.caller
+            # No error went with a call that succeeded, and the column takes no NULL.
+            query = sql.SQL(
+                "INSERT INTO decision_audit_log"
+                " (org_id, actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code)"
+                " SELECT %(org)s, %(principal)s, %(role)s, %(tool)s, kind, target_id, 'admin_review_used', 'NONE'"
+                " FROM unnest(%(kinds)s::text[], %(ids)s::text[]) WITH ORDINALITY AS opened (kind, target_id, place)"
+                " ORDER BY place"
+            )
+            params = {
+                "org": caller.org_id,
+                "principal": caller.principal_id,
+                "role": caller.role,
+                "tool": tool,
+                "kinds": [one.kind for one in opened],
+                "ids": [str(one.target_id) for one in opened],
+            }
+            await self._session.run(query, params)
 
 
 # The length of an HMAC-SHA256, the only digest embed_cache keys on.
@@ -1024,6 +1056,116 @@ class PgProposals:
         ).format(scope=SAME_SCOPE)
         params = {**scope_params(scope), "revision_ids": list(revision_ids)}
         return {row.revision_id: row.quote_text for row in await self._session.rows(query, params, _TargetQuote)}
+
+
+@dataclass(frozen=True)
+class _HeldRow:
+    revision_id: int
+    knowledge_id: int
+    org_id: str
+    scope_type: ScopeType
+    owner_id: str
+    hold_reason: HoldReason
+    claim_text: str | None
+    quote_text: str | None
+
+    def to_held(self) -> HeldRevision:
+        scope = ScopeRef(self.org_id, self.scope_type, self.owner_id)
+        return HeldRevision(
+            self.revision_id, self.knowledge_id, scope, self.hold_reason, self.claim_text, self.quote_text
+        )
+
+
+@dataclass(frozen=True)
+class _QueuedRow(_ProposalRow):
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class _ScopedQuote:
+    revision_id: int
+    org_id: str
+    scope_type: ScopeType
+    owner_id: str
+    quote_text: str
+
+
+@dataclass(frozen=True)
+class _ReadAt:
+    read_at: datetime
+
+
+@dataclass(frozen=True)
+class PgReview:
+    """The review queue: held revisions and waiting change sets, read in the scopes the transaction may see."""
+
+    _session: Session
+    _admission: Admission
+
+    async def queue(self, scope_types: Collection[ScopeType], limit: int) -> ReviewQueue:
+        with self._session.guarded():
+            if limit < 1:
+                raise ValueError(f"limit must be at least 1, got {limit}")
+            scope, scope_params = scope_filter(self._admission)
+            params = {**scope_params, "kinds": list(scope_types)}
+            [clock] = await self._session.rows(sql.SQL("SELECT now() AS read_at"), {}, _ReadAt)
+            held = await self._session.rows(
+                sql.SQL(
+                    "SELECT revision_id, knowledge_id, org_id, scope_type, owner_id, hold_reason, claim_text,"
+                    " quote_text FROM knowledge_revisions WHERE {scope} AND scope_type = ANY (%(kinds)s::text[])"
+                    " AND status = 'held' AND to_release_id IS NULL ORDER BY created_at, revision_id LIMIT %(limit)s"
+                ).format(scope=scope),
+                {**params, "limit": limit},
+                _HeldRow,
+            )
+            left = limit - len(held)
+            rows = await self._proposals(scope, params, left) if left else []
+            proposals = [row.to_proposal() for row in rows]
+            quotes = await self._quotes(scope, scope_params, proposals)
+            queued = [
+                Queued(Waiting(proposal, quotes.get(proposal.change_set_id, {})), row.created_at)
+                for row, proposal in zip(rows, proposals, strict=True)
+            ]
+            return ReviewQueue(tuple(row.to_held() for row in held), tuple(queued), clock.read_at)
+
+    async def _proposals(self, scope: sql.SQL, params: Mapping[str, object], limit: int) -> list[_QueuedRow]:
+        # The proposals a retract or a delete made come before the judged ones, then the verdict decides.
+        query = sql.SQL(
+            "SELECT {columns}, created_at FROM change_sets"
+            " WHERE {scope} AND scope_type = ANY (%(kinds)s::text[]) AND status = 'pending'"
+            " ORDER BY (pending_reason = 'reconfirm_superseded') DESC,"
+            " array_position(%(order)s::text[], primary_verdict), created_at, change_set_id LIMIT %(limit)s"
+        ).format(columns=_PROPOSAL_COLUMNS, scope=scope)
+        return await self._session.rows(query, {**params, "order": list(REVIEW_ORDER), "limit": limit}, _QueuedRow)
+
+    async def _quotes(
+        self, scope: sql.SQL, scope_params: Mapping[str, object], proposals: Sequence[Proposal]
+    ) -> Mapping[int, Mapping[int, str]]:
+        """For each proposal, by its change set id, the quotes of its targets that PgProposals.target_quotes would
+        give: read for all of them at once, and each kept only for a proposal of the scope its revision is in."""
+        wanted = {
+            item.target_revision_id
+            for proposal in proposals
+            for item in proposal.items
+            if item.target_revision_id is not None
+        }
+        if not wanted:
+            return {}
+        query = sql.SQL(
+            "SELECT revision_id, org_id, scope_type, owner_id, quote_text FROM knowledge_revisions"
+            " WHERE revision_id = ANY (%(revision_ids)s::bigint[]) AND {scope}"
+            " AND status <> 'retracted' AND quote_text IS NOT NULL"
+        ).format(scope=scope)
+        rows = await self._session.rows(query, {**scope_params, "revision_ids": sorted(wanted)}, _ScopedQuote)
+        found = {row.revision_id: (ScopeRef(row.org_id, row.scope_type, row.owner_id), row.quote_text) for row in rows}
+        return {
+            proposal.change_set_id: {
+                target: found[target][1]
+                for item in proposal.items
+                if (target := item.target_revision_id) in found and found[target][0] == proposal.scope
+            }
+            for proposal in proposals
+        }
 
 
 @dataclass(frozen=True)

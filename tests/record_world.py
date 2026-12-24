@@ -1,7 +1,8 @@
 """What the memory_record tests share: the HMAC key, a text to record and a stand-in for the step that makes the
 proposal."""
 
-from dure_mem.app.ingest_service import CandidateView, Judged, RecordOutcome
+from dure_mem.app.candidates import CandidateView
+from dure_mem.app.ingest_service import Judged, RecordOutcome
 from dure_mem.domain.models import CallerPrincipal, HmacKey
 
 KEY = HmacKey("test-key-1", b"k" * 32)

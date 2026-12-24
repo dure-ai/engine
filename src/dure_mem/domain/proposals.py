@@ -6,6 +6,7 @@ A record's candidates form one proposal, so each of these is one value for all o
 
 import math
 from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 from typing import Literal, get_args
 
 Verdict = Literal["same", "update", "contradict", "new", "deleted"]
@@ -81,3 +82,17 @@ def proposal_confidence(confidences: Iterable[float]) -> float:
     if lowest is None:
         raise ValueError("a proposal has at least one candidate")
     return kept_confidence(lowest)
+
+
+_SATURDAY = 5
+
+
+def business_days_waiting(made_at: datetime, read_at: datetime) -> int:
+    """How many business days a proposal made at made_at has waited when it is read at read_at: the weekdays after
+    the day it was made, up to the day it is read. Days are those of the UTC calendar, and no holiday is known.
+    Raises ValueError for a time without a zone."""
+    if made_at.tzinfo is None or read_at.tzinfo is None:
+        raise ValueError("counting the days a proposal has waited needs times with a zone")
+    made, read = made_at.astimezone(UTC).date(), read_at.astimezone(UTC).date()
+    waited = max((read - made).days, 0)
+    return sum((made + timedelta(days=n)).weekday() < _SATURDAY for n in range(1, waited + 1))

@@ -4,6 +4,7 @@ reasons a person decides it for.
 Expected values are written here, not taken from the code.
 """
 
+from datetime import UTC, datetime, timedelta, timezone
 from typing import get_args
 
 import pytest
@@ -13,6 +14,7 @@ from dure_mem.domain.proposals import (
     DecisionReason,
     PendingReason,
     Verdict,
+    business_days_waiting,
     kept_confidence,
     ordered_reasons,
     primary_verdict,
@@ -131,3 +133,46 @@ def test_proposal_confidence_of_no_candidate_is_refused() -> None:
 
 def test_proposals_are_reviewed_from_the_contradicting_to_the_new() -> None:
     assert REVIEW_ORDER == ("contradict", "deleted", "update", "same", "new")
+
+
+# 2026-12-14 is a Monday.
+MONDAY = datetime(2026, 12, 14, 9, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("waited", "expected"),
+    [
+        (timedelta(hours=10), 0),
+        (timedelta(days=1), 1),
+        (timedelta(days=4), 4),
+        (timedelta(days=5), 4),
+        (timedelta(days=6), 4),
+        (timedelta(days=7), 5),
+        (timedelta(days=14), 10),
+    ],
+    ids=["same-day", "tuesday", "friday", "saturday", "sunday", "next-monday", "two-weeks"],
+)
+def test_a_proposal_made_on_a_monday_has_waited_the_weekdays_since(waited: timedelta, expected: int) -> None:
+    assert business_days_waiting(MONDAY, MONDAY + waited) == expected
+
+
+def test_a_proposal_made_on_a_saturday_starts_waiting_on_monday() -> None:
+    saturday = MONDAY + timedelta(days=5)
+
+    assert [business_days_waiting(saturday, saturday + timedelta(days=n)) for n in (1, 2, 3)] == [0, 1, 2]
+
+
+def test_the_days_waited_are_counted_on_the_utc_calendar() -> None:
+    # 23:30 on Monday in UTC-3 is already Tuesday in UTC.
+    late_monday = datetime(2026, 12, 14, 23, 30, tzinfo=timezone(timedelta(hours=-3)))
+
+    assert business_days_waiting(MONDAY, late_monday) == 1
+
+
+def test_a_proposal_read_before_it_was_made_has_waited_no_day() -> None:
+    assert business_days_waiting(MONDAY + timedelta(days=3), MONDAY) == 0
+
+
+def test_a_time_without_a_zone_is_refused() -> None:
+    with pytest.raises(ValueError, match="needs times with a zone"):
+        _ = business_days_waiting(datetime(2026, 12, 14, 9, 0), MONDAY)

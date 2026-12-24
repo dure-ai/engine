@@ -8,9 +8,9 @@ from dataclasses import replace
 import anyio
 import pytest
 
+from dure_mem.app.candidates import CandidateView
 from dure_mem.app.ingest_service import (
     Admitted,
-    CandidateView,
     GatedCandidate,
     IngestService,
     Judged,
