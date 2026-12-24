@@ -7,7 +7,7 @@ import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Literal, override
+from typing import Literal, get_args, override
 
 import anyio
 import psycopg
@@ -28,6 +28,7 @@ from dure_mem.infra.upstage.fake import FakeLlm
 from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.transport import HttpResponse
 from dure_mem.ports.deadline import REQUEST_DEADLINE
+from dure_mem.ports.ledger import LedgerPurpose
 from dure_mem.ports.llm import Condition, ExtractedClaimDraft, Extraction, LlmPort
 from dure_mem.ports.store import Lease, LiveRecord, NewRecord, RecordWriter
 from tests.async_barrier import Barrier
@@ -590,6 +591,35 @@ async def test_too_little_time_for_the_extraction_ends_the_lease_and_tells_the_c
     assert rows(seeded, "SELECT ingest_status, last_error_code, next_retry_at <= now() FROM raw_records") == [
         ("collected", None, True)
     ]
+
+
+@pytest.mark.parametrize("purpose", get_args(LedgerPurpose))
+async def test_every_ledger_purpose_has_a_call_name_for_the_not_enough_time_answer(
+    store: PgStore, purpose: LedgerPurpose
+) -> None:
+    with pytest.raises(DureError) as e:
+        async with service(store).holding(writer()):
+            raise NoTimeForCallError(purpose, "2.0 s left before the request's time limit")
+
+    assert e.value.error_code == "NOT_ENOUGH_TIME"
+
+
+async def test_a_refused_call_with_no_ledger_purpose_is_a_bug_not_an_unnamed_model_call(store: PgStore) -> None:
+    with pytest.raises(ValueError, match="not a ledger purpose: 'rerank'"):
+        async with service(store).holding(writer()):
+            raise NoTimeForCallError("rerank", "2.0 s left before the request's time limit")
+
+
+async def test_a_refused_call_with_no_ledger_purpose_logs_the_id_of_the_record_it_held(
+    store: PgStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    lease = Lease(7, datetime(2026, 1, 1, tzinfo=UTC))
+
+    with pytest.raises(ValueError, match="not a ledger purpose: 'rerank'"):
+        async with service(store).holding(writer(), lease):
+            raise NoTimeForCallError("rerank", "2.0 s left before the request's time limit")
+
+    assert error_lines(caplog) == ["memory_record failed on stored record 7: ValueError"]
 
 
 @pytest.mark.parametrize(

@@ -18,6 +18,7 @@ from collections import Counter
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Literal, TypeIs, get_args
 
 import anyio
@@ -36,6 +37,7 @@ from dure_mem.domain.text_norm import content_hmac, embed_text_hmac, fold_whites
 from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError, NoTimeForCallError
 from dure_mem.ports.audit import ROLE_REFUSAL, SCOPE_REFUSAL, AuditPort, EntryRefusal
 from dure_mem.ports.embedder import EmbedderPort, Vector
+from dure_mem.ports.ledger import LedgerPurpose
 from dure_mem.ports.llm import (
     Condition,
     ExistingKnowledgeBrief,
@@ -480,7 +482,9 @@ class IngestService:
         A model call refused for too little time before the request's limit ends the lease the same way: that call was
         not made, so the record is not queued for judging, and the caller gets NOT_ENOUGH_TIME, which it may send
         again. A call made before it in the request, such as the extraction before judging, keeps its charge.
-        Any other failure leaves the record collected until its lease runs out, and its id is logged."""
+        Any other failure leaves the record collected until its lease runs out, and its id is logged. A refused call
+        whose purpose is not a ledger purpose is such a failure, a bug in the adapter that raised it: its id is logged
+        too, with its lease already ended."""
         hold = LeaseHold(() if lease is None else (lease,))
         try:
             yield hold
@@ -489,12 +493,23 @@ class IngestService:
             raise
         except NoTimeForCallError as e:
             await self._release(caller, hold.leases)
-            raise DureError("NOT_ENOUGH_TIME", _not_enough_time(e.purpose)) from None
+            try:
+                message = _not_enough_time(e.purpose)
+            except ValueError as unnamed:
+                # A sibling except clause does not see an error raised in this one, so it is logged from here.
+                self._log_failure(hold, unnamed)
+                raise
+            raise DureError("NOT_ENOUGH_TIME", message) from None
         except Exception as e:
-            if hold.leases:
-                # Only the class: the message, or that of an error it was raised from, can repeat the recorded text.
-                logger.error("%s failed on stored record %d: %s", TOOL, hold.leases[0].record_id, type(e).__name__)
+            self._log_failure(hold, e)
             raise
+
+    @staticmethod
+    def _log_failure(hold: LeaseHold, error: Exception) -> None:
+        """Log the id of the record a failed request held, so the failure can be traced to it."""
+        if hold.leases:
+            # Only the class: the message, or that of an error it was raised from, can repeat the recorded text.
+            logger.error("%s failed on stored record %d: %s", TOOL, hold.leases[0].record_id, type(error).__name__)
 
     async def _release(self, caller: CallerPrincipal, leases: Sequence[Lease]) -> None:
         """End the lease a stopped request's record holds, whichever of leases (newest first) that is: each release
@@ -690,13 +705,24 @@ def _as_stored(draft: ExtractedClaimDraft, quote: str) -> ExtractedClaimDraft:
 
 
 # The model call a NOT_ENOUGH_TIME answer names, by the purpose of the call that was refused.
-_CALL_NAMES: dict[str, str] = {"extract": "extraction", "judge": "judging", "embed": "embedding"}
+_CALL_NAMES: Mapping[LedgerPurpose, str] = MappingProxyType(
+    {"extract": "extraction", "judge": "judging", "embed": "embedding"}
+)
+
+
+def _is_ledger_purpose(value: str) -> TypeIs[LedgerPurpose]:
+    return value in get_args(LedgerPurpose)
 
 
 def _not_enough_time(purpose: str) -> str:
     """The NOT_ENOUGH_TIME message. It names the call that was not made, and claims nothing of the calls before it: an
-    extraction already made is charged when the judging call is the one refused."""
-    call = _CALL_NAMES.get(purpose, "model")
+    extraction already made is charged when the judging call is the one refused.
+
+    A purpose that is not a ledger purpose is a bug in the adapter that raised it, so it fails here instead of being
+    answered with a call nobody can name."""
+    if not _is_ledger_purpose(purpose):
+        raise ValueError(f"not a ledger purpose: {purpose!r}")
+    call = _CALL_NAMES[purpose]
     return (
         f"the request had too little time left for the {call} call, so that call was not made; the text is stored, "
         "and the same call may be sent again"

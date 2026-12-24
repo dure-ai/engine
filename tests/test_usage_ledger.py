@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from dataclasses import fields, is_dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import get_args
 
 import anyio
 import psycopg
@@ -25,9 +26,10 @@ from dure_mem.infra.postgres.usage_ledger import COLUMNS, ledger_params, pg_ledg
 from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.paid_call import PaidCalls
 from dure_mem.infra.upstage.transport import HttpResponse
-from dure_mem.ports.ledger import LedgerPurpose, LedgerRow, LedgerSink, TokenUsage
+from dure_mem.ports.ledger import ChatPurpose, LedgerPurpose, LedgerRow, LedgerSink, TokenUsage
 from dure_mem.ports.llm import ExistingKnowledgeBrief, ExtractedClaimDraft
 from tests.db import DbUnderTest
+from tests.migration_sql import sql_check_values
 from tests.solar_doubles import Hang, Script, cancel_when_blocked
 from tests.store_db import (
     ONE_CONNECTION,
@@ -151,7 +153,19 @@ async def test_postgres_fills_the_call_id_and_the_time(pool: AsyncPool, fresh_db
     assert isinstance(row["created_at"], datetime)
 
 
-@pytest.mark.parametrize("purpose", ["extract", "judge", "embed"])
+def test_the_chat_purposes_are_extract_and_judge() -> None:
+    assert get_args(ChatPurpose) == ("extract", "judge")
+
+
+def test_the_ledger_purposes_are_the_chat_purposes_and_embed() -> None:
+    assert get_args(LedgerPurpose) == ("extract", "judge", "embed")
+
+
+def test_the_ledger_purposes_match_the_purpose_check() -> None:
+    assert set(get_args(LedgerPurpose)) == sql_check_values("llm_usage_ledger", "purpose")
+
+
+@pytest.mark.parametrize("purpose", get_args(LedgerPurpose))
 async def test_each_purpose_is_stored(pool: AsyncPool, fresh_db: DbUnderTest, purpose: LedgerPurpose) -> None:
     await pg_ledger_sink(pool, TEST_SETTINGS)(replace(ROW, purpose=purpose))
 

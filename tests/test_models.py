@@ -185,10 +185,16 @@ def test_internal_capability_kinds_match_the_design() -> None:
     )
 
 
+UNKNOWN_KIND = (
+    "kind 'admin_override' is not one of ('migration', 'seed', 'delete_sql', 'judging_retry', 'bench_in_process', "
+    "'auto_confirm', 'dedup_attach', 'canon_sync')"
+)
+
+
 @pytest.mark.parametrize(
     ("kind", "org_id", "reason", "problem"),
     [
-        ("admin_override", "o1", "r", "kind 'admin_override' is not an internal capability kind"),
+        ("admin_override", "o1", "r", UNKNOWN_KIND),
         ("auto_confirm", "", "r", "org id must not be blank"),
         ("auto_confirm", " o1", "r", "org id must not have surrounding spaces, got ' o1'"),
         ("auto_confirm", "o\n1", "r", "org id must be printable, got 'o\\n1'"),
