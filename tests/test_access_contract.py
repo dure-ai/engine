@@ -7,10 +7,13 @@ here as a mismatch. Each caller is one test case, and a failure lists the bucket
 import psycopg
 import pytest
 
+from dure_mem.app.recall_service import RecallService
 from dure_mem.domain.access import can_see_scope
 from dure_mem.domain.models import CallerPrincipal, ScopeRef
+from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.uow import PgStore
-from tests.store_db import Seeded, buckets, caller, callers
+from tests.recall_db import RecallSeed
+from tests.store_db import Seeded, buckets, caller, caller_id, callers
 
 pytestmark = pytest.mark.anyio
 
@@ -74,6 +77,23 @@ async def test_get_matches_the_oracle(
 
     expected = {b for b in buckets() if can_see_scope(caller, b, admin_review=admin_review)}
     assert sorted(map(_name, found ^ expected)) == []
+
+
+# memory_recall never opens admin review, so each caller is compared with what it sees without it.
+RECALL_CALLERS = callers()
+
+
+@pytest.fixture
+async def indexed(recall_seed: RecallSeed) -> dict[int, ScopeRef]:
+    return await recall_seed.in_every_bucket("shared rollout plan")
+
+
+@pytest.mark.parametrize("who", RECALL_CALLERS, ids=[caller_id(c) for c in RECALL_CALLERS])
+async def test_recall_matches_the_oracle(store: PgStore, indexed: dict[int, ScopeRef], who: CallerPrincipal) -> None:
+    recall = await RecallService(store, HashEmbedder()).recall(who, "shared rollout plan", k=50)
+
+    expected = {b for b in buckets() if can_see_scope(who, b)}
+    assert sorted(map(_name, {item.scope for item in recall.items} ^ expected)) == []
 
 
 def _name(scope: ScopeRef) -> str:

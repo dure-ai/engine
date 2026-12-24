@@ -5,13 +5,14 @@ The errors fall into four families, each answered in one place:
 - Startup refusals (DbConnectError, DbRoleError) stop dure-serve or a dure command with an exit status; no request
   ever sees them. EmbeddingModelError is the refusal of a startup check too (verify_embedding_model); the command
   that runs that check decides its exit status.
-- The pipeline signal (LlmUnavailableError) is not an error to the caller: the pipeline moves the record to
-  judging_pending, and memory_record answers queued_for_judging.
+- The pipeline signal (LlmUnavailableError) is not an error to memory_record's caller: the pipeline moves the record
+  to judging_pending, and memory_record answers queued_for_judging. memory_recall stores nothing to come back to, so
+  it answers EMBEDDING_UNAVAILABLE when its query embedding raises it.
 - Store failures (StoreError and its subclasses) leave the store as they are. At each request boundary
   store_failure_error decides whether the caller may send the same request again; any other store failure is a
   server error there.
-- The caller contract (ErrorCode, RETRYABLE, DureError) is what a tool call fails with; the MCP entry turns a
-  DureError into the tool error envelope.
+- The caller contract (ErrorCode, RETRYABLE, RETRYABLE_BY_CAUSE, DureError) is what a tool call fails with; the MCP
+  entry turns a DureError into the tool error envelope.
 
 A ValueError from a domain value is not in any family: the same checks also run on stored rows, where a failure is
 our bug, not the caller's. A tool turns one into INVALID_ARGUMENT only in its own argument parse step, where the
@@ -27,24 +28,28 @@ from typing import Literal, assert_never
 
 # SQLSTATE classes of a database failure that starting again does not fix: 42, a privilege or an object the check
 # needs is missing, and 28, an authorization the server refused on an open connection. A login refused while
-# connecting carries no sqlstate in the driver, so it is not among them (see DbConnectError.is_permanent).
+# connecting carries no sqlstate in the driver, so it is not among them (see DbConnectError.from_driver).
 _PERMANENT_SQLSTATE_CLASSES = frozenset({"28", "42"})
 
 
 class DbConnectError(Exception):
     """A database connection failed. The message names the host and database but never the password.
-    sqlstate is the server's error code when the driver reports one."""
+    retryable says whether starting again later may succeed; the place that raises knows, so it says. sqlstate is
+    the server's error code when the driver reports one."""
 
-    def __init__(self, message: str, *, sqlstate: str | None = None) -> None:
+    def __init__(self, message: str, *, retryable: bool, sqlstate: str | None = None) -> None:
         super().__init__(message)
+        self.retryable: bool = retryable
         self.sqlstate: str | None = sqlstate
 
-    @property
-    def is_permanent(self) -> bool:
-        """Whether starting again cannot fix it, by its sqlstate. A failure to connect at all carries no sqlstate in
-        the driver, so a wrong password or database name counts as not permanent: it cannot be told apart from a
-        server that is still starting."""
-        return self.sqlstate is not None and self.sqlstate[:2] in _PERMANENT_SQLSTATE_CLASSES
+    @classmethod
+    def from_driver(cls, message: str, sqlstate: str | None) -> DbConnectError:
+        """For a failure the driver reported: retryable unless its sqlstate is of a class starting again does not
+        fix. A failure to connect at all carries no sqlstate in the driver, so every one counts as retryable, a
+        wrong password, database name or connection option too: by class it cannot be told apart from a server that
+        is still starting."""
+        permanent = sqlstate is not None and sqlstate[:2] in _PERMANENT_SQLSTATE_CLASSES
+        return cls(message, retryable=not permanent, sqlstate=sqlstate)
 
 
 class DbRoleError(Exception):
@@ -213,6 +218,7 @@ ErrorCode = Literal[
     "LOCK_TIMEOUT",
     "STORE_UNAVAILABLE",
     "NOT_ENOUGH_TIME",
+    "EMBEDDING_UNAVAILABLE",
 ]
 
 # A caller may try again for these. STALE_CHANGE_SET is retried against details.new_change_set_id, which makes it
@@ -230,15 +236,23 @@ RETRYABLE: frozenset[ErrorCode] = frozenset(
     }
 )
 
+# Codes whose answer depends on what caused them, so each DureError of these says whether it is retryable. A query
+# embedding that hit a rate limit or a provider error may succeed when sent again; one refused by the cost cap, or
+# answered with something unusable, would fail the same way.
+RETRYABLE_BY_CAUSE: frozenset[ErrorCode] = frozenset({"EMBEDDING_UNAVAILABLE"})
+
 
 class DureError(Exception):
     """A failure the caller is told about, with a code from ErrorCode. The MCP adapter turns it into the tool
     error envelope; authentication failures never get here, they are a plain HTTP 401.
 
     It is not the base of the other engine errors, on purpose: `except DureError` at the entry would otherwise turn
-    a store failure or a startup refusal into an envelope."""
+    a store failure or a startup refusal into an envelope.
 
-    def __init__(
+    retryable is given for a code in RETRYABLE_BY_CAUSE, and only for those: every other code's answer is fixed by
+    RETRYABLE, so a flag could only contradict it."""
+
+    def __init__(  # noqa: PLR0913 - each is a field of the envelope
         self,
         error_code: ErrorCode,
         message: str,
@@ -246,19 +260,23 @@ class DureError(Exception):
         field: str | None = None,
         new_change_set_id: int | None = None,
         retry_after_s: float | None = None,
+        retryable: bool | None = None,
     ) -> None:
+        if (error_code in RETRYABLE_BY_CAUSE) != (retryable is not None):
+            raise ValueError(f"{error_code} {'needs' if retryable is None else 'takes no'} retryable flag")
         super().__init__(f"{error_code}: {message}")
         self.error_code: ErrorCode = error_code
         self.message: str = message
         self.field: str | None = field
         self.new_change_set_id: int | None = new_change_set_id
         self.retry_after_s: float | None = retry_after_s
+        self.retryable: bool = self.error_code in RETRYABLE if retryable is None else retryable
 
     def envelope(self) -> dict[str, object]:
         return {
             "error_code": self.error_code,
             "message": self.message,
-            "retryable": self.error_code in RETRYABLE,
+            "retryable": self.retryable,
             "details": {
                 "new_change_set_id": self.new_change_set_id,
                 "retry_after_s": self.retry_after_s,

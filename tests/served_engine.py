@@ -1,11 +1,12 @@
-"""The engine served on a real socket for end-to-end tests: server.build_app on Postgres, with memory_record on the
-real Solar client and the real ledger sink, under uvicorn in the test's event loop, and a Solar stub reached by IP
-address, so no host name is resolved. Judging embeds with the hash embedder, which makes no call."""
+"""The engine served on a real socket for end-to-end tests: server.build_app on Postgres, with memory_record and
+memory_recall on the real Solar clients and the real ledger sink, under uvicorn in the test's event loop, and a Solar
+stub reached by IP address, so no host name is resolved. Judging embeds with the hash embedder, which makes no call."""
 
 import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from typing import cast
 
 import anyio
 import pytest
@@ -19,14 +20,17 @@ from starlette.types import ASGIApp
 
 from dure_mem.adapters import cli
 from dure_mem.adapters.mcp.entry import DureMCPServer
+from dure_mem.adapters.mcp.recall_tool import add_recall_tool
 from dure_mem.adapters.mcp.record_tool import add_record_tool
 from dure_mem.adapters.mcp.server import build_app
 from dure_mem.app.ingest_service import IngestService
-from dure_mem.config import MIGRATOR_URL_ENV, LlmSettings, ServerSettings
+from dure_mem.app.recall_service import RecallService
+from dure_mem.config import MIGRATOR_URL_ENV, EmbedSettings, LlmSettings, ServerSettings, UpstageEndpoint
 from dure_mem.domain.text_norm import hmac_sha256
-from dure_mem.infra.hash_embedder import HashEmbedder
+from dure_mem.infra.hash_embedder import HashEmbedder, hash_vector
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.postgres.usage_ledger import pg_ledger_sink
+from dure_mem.infra.upstage.embedder import SolarEmbedder
 from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.paid_call import PaidCalls
 from dure_mem.infra.upstage.transport import HttpTransport
@@ -57,16 +61,35 @@ async def served(app: ASGIApp) -> AsyncGenerator[int]:
 
 @dataclass
 class SolarStub:
-    """A Solar-shaped chat completions endpoint that extracts one claim quoting TEXT whole. sent keeps each request's
-    body. With hold, a call waits on it once it has arrived and set entered, so a test knows a request holds its place.
-    Mutable on purpose: the endpoint records into it while the test runs."""
+    """A Solar-shaped chat completions endpoint that extracts one claim quoting TEXT whole, and an embeddings endpoint
+    that answers hash_vector of each input. sent keeps each chat request's body. With hold, a chat call waits on it once
+    it has arrived and set entered, so a test knows a request holds its place. Mutable on purpose: the endpoints record
+    into it while the test runs."""
 
     hold: anyio.Event | None = None
     entered: anyio.Event = field(default_factory=anyio.Event)
     sent: list[bytes] = field(default_factory=list[bytes])
 
     def app(self) -> Starlette:
-        return Starlette(routes=[Route("/v1/chat/completions", self._completions, methods=["POST"])])
+        return Starlette(
+            routes=[
+                Route("/v1/chat/completions", self._completions, methods=["POST"]),
+                Route("/v1/embeddings", self._embeddings, methods=["POST"]),
+            ]
+        )
+
+    async def _embeddings(self, request: Request) -> JSONResponse:
+        body: dict[str, object] = json.loads(await request.body())
+        sent = body["input"]
+        assert isinstance(sent, list)
+        texts = [str(text) for text in cast("list[object]", sent)]
+        return JSONResponse(
+            {
+                "model": str(body["model"]),
+                "data": [{"index": i, "embedding": list(hash_vector(text))} for i, text in enumerate(texts)],
+                "usage": {"prompt_tokens": sum(len(text) for text in texts)},
+            }
+        )
 
     async def _completions(self, request: Request) -> JSONResponse:
         self.sent.append(await request.body())
@@ -104,20 +127,23 @@ def issued_tokens(
 
 @asynccontextmanager
 async def served_engine(db: DbUnderTest, settings: ServerSettings, stub: SolarStub) -> AsyncGenerator[AsyncClient]:
-    """server.build_app on db, with memory_record on the Solar client pointed at stub, served on a real socket; yields
-    a client for it by IP."""
+    """server.build_app on db, with memory_record and memory_recall on the Solar clients pointed at stub, served on a
+    real socket; yields a client for it by IP."""
     async with served(stub.app()) as stub_port, open_store(db.app_url) as (_, pool):
-        llm_settings = LlmSettings(API_KEY, budget_usd=None, base_url=f"http://127.0.0.1:{stub_port}/v1")
+        endpoint = UpstageEndpoint(API_KEY, base_url=f"http://127.0.0.1:{stub_port}/v1")
+        llm_settings = LlmSettings(endpoint, budget_usd=None)
         transport = HttpTransport.from_settings(llm_settings)
         try:
             ledger = pg_ledger_sink(pool, TEST_SETTINGS)
             calls = PaidCalls.from_settings(llm_settings, ledger=ledger, transport=transport)
             llm = SolarLlm(llm_settings, calls=calls, prompt_hmac=hmac_sha256(b"prompt-key"))
+            embedder = SolarEmbedder(EmbedSettings(endpoint), calls=calls, prompt_hmac=hmac_sha256(b"prompt-key"))
 
-            def register_record_tool(mcp: DureMCPServer, store: PgStore, audit: AuditPort) -> None:
+            def register_tools(mcp: DureMCPServer, store: PgStore, audit: AuditPort) -> None:
                 add_record_tool(mcp, IngestService(store, llm, HashEmbedder(), audit, KEY), Proposing())
+                add_recall_tool(mcp, RecallService(store, embedder))
 
-            app = build_app(pool, TEST_SETTINGS, settings, register_record_tool)
+            app = build_app(pool, TEST_SETTINGS, settings, register_tools)
             async with served(app) as port, AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
                 yield client
         finally:
@@ -127,4 +153,9 @@ async def served_engine(db: DbUnderTest, settings: ServerSettings, stub: SolarSt
 async def record(client: AsyncClient, token: str) -> Response:
     """memory_record of TEXT into the caller's team."""
     body = rpc("tools/call", {"name": "memory_record", "arguments": {"text": TEXT, "scope": "team"}}, 3)
+    return await client.post("/mcp", json=body, headers=dict(HEADERS, Authorization=f"Bearer {token}"))
+
+
+async def recall(client: AsyncClient, token: str, query: str) -> Response:
+    body = rpc("tools/call", {"name": "memory_recall", "arguments": {"query": query}}, 4)
     return await client.post("/mcp", json=body, headers=dict(HEADERS, Authorization=f"Bearer {token}"))

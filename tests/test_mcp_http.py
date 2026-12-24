@@ -39,6 +39,8 @@ from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import ALL_SCOPES, Role, Scope
 from dure_mem.errors import (
+    RETRYABLE,
+    RETRYABLE_BY_CAUSE,
     ConnectionLostError,
     DureError,
     ErrorCode,
@@ -48,8 +50,9 @@ from dure_mem.errors import (
 )
 from dure_mem.ports.audit import AuditPort, EntryRefusal, EntryRejection
 from tests.auth_world import NOW, AuditRow, MemoryAudit, World
-from tests.db import SQL_DIR, DbUnderTest
+from tests.db import DbUnderTest
 from tests.mcp_http_client import INITIALIZE, post, rpc
+from tests.migration_sql import sql_check_values
 from tests.untyped import JsonObject, json_list, json_object
 
 WRITE_SCOPES: frozenset[Scope] = frozenset({"memory:write:personal", "memory:write:team", "memory:write:org"})
@@ -491,15 +494,6 @@ def test_a_slow_audit_write_does_not_hold_up_other_requests(world: World) -> Non
     assert [row.result for row in audit.rows] == ["rejected_scope"]
 
 
-def sql_check_values(column: str) -> set[str]:
-    """The values a CHECK (column IN (...)) on decision_audit_log allows, read from migration 001."""
-    sql = (SQL_DIR / "001_init_v0_1.sql").read_text(encoding="utf-8")
-    table = sql[sql.index("CREATE TABLE IF NOT EXISTS decision_audit_log") :]
-    match = re.search(rf"\b{column}\s+text NOT NULL CHECK \({column} IN \((.*?)\)\)", table, re.DOTALL)
-    assert match is not None, f"no CHECK on decision_audit_log.{column}"
-    return set(re.findall(r"'([^']+)'", match.group(1)))
-
-
 def test_the_tool_table_matches_the_audit_log_tool_check(fresh_db: DbUnderTest) -> None:
     # Read from a migrated database, not from 001: a later migration replaces the constraint.
     with psycopg.connect(fresh_db.migrator_url) as conn:
@@ -511,7 +505,7 @@ def test_the_tool_table_matches_the_audit_log_tool_check(fresh_db: DbUnderTest) 
 
 
 def test_every_entry_rejection_is_an_audit_log_result() -> None:
-    assert set(get_args(EntryRejection)) <= sql_check_values("result")
+    assert set(get_args(EntryRejection)) <= sql_check_values("decision_audit_log", "result")
 
 
 async def failing_audit(caller: CallerPrincipal, tool: str, refusal: EntryRefusal) -> None:
@@ -673,6 +667,27 @@ def test_each_error_code_says_whether_it_is_retryable(code: ErrorCode, retryable
 
 
 def test_the_retryable_table_covers_every_error_code() -> None:
-    assert set(get_args(ErrorCode)) == set(EXPECTED_RETRYABLE)
+    assert set(get_args(ErrorCode)) == set(EXPECTED_RETRYABLE) | {"EMBEDDING_UNAVAILABLE"}
+
+
+def test_a_code_is_retryable_by_its_cause_or_by_the_fixed_table_never_both() -> None:
+    assert RETRYABLE.isdisjoint(RETRYABLE_BY_CAUSE)
+    assert {"EMBEDDING_UNAVAILABLE"} == RETRYABLE_BY_CAUSE
+
+
+@pytest.mark.parametrize("retryable", [True, False])
+def test_embedding_unavailable_says_what_its_cause_allows(retryable: bool) -> None:
+    error = DureError("EMBEDDING_UNAVAILABLE", "m", retryable=retryable)
+    assert error.envelope()["retryable"] is retryable
+
+
+def test_embedding_unavailable_needs_to_be_told_whether_it_is_retryable() -> None:
+    with pytest.raises(ValueError, match="EMBEDDING_UNAVAILABLE"):
+        _ = DureError("EMBEDDING_UNAVAILABLE", "m")
+
+
+def test_a_code_with_a_fixed_answer_refuses_a_retryable_flag() -> None:
+    with pytest.raises(ValueError, match="NOT_ENOUGH_TIME"):
+        _ = DureError("NOT_ENOUGH_TIME", "m", retryable=False)
 
 

@@ -8,8 +8,8 @@ import anyio
 import psycopg
 import pytest
 
-from dure_mem.domain.models import ScopeRef
-from dure_mem.domain.terms import index_terms, passage_text
+from dure_mem.domain.models import HmacKey, ScopeRef
+from dure_mem.domain.terms import index_terms, passage_terms, passage_text
 from dure_mem.domain.text_norm import embed_text_hmac
 from dure_mem.errors import (
     CommitRefusedError,
@@ -28,7 +28,7 @@ from tests.store_db import TEST_SETTINGS, Seeded, add_release, add_revision, cal
 
 pytestmark = pytest.mark.anyio
 
-KEY = b"k" * 32
+KEY = HmacKey("test-key", b"k" * 32)
 OTHER_MODEL = "other-embedding-1024"
 BOB = ScopeRef("acme-org", "personal", "bob")
 TEAM_A = ScopeRef("acme-org", "team", "team-a")
@@ -44,7 +44,7 @@ EXACT: Vector = tuple(((i % 7) - 3) * 0.25 + 0.125 for i in range(EMBEDDING_DIM)
 
 
 def hmac_of(text: str) -> bytes:
-    return embed_text_hmac(KEY, text)
+    return embed_text_hmac(KEY.secret, text)
 
 
 def migrator_rows(db: DbUnderTest, query: LiteralString, *params: object) -> list[tuple[object, ...]]:
@@ -60,7 +60,7 @@ async def cache(store: PgStore, scope: ScopeRef, text: str, *, model: str = HASH
 async def confirm(store: PgStore, revision_id: int, text: str, *, model: str = HASH_MODEL) -> None:
     async with store.write_tx(caller()) as uow:
         _ = await uow.commit_release_lock()
-        await uow.revision_index.write_at_confirm(revision_id, model=model, text_hmac=hmac_of(text), terms=index_terms(text))
+        await uow.revision_index.write_at_confirm(revision_id, model=model, passage=text, key=KEY)
 
 
 def index_fields(db: DbUnderTest, revision_id: int) -> tuple[object, ...]:
@@ -232,9 +232,22 @@ async def test_confirm_writes_the_vector_model_length_and_terms(store: PgStore, 
     revision = seeded.revisions[BOB]
     await cache(store, BOB, FREEZE)
     await confirm(store, revision, FREEZE)
-    terms = index_terms(FREEZE)
+    terms = passage_terms(FREEZE)
     assert index_fields(seeded.db, revision) == (True, HASH_MODEL, terms.total())
     assert stored_terms(seeded.db, revision) == dict(terms)
+
+
+async def test_confirm_stores_the_passage_terms_so_a_one_syllable_word_is_found(store: PgStore, seeded: Seeded) -> None:
+    """The stored terms are passage_terms, not index_terms: "집에" also stores "집", the term of the query "집"."""
+    text = passage_text("집에 책상이 있다", [])
+    revision = seeded.revisions[BOB]
+    await cache(store, BOB, text)
+    await confirm(store, revision, text)
+
+    stored = stored_terms(seeded.db, revision)
+    assert stored == dict(passage_terms(text))
+    assert "집" in stored
+    assert set(index_terms("집")) <= set(stored)
 
 
 async def test_a_missing_vector_rolls_back_the_whole_transaction(store: PgStore, seeded: Seeded) -> None:
@@ -245,7 +258,7 @@ async def test_a_missing_vector_rolls_back_the_whole_transaction(store: PgStore,
             # An earlier write of the same transaction, which must not commit either.
             await uow.embed_cache.put(BOB, HASH_MODEL, hmac_of(LUNCH), hash_vector(LUNCH), lineage=FROM_RECORD)
             await uow.revision_index.write_at_confirm(
-                revision, model=HASH_MODEL, text_hmac=hmac_of(FREEZE), terms=index_terms(FREEZE)
+                revision, model=HASH_MODEL, passage=FREEZE, key=KEY
             )
     assert index_fields(seeded.db, revision) == (False, None, 0)
     assert stored_terms(seeded.db, revision) == {}
@@ -295,7 +308,7 @@ async def wait_until_an_app_session_waits_for_a_lock(db: DbUnderTest) -> None:
 async def index_in_its_own_transaction(store: PgStore, revision_id: int, text: str) -> None:
     async with store.write_tx(caller()) as uow:
         await uow.revision_index.write_at_confirm(
-            revision_id, model=HASH_MODEL, text_hmac=hmac_of(text), terms=index_terms(text)
+            revision_id, model=HASH_MODEL, passage=text, key=KEY
         )
 
 
@@ -316,7 +329,7 @@ async def test_a_confirm_that_races_another_waits_and_sees_the_revision_indexed(
         with anyio.fail_after(10):
             async with anyio.create_task_group() as tasks, store.write_tx(caller()) as uow:
                 await uow.revision_index.write_at_confirm(
-                    revision, model=HASH_MODEL, text_hmac=hmac_of(FREEZE), terms=index_terms(FREEZE)
+                    revision, model=HASH_MODEL, passage=FREEZE, key=KEY
                 )
                 tasks.start_soon(racing)
                 await wait_until_an_app_session_waits_for_a_lock(seeded.db)
@@ -372,19 +385,24 @@ async def test_confirm_stores_each_term_with_its_count_and_the_length(store: PgS
 
 
 @pytest.mark.parametrize(
-    "terms",
-    [{"": 1}, {"freeze": 0}, {"freeze": True}, {"freeze": 1.0}],
-    ids=["empty-term", "zero-count", "bool-count", "float-count"],
+    ("passage", "key", "error"),
+    [
+        (b"Deploys freeze", KEY, TypeError),
+        (FREEZE, KEY.secret, TypeError),
+        ("Deploys \ud800 freeze", KEY, ValueError),
+    ],
+    ids=["bytes-passage", "raw-key", "lone-surrogate"],
 )
-async def test_bad_terms_are_refused(store: PgStore, seeded: Seeded, terms: dict[str, int]) -> None:
+async def test_a_bad_passage_or_key_is_refused_before_it_writes(
+    store: PgStore, seeded: Seeded, passage: object, key: object, error: type[Exception]
+) -> None:
     await cache(store, BOB, FREEZE)
-    with pytest.raises(ValueError) as caught:
+    with pytest.raises(error):
         async with store.write_tx(caller()) as uow:
             await uow.revision_index.write_at_confirm(
-                seeded.revisions[BOB], model=HASH_MODEL, text_hmac=hmac_of(FREEZE), terms=terms
+                seeded.revisions[BOB], model=HASH_MODEL, passage=passage, key=key  # pyright: ignore[reportArgumentType]
             )
-    # A term is a word of the passage; the error names its position instead.
-    assert "freeze" not in str(caught.value)
+    assert index_fields(seeded.db, seeded.revisions[BOB]) == (False, None, 0)
 
 
 # nearest
@@ -436,7 +454,7 @@ async def test_nearest_leaves_out_hidden_scopes_and_other_models(store: PgStore,
         async with store.write_tx(owner) as uow:
             await uow.embed_cache.put(scope, HASH_MODEL, hmac_of(FREEZE), hash_vector(FREEZE), lineage=FROM_RECORD)
             await uow.revision_index.write_at_confirm(
-                seeded.revisions[scope], model=HASH_MODEL, text_hmac=hmac_of(FREEZE), terms=index_terms(FREEZE)
+                seeded.revisions[scope], model=HASH_MODEL, passage=FREEZE, key=KEY
             )
     await cache(store, BOB, FREEZE, model=OTHER_MODEL)
     await confirm(store, seeded.revisions[BOB], FREEZE, model=OTHER_MODEL)
@@ -495,7 +513,7 @@ async def test_nearest_searches_the_release_it_is_given(store: PgStore, seeded: 
     async with store.write_tx(caller()) as uow:
         _ = await uow.commit_release_lock()
         # Indexed as a whole, like any revision; liveness is read at search time.
-        await uow.revision_index.write_at_confirm(ended, model=HASH_MODEL, text_hmac=hmac_of(LUNCH), terms=index_terms(LUNCH))
+        await uow.revision_index.write_at_confirm(ended, model=HASH_MODEL, passage=LUNCH, key=KEY)
     async with store.read_tx(caller()) as uow:
         at_older = await uow.revision_search.nearest(hash_vector(LUNCH), older, model=HASH_MODEL, k=10)
         at_newer = await uow.revision_search.nearest(hash_vector(LUNCH), newer, model=HASH_MODEL, k=10)

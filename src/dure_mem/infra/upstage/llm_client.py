@@ -92,10 +92,10 @@ class SolarLlm:
     ) -> None:
         """calls is the PaidCalls of settings' API key (PaidCalls.from_settings); another key's is refused.
         prompt_hmac is the keyed hash of a request body, so the prompt itself is never stored."""
-        calls.check_key(settings.api_key)
+        calls.check_key(settings.endpoint.api_key)
         calls.check_prices_cover_now(prices)
         self._endpoint = Endpoint.under(
-            settings.base_url,
+            settings.endpoint.base_url,
             "/chat/completions",
             name=CLIENT_NAME,
             timeout=settings.timeout,

@@ -62,6 +62,32 @@ def test_url_the_driver_echoes_does_not_leak() -> None:
     _assert_hidden("".join(traceback.format_exception(caught.value)))
 
 
+def test_connect_marks_a_server_that_does_not_answer_as_retryable() -> None:
+    with pytest.raises(DbConnectError) as caught:
+        connect("postgresql://dure_app:pw@127.0.0.1:1/dure?connect_timeout=1")
+    assert caught.value.retryable is True
+
+
+def test_connect_marks_a_refused_login_as_retryable_because_the_driver_gives_it_no_sqlstate(
+    fresh_db: DbUnderTest,
+) -> None:
+    with pytest.raises(DbConnectError) as caught:
+        connect(conninfo.make_conninfo(fresh_db.app_url, password=SECRET))
+    assert caught.value.sqlstate is None
+    assert caught.value.retryable is True
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["postgresql://app:pa@ss@db.invalid:5432/dure", "postgresql://dure_app:pw@[bad", "postgresql://localhost/%FF"],
+    ids=["split-inside-the-password", "malformed-host", "not-utf8"],
+)
+def test_connect_marks_a_url_that_cannot_be_used_as_not_retryable(url: str) -> None:
+    with pytest.raises(DbConnectError) as caught:
+        connect(url)
+    assert caught.value.retryable is False
+
+
 def test_settings_repr_and_redacted_url_hide_the_password() -> None:
     url = DbUrl(f"postgresql://dure_app:{SECRET}@db.internal:5432/dure")
     settings = DbSettings(app=url)

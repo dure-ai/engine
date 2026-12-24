@@ -22,11 +22,11 @@ from dure_mem.infra.postgres.repos import (
     PgRecords,
     PgReleases,
     PgRevisionIndex,
-    PgRevisionSearch,
     PgRevisionSources,
     PgSuppressions,
     PgWaitingRecords,
 )
+from dure_mem.infra.postgres.search_repo import PgRevisionSearch
 from dure_mem.infra.postgres.session import Session, TxMode, begin, pooled
 from dure_mem.ports.store import WriteCommitted
 

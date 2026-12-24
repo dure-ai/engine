@@ -7,17 +7,16 @@ import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Literal, override
+from typing import Literal, get_args, override
 
 import anyio
 import psycopg
 import pytest
-from psycopg import sql
 
 from dure_mem.app import ingest_service
 from dure_mem.app.ingest_service import Admitted, IngestService, LeaseHold, RecordOutcome
-from dure_mem.config import LlmSettings, PoolSettings
-from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
+from dure_mem.config import LlmSettings, PoolSettings, UpstageEndpoint
+from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac
 from dure_mem.domain.tokens import Scope
 from dure_mem.errors import DureError, LlmFailureReason, NoTimeForCallError, StoreAccessError, StoreError
@@ -28,13 +27,14 @@ from dure_mem.infra.upstage.fake import FakeLlm
 from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.transport import HttpResponse
 from dure_mem.ports.deadline import REQUEST_DEADLINE
-from dure_mem.ports.llm import Condition, ExtractedClaimDraft, Extraction, LlmPort
+from dure_mem.ports.ledger import LedgerPurpose
+from dure_mem.ports.llm import ExtractedClaimDraft, Extraction, LlmPort
 from dure_mem.ports.store import Lease, LiveRecord, NewRecord, RecordWriter
 from tests.async_barrier import Barrier
 from tests.auth_world import MemoryAudit
 from tests.db import DbUnderTest
 from tests.solar_doubles import API_KEY, PROMPT_HMAC, Script, rig
-from tests.store_db import Seeded, caller, open_store, slow_commits_of
+from tests.store_db import Seeded, caller, default_to_repeatable_read, open_store, slow_commits_of
 
 KEY = HmacKey("test-key-1", b"k" * 32)
 TEXT = "Deploys stop on Thursdays. Hotfixes are the exception."
@@ -552,7 +552,7 @@ async def test_the_same_text_after_an_llm_failure_answers_with_the_same_reason(s
 def solar_on(script: Script) -> SolarLlm:
     """The real chat client on script, so a time refusal is the one PaidCalls makes."""
     calls = rig(script, now=datetime(2026, 12, 20, tzinfo=UTC)).calls
-    return SolarLlm(LlmSettings(API_KEY, budget_usd=None), calls=calls, prompt_hmac=PROMPT_HMAC)
+    return SolarLlm(LlmSettings(UpstageEndpoint(API_KEY), budget_usd=None), calls=calls, prompt_hmac=PROMPT_HMAC)
 
 
 def extracted(quote: str) -> HttpResponse:
@@ -590,6 +590,35 @@ async def test_too_little_time_for_the_extraction_ends_the_lease_and_tells_the_c
     assert rows(seeded, "SELECT ingest_status, last_error_code, next_retry_at <= now() FROM raw_records") == [
         ("collected", None, True)
     ]
+
+
+@pytest.mark.parametrize("purpose", get_args(LedgerPurpose))
+async def test_every_ledger_purpose_has_a_call_name_for_the_not_enough_time_answer(
+    store: PgStore, purpose: LedgerPurpose
+) -> None:
+    with pytest.raises(DureError) as e:
+        async with service(store).holding(writer()):
+            raise NoTimeForCallError(purpose, "2.0 s left before the request's time limit")
+
+    assert e.value.error_code == "NOT_ENOUGH_TIME"
+
+
+async def test_a_refused_call_with_no_ledger_purpose_is_a_bug_not_an_unnamed_model_call(store: PgStore) -> None:
+    with pytest.raises(ValueError, match="not a ledger purpose: 'rerank'"):
+        async with service(store).holding(writer()):
+            raise NoTimeForCallError("rerank", "2.0 s left before the request's time limit")
+
+
+async def test_a_refused_call_with_no_ledger_purpose_logs_the_id_of_the_record_it_held(
+    store: PgStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    lease = Lease(7, datetime(2026, 1, 1, tzinfo=UTC))
+
+    with pytest.raises(ValueError, match="not a ledger purpose: 'rerank'"):
+        async with service(store).holding(writer(), lease):
+            raise NoTimeForCallError("rerank", "2.0 s left before the request's time limit")
+
+    assert error_lines(caplog) == ["memory_record failed on stored record 7: ValueError"]
 
 
 @pytest.mark.parametrize(
@@ -702,15 +731,6 @@ async def test_another_teams_record_cannot_be_marked(seeded: Seeded, store: PgSt
 
 
 LONG_LOCKS = PoolSettings(min_size=2, max_size=2, checkout_timeout_s=5.0, lock_timeout_s=5.0)
-
-
-def default_to_repeatable_read(db: DbUnderTest) -> None:
-    with psycopg.connect(db.migrator_url, autocommit=True) as conn:
-        _ = conn.execute(
-            sql.SQL("ALTER DATABASE {} SET default_transaction_isolation TO 'repeatable read'").format(
-                sql.Identifier(db.name)
-            )
-        )
 
 
 async def wait_for_advisory_lock_wait(db: DbUnderTest) -> None:

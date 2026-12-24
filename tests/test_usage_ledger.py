@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from dataclasses import fields, is_dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import get_args
 
 import anyio
 import psycopg
@@ -15,7 +16,7 @@ import pytest
 from psycopg import sql
 from psycopg.rows import dict_row
 
-from dure_mem.config import LlmSettings, PoolSettings
+from dure_mem.config import LlmSettings, PoolSettings, UpstageEndpoint
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import LockTimeoutError, StoreError, StoreUnavailableError
@@ -25,9 +26,10 @@ from dure_mem.infra.postgres.usage_ledger import COLUMNS, ledger_params, pg_ledg
 from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.paid_call import PaidCalls
 from dure_mem.infra.upstage.transport import HttpResponse
-from dure_mem.ports.ledger import LedgerPurpose, LedgerRow, LedgerSink, TokenUsage
+from dure_mem.ports.ledger import ChatPurpose, LedgerPurpose, LedgerRow, LedgerSink, TokenUsage
 from dure_mem.ports.llm import ExistingKnowledgeBrief, ExtractedClaimDraft
 from tests.db import DbUnderTest
+from tests.migration_sql import sql_check_values
 from tests.solar_doubles import Hang, Script, cancel_when_blocked
 from tests.store_db import (
     ONE_CONNECTION,
@@ -77,7 +79,7 @@ async def pool(fresh_db: DbUnderTest) -> AsyncIterator[AsyncPool]:
 
 def stored(db: DbUnderTest) -> list[dict[str, object]]:
     with psycopg.connect(db.migrator_url) as conn, conn.cursor(row_factory=dict_row) as cur:
-        return cur.execute(f"SELECT call_id, created_at, {STORED} FROM llm_usage_ledger ORDER BY call_id").fetchall()
+        return cur.execute(f"SELECT call_id, created_at, {STORED} FROM llm_usage_ledger ORDER BY call_id").fetchall()  # noqa: S608 - column names from the STORED constant
 
 
 def raw_record(db: DbUnderTest) -> int:
@@ -151,7 +153,19 @@ async def test_postgres_fills_the_call_id_and_the_time(pool: AsyncPool, fresh_db
     assert isinstance(row["created_at"], datetime)
 
 
-@pytest.mark.parametrize("purpose", ["extract", "judge", "embed"])
+def test_the_chat_purposes_are_extract_and_judge() -> None:
+    assert get_args(ChatPurpose) == ("extract", "judge")
+
+
+def test_the_ledger_purposes_are_the_chat_purposes_and_embed() -> None:
+    assert get_args(LedgerPurpose) == ("extract", "judge", "embed")
+
+
+def test_the_ledger_purposes_match_the_purpose_check() -> None:
+    assert set(get_args(LedgerPurpose)) == sql_check_values("llm_usage_ledger", "purpose")
+
+
+@pytest.mark.parametrize("purpose", get_args(LedgerPurpose))
 async def test_each_purpose_is_stored(pool: AsyncPool, fresh_db: DbUnderTest, purpose: LedgerPurpose) -> None:
     await pg_ledger_sink(pool, TEST_SETTINGS)(replace(ROW, purpose=purpose))
 
@@ -301,7 +315,7 @@ async def test_a_refused_row_does_not_reach_the_error_text(pool: AsyncPool, fres
     # is exercised.
     placeholders = ", ".join(f"%({name})s" for name in COLUMNS)
     with psycopg.connect(fresh_db.app_url) as conn, pytest.raises(psycopg.errors.CheckViolation) as driver:
-        _ = conn.execute(f"INSERT INTO llm_usage_ledger ({STORED}) VALUES ({placeholders})", ledger_params(refused))
+        _ = conn.execute(f"INSERT INTO llm_usage_ledger ({STORED}) VALUES ({placeholders})", ledger_params(refused))  # noqa: S608 - column names from the STORED and COLUMNS constants
     assert HMAC_START in str(driver.value)
 
     with pytest.raises(StoreError) as caught:
@@ -500,7 +514,7 @@ async def test_a_solar_call_writes_its_row_through_the_sink(pool: AsyncPool, fre
     """The client awaits the sink the entry point will pass it; the scope it was called for lands in the row."""
     script = Script(judge_answer())
     key = b"test-hmac-key"
-    settings = LlmSettings("test-key", budget_usd=1.0)
+    settings = LlmSettings(UpstageEndpoint("test-key"), budget_usd=1.0)
     calls = PaidCalls.from_settings(
         settings, ledger=pg_ledger_sink(pool, TEST_SETTINGS), transport=script, clock=lambda: datetime(2026, 12, 20, tzinfo=UTC)
     )
@@ -525,7 +539,7 @@ async def test_a_solar_call_writes_its_row_through_the_sink(pool: AsyncPool, fre
 async def test_a_solar_call_cut_off_with_its_request_out_keeps_its_row(pool: AsyncPool, fresh_db: DbUnderTest) -> None:
     """The request's limit cancels the call once its body is out. The call is charged its reservation, and its row is
     written through the shielded sink with the cancel already pending; the cancel goes on once the row is in."""
-    settings = LlmSettings("test-key", budget_usd=1.0)
+    settings = LlmSettings(UpstageEndpoint("test-key"), budget_usd=1.0)
     calls = PaidCalls.from_settings(
         settings,
         ledger=pg_ledger_sink(pool, TEST_SETTINGS),

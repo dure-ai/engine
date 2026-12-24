@@ -34,7 +34,7 @@ _ORGS = sql.SQL("SELECT DISTINCT org_id FROM principals ORDER BY org_id")
 
 _SWEEP = sql.SQL(
     "UPDATE raw_records SET ingest_status = 'judging_pending', last_error_code = 'abandoned', next_retry_at = now()"
-    + " WHERE {own} AND {ran_out}"
+    " WHERE {own} AND {ran_out}"
 ).format(own=_OWN_ROWS, ran_out=_LEASE_RAN_OUT)
 
 # Held until the claim's transaction ends, so two claims for one org do not run at once; a second one finds it taken
@@ -45,41 +45,41 @@ _CLAIM_LOCK = sql.SQL("SELECT pg_try_advisory_xact_lock(hashtextextended(%(key)s
 # An abandoned record's retry is not counted: its last attempt told nothing about the provider.
 _CLAIM = sql.SQL(
     "UPDATE raw_records r SET ingest_status = 'collected', next_retry_at = {lease},"
-    + " retry_count = r.retry_count + CASE WHEN r.last_error_code = 'abandoned' THEN 0 ELSE 1 END"
-    + " FROM (SELECT record_id FROM raw_records WHERE {own} AND ingest_status = 'judging_pending'"
-    + " AND next_retry_at <= now() ORDER BY next_retry_at, record_id LIMIT %(limit)s FOR UPDATE SKIP LOCKED) due"
-    + " WHERE r.record_id = due.record_id"
-    + " RETURNING r.record_id, r.next_retry_at AS until, r.scope_type, r.owner_id, r.author_principal_id,"
-    + " r.retry_count"
+    " retry_count = r.retry_count + CASE WHEN r.last_error_code = 'abandoned' THEN 0 ELSE 1 END"
+    " FROM (SELECT record_id FROM raw_records WHERE {own} AND ingest_status = 'judging_pending'"
+    " AND next_retry_at <= now() ORDER BY next_retry_at, record_id LIMIT %(limit)s FOR UPDATE SKIP LOCKED) due"
+    " WHERE r.record_id = due.record_id"
+    " RETURNING r.record_id, r.next_retry_at AS until, r.scope_type, r.owner_id, r.author_principal_id,"
+    " r.retry_count"
 ).format(lease=LEASE_END, own=_OWN_ROWS)
 
 _AUTHORS = sql.SQL(
     "SELECT r.record_id, b.raw_text, p.team_id, p.role FROM raw_records r"
-    + " JOIN record_blobs b ON b.record_id = r.record_id"
-    + " LEFT JOIN principals p ON p.org_id = r.org_id AND p.principal_id = r.author_principal_id"
-    + " WHERE r.record_id = ANY(%(ids)s)"
+    " JOIN record_blobs b ON b.record_id = r.record_id"
+    " LEFT JOIN principals p ON p.org_id = r.org_id AND p.principal_id = r.author_principal_id"
+    " WHERE r.record_id = ANY(%(ids)s)"
 )
 
 # Waits for an admin. It is reported by take_notices, like a record whose timed retries are spent.
 _UNREACHABLE = sql.SQL(
     "UPDATE raw_records SET ingest_status = 'judging_pending', last_error_code = 'author_unreachable',"
-    + " next_retry_at = NULL WHERE record_id = %(record_id)s AND {own} AND ingest_status = 'collected'"
-    + " AND next_retry_at = %(until)s"
+    " next_retry_at = NULL WHERE record_id = %(record_id)s AND {own} AND ingest_status = 'collected'"
+    " AND next_retry_at = %(until)s"
 ).format(own=_OWN_ROWS)
 
 # The lease the retry held, or one it ended on its way out (holding releases a stopped request's lease to now()) that
 # no request has taken over since: a request that did take it over holds a lease that has not run out.
 _REQUEUE = sql.SQL(
     "UPDATE raw_records SET ingest_status = 'judging_pending', last_error_code = %(code)s, next_retry_at = {next}"
-    + " WHERE record_id = %(record_id)s AND {own} AND ingest_status = 'collected'"
-    + " AND (next_retry_at = %(until)s OR next_retry_at <= now())"
+    " WHERE record_id = %(record_id)s AND {own} AND ingest_status = 'collected'"
+    " AND (next_retry_at = %(until)s OR next_retry_at <= now())"
 ).format(next=NEXT_RETRY, own=_OWN_ROWS)
 
 _NOTICES = sql.SQL(
     "UPDATE raw_records SET provenance = provenance || jsonb_build_object('admin_notified_at', now())"
-    + " WHERE {own} AND ingest_status = 'judging_pending' AND next_retry_at IS NULL"
-    + " AND NOT provenance ? 'admin_notified_at'"
-    + " RETURNING record_id, last_error_code AS code, retry_count"
+    " WHERE {own} AND ingest_status = 'judging_pending' AND next_retry_at IS NULL"
+    " AND NOT provenance ? 'admin_notified_at'"
+    " RETURNING record_id, last_error_code AS code, retry_count"
 ).format(own=_OWN_ROWS)
 
 

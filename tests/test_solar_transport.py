@@ -15,7 +15,7 @@ import anyio.to_thread
 import httpx2
 import pytest
 
-from dure_mem.config import LlmSettings
+from dure_mem.config import LlmSettings, UpstageEndpoint
 from dure_mem.infra.upstage.transport import (
     HttpResponse,
     HttpTransport,
@@ -355,7 +355,9 @@ async def test_a_transport_from_settings_holds_as_many_connections_as_the_settin
 ):
     """Without a limit of its own, httpx2 would hold back every call past 100, and a per-key limit above it would not
     take effect."""
-    settings = LlmSettings("test-key", budget_usd=None, max_concurrent_per_key=per_key, max_connections=max_connections)
+    settings = LlmSettings(
+        UpstageEndpoint("test-key"), budget_usd=None, max_concurrent_per_key=per_key, max_connections=max_connections
+    )
     with holding_server() as holder:
         transport = HttpTransport.from_settings(settings)
         try:

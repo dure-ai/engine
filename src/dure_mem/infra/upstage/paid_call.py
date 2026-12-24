@@ -87,7 +87,7 @@ class Endpoint:
         prices: tuple[PriceBand, ...],
         min_seconds_left: float,
     ) -> Self:
-        """The endpoint at path under base_url, which config.check_endpoint has already checked."""
+        """The endpoint at path under base_url, which config.UpstageEndpoint has already checked."""
         return cls(name, base_url.rstrip("/") + path, timeout, prices, min_seconds_left)
 
 
@@ -173,7 +173,7 @@ class PaidCalls:
         clock: Callable[[], datetime] = _utc_now,
         sleep: Sleep = anyio.sleep,
     ) -> None:
-        """api_key has passed config.llm_api_key_problem: LlmSettings and EmbedSettings check it."""
+        """api_key is one that config.UpstageEndpoint has checked, so it can go in a header."""
         if clock().utcoffset() is None:
             raise ValueError("clock must return a timezone-aware datetime")
         self._api_key = api_key
@@ -191,7 +191,7 @@ class PaidCalls:
         """The PaidCalls of settings' API key, with its cost cap and its concurrency limits: the one place that reads
         them."""
         return cls(
-            api_key=settings.api_key,
+            api_key=settings.endpoint.api_key,
             budget=BudgetGuard(settings.budget_usd),
             slots=CallSlots(per_org=settings.max_concurrent_per_org, per_key=settings.max_concurrent_per_key),
             ledger=ledger,

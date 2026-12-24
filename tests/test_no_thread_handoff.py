@@ -1,8 +1,8 @@
 """The served engine hands nothing to a worker thread or an executor: on the event loop, one blocking step would stall
 every request, not only its own.
 
-The end-to-end tests run server.build_app on Postgres with memory_record on the real Solar client and the real ledger
-sink, under uvicorn on a real socket (tests/served_engine.py). The model is a local stub reached by IP address, so no
+The end-to-end tests run server.build_app on Postgres with memory_record and memory_recall on the real Solar clients
+and the real ledger sink, under uvicorn on a real socket (tests/served_engine.py). The model is a local stub reached by IP address, so no
 host name is resolved: the one hand-off left in the path, getaddrinfo for the provider's host name, is the HTTP
 library's and does not occur. The stub and the client run on the same loop, so a hand-off of theirs would count too.
 """
@@ -18,11 +18,14 @@ from starlette.concurrency import run_in_threadpool
 from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.server import create_app
 from dure_mem.config import ServerSettings
+from dure_mem.domain.models import ScopeRef
+from dure_mem.infra.upstage.embedder import EMBED_PASSAGE_MODEL
 from tests.auth_world import MemoryAudit, World
 from tests.db import DbUnderTest
 from tests.handoffs import Handoffs, counting_handoffs
 from tests.mcp_http_client import serving
-from tests.served_engine import SolarStub, issued_tokens, record, served_engine
+from tests.recall_db import confirm, open_seed, publish
+from tests.served_engine import SolarStub, issued_tokens, recall, record, served_engine
 
 pytestmark = pytest.mark.anyio
 
@@ -124,3 +127,25 @@ async def test_a_call_over_the_request_cap_end_to_end_hands_nothing_to_a_thread_
                 hold.set()
     assert statuses == {"second": 503, "first": 200}
     assert (len(stub.sent), ledger_rows(fresh_db), handoffs) == (1, 1, Handoffs())
+
+
+async def test_a_recall_end_to_end_hands_nothing_to_a_thread(
+    fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The token lookup, the query embedding over a socket, its ledger row and the read at one release, all on the
+    event loop."""
+    _, reader = issued_tokens(fresh_db, monkeypatch, capsys)
+    team = ScopeRef("acme", "team", "core")
+    async with open_seed(fresh_db) as seed:
+        release = confirm(seed.conn, team)
+        revision = await seed.add_passage(team, "No deploys on Thursday", release=release, model=EMBED_PASSAGE_MODEL)
+        publish(seed.conn, "acme", release)
+    stub = SolarStub()
+    async with served_engine(fresh_db, ServerSettings(), stub) as client:
+        with counting_handoffs(monkeypatch) as handoffs:
+            response = await recall(client, reader, "deploys on Thursday")
+    result = response.json()["result"]
+    assert (response.status_code, result["isError"]) == (200, False)
+    assert [item["revision_id"] for item in result["structuredContent"]["items"]] == [revision]
+    assert ledger_rows(fresh_db) == 1
+    assert handoffs == Handoffs()

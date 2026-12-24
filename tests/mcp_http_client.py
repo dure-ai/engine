@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from httpx2 import ASGITransport, AsyncClient, Response
 
 from dure_mem.adapters.mcp.server import MCP_PATH
+from tests.untyped import JsonObject, json_object
 
 HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 
@@ -48,3 +49,22 @@ async def apost(client: AsyncClient, body: dict[str, object], token: str | None,
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
     return await client.post(MCP_PATH, json=body, headers=headers)
+
+
+async def call_tool(tool: str, client: AsyncClient, token: str, arguments: dict[str, object]) -> JsonObject:
+    """The result of one tools/call of tool. A test binds its tool once: call = partial(call_tool, "memory_record")."""
+    response = await apost(client, rpc("tools/call", {"name": tool, "arguments": arguments}, 3), token)
+    assert response.status_code == 200
+    return json_object(response.json()["result"])
+
+
+def answer(result: JsonObject) -> JsonObject:
+    """The structured answer of a tool call that succeeded."""
+    assert result.get("isError") is not True, result
+    return json_object(result["structuredContent"])
+
+
+def tool_error(result: JsonObject) -> JsonObject:
+    """The error envelope of a tool call that failed."""
+    assert result["isError"] is True
+    return json_object(result["structuredContent"])

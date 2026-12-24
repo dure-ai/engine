@@ -76,7 +76,7 @@ def execute(db: DbUnderTest, sql: str, *params: object) -> None:
 
 def snapshot(db: DbUnderTest) -> dict[str, list[tuple[object, ...]]]:
     """Every row the operator commands write, sorted, so "nothing changed" compares contents, not counts."""
-    return {table: query(db, f"SELECT * FROM {table} ORDER BY 1, 2") for table in TABLES}
+    return {table: query(db, f"SELECT * FROM {table} ORDER BY 1, 2") for table in TABLES}  # noqa: S608 - table names from the TABLES constant
 
 
 def issue(capsys: pytest.CaptureFixture[str], principal: str, *scopes: str) -> str:
@@ -1043,6 +1043,79 @@ def test_unusable_arguments_are_usage_errors(db: DbUnderTest, capsys: pytest.Cap
     assert snapshot(db) == NOTHING
 
 
+ISSUE = ("token", "issue", "--org", "acme", "--principal", "ada", "--kind", "agent")
+
+PARSED_COMMANDS: dict[str, tuple[tuple[str, ...], cli.Command]] = {
+    "seed-org": (_seed(), cli.SeedOrg(org_id="acme", admin_id="ada", admin_team="core", members=())),
+    "seed-org-members": (
+        _seed("ada", "core", "bob:core:member", "carol:ops:reviewer"),
+        cli.SeedOrg(
+            org_id="acme",
+            admin_id="ada",
+            admin_team="core",
+            members=(PrincipalRecord("bob", "core", "member"), PrincipalRecord("carol", "ops", "reviewer")),
+        ),
+    ),
+    "token-issue-without-scope": (
+        ISSUE,
+        cli.IssueToken(org_id="acme", principal_id="ada", kind="agent", scopes=None),
+    ),
+    "token-issue-with-a-repeated-scope": (
+        (*ISSUE, "--scope", "memory:read", "--scope", "memory:write:team", "--scope", "memory:read"),
+        cli.IssueToken(
+            org_id="acme", principal_id="ada", kind="agent", scopes=frozenset({"memory:read", "memory:write:team"})
+        ),
+    ),
+    "token-list": (("token", "list", "--org", "acme"), cli.ListTokens(org_id="acme", principal_id=None)),
+    "token-list-of-a-principal": (
+        ("token", "list", "--org", "acme", "--principal", "bob"),
+        cli.ListTokens(org_id="acme", principal_id="bob"),
+    ),
+    "token-revoke": (
+        ("token", "revoke", "--org", "acme", "--token-id", "tok_1"),
+        cli.RevokeToken(org_id="acme", token_id="tok_1"),
+    ),
+    "principal-add": (
+        _add(role="reviewer"),
+        cli.AddPrincipal(org_id="acme", principal=PrincipalRecord("carol", "core", "reviewer")),
+    ),
+    "principal-set-role": (
+        ("principal", "set-role", "--org", "acme", "--principal", "bob", "--role", "admin"),
+        cli.SetRole(org_id="acme", principal_id="bob", role="admin"),
+    ),
+}
+
+
+@pytest.mark.parametrize(("argv", "command"), list(PARSED_COMMANDS.values()), ids=list(PARSED_COMMANDS))
+def test_a_command_line_parses_to_its_typed_command(argv: tuple[str, ...], command: cli.Command) -> None:
+    assert cli.parse_command(argv) == command
+
+
+@pytest.mark.parametrize("argv", [argv for argv, _ in PARSED_COMMANDS.values()], ids=list(PARSED_COMMANDS))
+def test_a_parsed_command_is_read_only(argv: tuple[str, ...]) -> None:
+    command = cli.parse_command(argv)
+    with pytest.raises(AttributeError):
+        setattr(command, "org_id", "other")  # noqa: B010 - a plain assignment to a frozen field is a type error
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        _seed(),
+        ("token", "list", "--org", "acme"),
+        ("token", "revoke", "--org", "acme", "--token-id", "tok_1"),
+        _add(),
+        ("principal", "set-role", "--org", "acme", "--principal", "bob", "--role", "admin"),
+    ],
+    ids=["seed-org", "token-list", "token-revoke", "principal-add", "principal-set-role"],
+)
+def test_scope_is_an_option_of_token_issue_only(capsys: pytest.CaptureFixture[str], argv: tuple[str, ...]) -> None:
+    with pytest.raises(SystemExit) as exited:
+        main([*argv, "--scope", "memory:read"])
+    assert exited.value.code == 2
+    assert capsys.readouterr().err.endswith("error: unrecognized arguments: --scope memory:read\n")
+
+
 @pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
 def test_commands_need_the_migrator_url(
     fresh_db: DbUnderTest, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, value: str | None
@@ -1090,8 +1163,78 @@ def test_wrong_password_fails_without_leaking_it(
     secret = "not-the-password-9q8w7e"
     monkeypatch.setenv(MIGRATOR_URL_ENV, conninfo.make_conninfo(fresh_db.migrator_url, password=secret))
     code, out, err = run(capsys, *SEED)
-    assert code == 2
+    # The driver gives a login refused while connecting no sqlstate, so it cannot be told from a server still starting.
+    assert code == 5
     assert secret not in out + err
+
+
+def test_a_migrator_url_that_cannot_be_used_is_a_setup_error(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(MIGRATOR_URL_ENV, "postgresql://dure_migrator:pa@ss@db.invalid:5432/dure")
+    code, out, err = run(capsys, *SEED)
+    assert code == 2
+    assert err == (
+        f"dure: {MIGRATOR_URL_ENV} is not a usable database url:"
+        " <ambiguous database url: percent-encode @, / and ? anywhere in the url>\n"
+    )
+    assert out == ""
+
+
+def test_a_database_that_does_not_answer_exits_5(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(MIGRATOR_URL_ENV, "postgresql://dure_migrator:pw@127.0.0.1:1/dure?connect_timeout=1")
+    code, out, err = run(capsys, *SEED)
+    assert code == 5
+    assert err.startswith("dure: cannot connect to dure_migrator@127.0.0.1:1/dure")
+    assert out == ""
+
+
+def test_a_privilege_the_database_refuses_mid_command_is_the_permission_error(
+    db: DbUnderTest, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(self: object, principal_id: str | None) -> object:
+        raise psycopg.errors.InsufficientPrivilege("permission denied for table api_tokens")
+
+    run(capsys, *SEED)
+    monkeypatch.setattr(operator_registry._OrgTokens, "listing", refused)  # pyright: ignore[reportPrivateUsage]
+    code, out, err = run(capsys, "token", "list", "--org", "acme")
+    assert code == 2
+    assert err == f"dure: permission denied; {MIGRATOR_URL_ENV} must be the migration role\n"
+    assert out == ""
+
+
+def test_the_operator_turns_a_driver_error_into_its_own_error_without_the_driver_detail(db: DbUnderTest) -> None:
+    execute(
+        db, "INSERT INTO scope_policies (org_id, scope_type, owner_id, updated_by) VALUES ('acme', 'org', '*', 'x')"
+    )
+    with autocommit(db) as conn, pytest.raises(operator_registry.OperatorDatabaseError) as caught:
+        operator_registry.OrgOperator(conn, "acme").seed(OrgSeed("ada", "core"))
+    assert caught.value.sqlstate == "23505"
+    assert str(caught.value) == (
+        'unexpected database error (23505): duplicate key value violates unique constraint "scope_policies_pkey"'
+    )
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__
+
+
+def test_a_busy_org_is_a_refusal_that_wrote_nothing() -> None:
+    assert issubclass(operator_registry.OrgBusyError, OperatorError)
+
+
+def test_the_cli_does_not_import_the_database_driver() -> None:
+    tree = ast.parse(Path(str(cli.__file__)).read_text(encoding="utf-8"))
+    imported = [
+        name
+        for node in ast.walk(tree)
+        for name in (
+            [alias.name for alias in node.names] if isinstance(node, ast.Import)
+            else [node.module or ""] if isinstance(node, ast.ImportFrom)
+            else []
+        )
+    ]
+    assert [name for name in imported if name.split(".")[0] == "psycopg"] == []
 
 
 def test_unexpected_database_error_prints_one_line_without_the_driver_detail(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:

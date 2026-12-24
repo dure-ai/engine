@@ -5,22 +5,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
-from dure_mem.domain.models import ScopeRef
+from dure_mem.domain.models import Condition, ScopeRef
 from dure_mem.ports.ledger import TokenUsage
 
 Verdict = Literal["same", "update", "contradict", "new", "deleted"]
 RationaleCode = Literal["exact_match", "value_changed", "negated", "scope_differs", "unrelated", "source_removed"]
 # The judge's verdict and target disagree. The pipeline sends such a candidate to a person instead of acting on it.
 Inconsistency = Literal["new_with_target", "missing_target", "unread_target", "duplicate_target"]
-
-
-@dataclass(frozen=True)
-class Condition:
-    """One condition or exception. Strict JSON schemas allow no free-key objects, so this is an array item."""
-
-    key: str
-    value: str
-    quote_text: str  # copied from the same text as its claim's quote_text
 
 
 @dataclass(frozen=True)

@@ -5,10 +5,10 @@ import math
 import os
 import re
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import override
+from typing import Literal, Self, override
 
 import psycopg
 from psycopg import conninfo
@@ -23,6 +23,41 @@ _UNPARSEABLE = "<unparseable database url>"
 _AMBIGUOUS = "<ambiguous database url: percent-encode @, / and ? anywhere in the url>"
 
 
+def _refuse(what: str, problems: Iterable[str | None]) -> None:
+    """The one exit of a settings check: raises a ValueError that names every problem, or returns when there is
+    none."""
+    found = [problem for problem in problems if problem is not None]
+    if found:
+        raise ValueError(f"invalid {what}: " + "; ".join(found))
+
+
+def _unless(holds: bool, problem: str) -> str | None:
+    """problem unless the rule holds, so a settings check reads as a list of rules, each with its message."""
+    return None if holds else problem
+
+
+def _finite_problem(
+    name: str, value: object, bound: Literal[">", ">="], minimum: float, *, maximum: float = math.inf
+) -> str | None:
+    """Why value is not a finite number above (">") or at least (">=") minimum and at most maximum, or None. NaN
+    compares false with everything, so a limit set to it would quietly be off. Takes object: a caller outside the type
+    checker may pass anything, and a bool would read as 0 or 1."""
+    limits = f"{bound} {minimum}" if maximum == math.inf else f"{bound} {minimum} and <= {maximum}"
+    problem = f"{name} must be a finite number {limits}, got {value!r}"
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return problem
+    try:
+        above = value > minimum if bound == ">" else value >= minimum
+        within = math.isfinite(value) and above and value <= maximum
+    except OverflowError:  # an int too large for a float
+        within = False
+    return None if within else problem
+
+
+def _below_one_problem(name: str, count: int) -> str | None:
+    return _unless(count >= 1, f"{name} must be at least 1, got {count}")
+
+
 @dataclass(frozen=True)
 class DbUrl:
     """A database connection string, parsed once, that knows whether libpq reads it as written and how to show
@@ -34,6 +69,21 @@ class DbUrl:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_fields", self._parse(self.text))
+
+    @classmethod
+    def from_env(cls, env: str) -> Self:
+        """The URL in the variable env. Unset and empty both read as "", which setting_problem refuses: libpq reads
+        "" as "use the defaults"."""
+        return cls(os.environ.get(env, ""))
+
+    def setting_problem(self) -> str | None:
+        """Why this URL cannot be a database setting, or None. It must be set and read by libpq as written, so a
+        bad one fails at startup, not at connect."""
+        if self.text == "":
+            return "is not set"
+        if not self.is_unambiguous:
+            return f"is not a usable database url: {self.redacted()}"
+        return None
 
     @property
     def is_unambiguous(self) -> bool:
@@ -84,12 +134,9 @@ class DbUrl:
         )
 
 
-def _check_setting(url: DbUrl, env: str) -> None:
-    """A database URL setting must be set and read by libpq as written, so it fails at startup, not at connect."""
-    if url.text == "":
-        raise ValueError(f"{env} is not set")
-    if not url.is_unambiguous:
-        raise ValueError(f"{env} is not a usable database url: {url.redacted()}")
+def _require_db_url(url: DbUrl, env: str) -> None:
+    if (problem := url.setting_problem()) is not None:
+        raise ValueError(f"{env} {problem}")
 
 
 APP_URL_ENV = "DURE_DB_URL"
@@ -97,17 +144,16 @@ APP_URL_ENV = "DURE_DB_URL"
 
 @dataclass(frozen=True)
 class DbSettings:
-    """app connects as dure_app, the restricted role that serves requests."""
+    """The serving process's database URL: app connects as dure_app, the restricted role that serves requests."""
 
     app: DbUrl
 
     def __post_init__(self) -> None:
-        _check_setting(self.app, APP_URL_ENV)
+        _require_db_url(self.app, APP_URL_ENV)
 
     @classmethod
     def from_env(cls) -> DbSettings:
-        # Unset and empty both mean "not set": libpq reads "" as "use the defaults".
-        return cls(app=DbUrl(os.environ.get(APP_URL_ENV, "")))
+        return cls(app=DbUrl.from_env(APP_URL_ENV))
 
 
 # Operator commands connect with this; a process that serves requests never reads it.
@@ -116,17 +162,16 @@ MIGRATOR_URL_ENV = "DURE_MIGRATOR_DB_URL"
 
 @dataclass(frozen=True)
 class OperatorSettings:
-    """migrator connects as the table owner, for the operator commands only."""
+    """The operator commands' database URL: migrator connects as the table owner."""
 
     migrator: DbUrl
 
     def __post_init__(self) -> None:
-        _check_setting(self.migrator, MIGRATOR_URL_ENV)
+        _require_db_url(self.migrator, MIGRATOR_URL_ENV)
 
     @classmethod
     def from_env(cls) -> OperatorSettings:
-        # Unset and empty both mean "not set", as for DbSettings.
-        return cls(migrator=DbUrl(os.environ.get(MIGRATOR_URL_ENV, "")))
+        return cls(migrator=DbUrl.from_env(MIGRATOR_URL_ENV))
 
     @property
     def migrator_url(self) -> str:
@@ -164,34 +209,32 @@ class PoolSettings:
     transaction_timeout_s: float = 60.0
 
     def __post_init__(self) -> None:
-        problems: list[str] = []
-        if self.max_size < 1:
-            problems.append("max_size must be at least 1")
-        if not 0 <= self.min_size <= self.max_size:
-            problems.append("min_size must be between 0 and max_size")
-        problems += [
-            f"{name} must be a finite number above 0"
+        server_timeout_problems = {
+            name: _finite_problem(name, value, ">=", SERVER_TIMEOUT_MIN_S, maximum=SERVER_TIMEOUT_MAX_S)
             for name, value in (
-                ("checkout_timeout_s", self.checkout_timeout_s),
-                ("transaction_timeout_s", self.transaction_timeout_s),
+                ("lock_timeout_s", self.lock_timeout_s),
+                ("statement_timeout_s", self.statement_timeout_s),
+                ("idle_in_transaction_timeout_s", self.idle_in_transaction_timeout_s),
             )
-            if not (math.isfinite(value) and value > 0)
-        ]
-        server_timeouts = (
-            ("lock_timeout_s", self.lock_timeout_s),
-            ("statement_timeout_s", self.statement_timeout_s),
-            ("idle_in_transaction_timeout_s", self.idle_in_transaction_timeout_s),
+        }
+        # The two are compared only when each is a number within its own limits; otherwise its own problem says enough.
+        lock_wait_is_comparable = (
+            server_timeout_problems["lock_timeout_s"] is None and server_timeout_problems["statement_timeout_s"] is None
         )
-        # NaN fails both comparisons, so it is reported here too.
-        problems += [
-            f"{name} must be between {SERVER_TIMEOUT_MIN_S} and {SERVER_TIMEOUT_MAX_S} seconds"
-            for name, value in server_timeouts
-            if not SERVER_TIMEOUT_MIN_S <= value <= SERVER_TIMEOUT_MAX_S
-        ]
-        if self.statement_timeout_s <= self.lock_timeout_s:
-            problems.append("statement_timeout_s must be above lock_timeout_s, so a lock wait ends as a lock timeout")
-        if problems:
-            raise ValueError("invalid pool settings: " + "; ".join(problems))
+        _refuse(
+            "pool settings",
+            [
+                _below_one_problem("max_size", self.max_size),
+                _unless(0 <= self.min_size <= self.max_size, "min_size must be between 0 and max_size"),
+                _finite_problem("checkout_timeout_s", self.checkout_timeout_s, ">", 0),
+                _finite_problem("transaction_timeout_s", self.transaction_timeout_s, ">", 0),
+                *server_timeout_problems.values(),
+                _unless(
+                    not lock_wait_is_comparable or self.statement_timeout_s > self.lock_timeout_s,
+                    "statement_timeout_s must be above lock_timeout_s, so a lock wait ends as a lock timeout",
+                ),
+            ],
+        )
 
 
 # The only host values for which the MCP SDK checks the Host header (DNS rebinding protection).
@@ -289,37 +332,43 @@ class ServerSettings:
     max_concurrent_requests: int = 128
 
     def __post_init__(self) -> None:
+        _refuse(
+            "server settings",
+            [
+                self._host_problem(),
+                _unless(
+                    1 <= self.port <= _MAX_PORT, f"{PORT_ENV} must be between 1 and {_MAX_PORT}, got {self.port}"
+                ),
+                *(
+                    f"{ALLOWED_HOSTS_ENV} entry {host!r} {problem}"
+                    for host in self.allowed_hosts
+                    if (problem := _allowed_host_problem(host)) is not None
+                ),
+                *(
+                    f"{ALLOWED_ORIGINS_ENV} entry {origin!r} {problem}"
+                    for origin in self.allowed_origins
+                    if (problem := _allowed_origin_problem(origin)) is not None
+                ),
+                # Origins alone would turn the Host check on with no allowed host, and every request would get 421.
+                _unless(
+                    len(self.allowed_origins) == 0 or len(self.allowed_hosts) > 0,
+                    f"{ALLOWED_ORIGINS_ENV} is set but {ALLOWED_HOSTS_ENV} is not",
+                ),
+                _below_one_problem(MAX_REQUEST_BODY_ENV, self.max_request_body_bytes),
+                _finite_problem(REQUEST_TIME_LIMIT_ENV, self.request_time_limit_s, ">", 0),
+                _below_one_problem(MAX_CONCURRENT_REQUESTS_ENV, self.max_concurrent_requests),
+            ],
+        )
+
+    def _host_problem(self) -> str | None:
         if not self.host.strip():
-            raise ValueError("ServerSettings.host is empty")
+            return "ServerSettings.host is empty"
         if self.host not in LOOPBACK_HOSTS and _is_loopback_spelling(self.host):
-            raise ValueError(
+            return (
                 f"ServerSettings.host {self.host!r} is a loopback address but not one of {LOOPBACK_HOSTS}, "
                 "so the MCP app would not check the Host header"
             )
-        problems: list[str] = []
-        if not 1 <= self.port <= _MAX_PORT:
-            problems.append(f"{PORT_ENV} must be between 1 and {_MAX_PORT}, got {self.port}")
-        problems += [
-            f"{ALLOWED_HOSTS_ENV} entry {host!r} {problem}"
-            for host in self.allowed_hosts
-            if (problem := _allowed_host_problem(host)) is not None
-        ]
-        problems += [
-            f"{ALLOWED_ORIGINS_ENV} entry {origin!r} {problem}"
-            for origin in self.allowed_origins
-            if (problem := _allowed_origin_problem(origin)) is not None
-        ]
-        if self.allowed_origins and not self.allowed_hosts:
-            # Origins alone would turn the Host check on with no allowed host, and every request would get 421.
-            problems.append(f"{ALLOWED_ORIGINS_ENV} is set but {ALLOWED_HOSTS_ENV} is not")
-        if self.max_request_body_bytes < 1:
-            problems.append(f"{MAX_REQUEST_BODY_ENV} must be at least 1, got {self.max_request_body_bytes}")
-        if not (math.isfinite(self.request_time_limit_s) and self.request_time_limit_s > 0):
-            problems.append(f"{REQUEST_TIME_LIMIT_ENV} must be a finite number above 0, got {self.request_time_limit_s!r}")
-        if self.max_concurrent_requests < 1:
-            problems.append(f"{MAX_CONCURRENT_REQUESTS_ENV} must be at least 1, got {self.max_concurrent_requests}")
-        if problems:
-            raise ValueError("invalid server settings: " + "; ".join(problems))
+        return None
 
     def time_limit_warning(self) -> str | None:
         """Why request_time_limit_s leaves no room for a chat call, or None. Such a limit is valid for the HTTP
@@ -352,7 +401,7 @@ def _env_list(name: str) -> tuple[str, ...]:
     return () if raw is None else tuple(item.strip() for item in raw.split(","))
 
 
-def _env_number[N: (int, float)](name: str, parse: Callable[[str], N], default: N) -> N:
+def _env_number[N: (int, float), D](name: str, parse: Callable[[str], N], default: D) -> N | D:
     raw = os.environ.get(name) or None
     if raw is None:
         return default
@@ -362,72 +411,79 @@ def _env_number[N: (int, float)](name: str, parse: Callable[[str], N], default: 
         raise ValueError(f"{name} cannot be read as {parse.__name__}: {raw!r}") from None
 
 
-def _written_port(parts: urllib.parse.SplitResult) -> str:
-    """The port as written in the URL, after the host (or after the brackets of an IPv6 host), or "" for none."""
-    host_and_port = parts.netloc.rpartition("@")[2]
-    if host_and_port.startswith("["):
-        host_and_port = host_and_port.partition("]")[2]
-    return host_and_port.partition(":")[2]
-
-
-def check_endpoint(owner: str, base_url: str, timeout: float) -> None:
-    """Refuses an endpoint the API key must not be sent to, or a timeout that is not a finite number of seconds above
-    0. The key goes out as a Bearer header, so the URL must be https; plain http is allowed only to a loopback host,
-    for a test server on the same machine."""
-    # httpx2 would percent-encode these into another URL and send the key there without a word; refuse them where
-    # they are read.
-    if base_url != base_url.strip():
-        raise ValueError(f"{owner}.base_url has spaces or other whitespace around it, got {base_url!r}")
-    if not base_url.isprintable():
-        raise ValueError(
-            f"{owner}.base_url has a character that is not printable, such as a control or zero-width character, "
-            f"got {base_url!r}"
-        )
-    parts = urllib.parse.urlsplit(base_url)
-    try:
-        _ = parts.port  # a bad port raises here, not at the first call
-    except ValueError:
-        problem = "is out of the range 0 to 65535" if _written_port(parts).isdigit() else "is not a number"
-        raise ValueError(f"{owner}.base_url has a port that {problem}, got {base_url!r}") from None
-    allowed_scheme = parts.scheme == "https" or (parts.scheme == "http" and _is_loopback_spelling(parts.hostname or ""))
-    if not parts.hostname or not allowed_scheme:
-        raise ValueError(f"{owner}.base_url must be an https URL (http only to a loopback host), got {base_url!r}")
-    if not _is_seconds(timeout):
-        raise ValueError(f"{owner}.timeout must be a finite number of seconds above 0, got {timeout!r}")
-
-
-def _is_seconds(value: object) -> bool:
-    """Whether value is a finite number above 0. Takes object: a caller outside the type checker may pass anything.
-    A bool is refused, and an int too large for a float is not finite."""
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return False
-    try:
-        return math.isfinite(value) and value > 0
-    except OverflowError:
-        return False
-
-
 LLM_KEY_ENV = "UPSTAGE_API_KEY"
 LLM_BUDGET_ENV = "DURE_LLM_BUDGET_USD"
 
 
-def llm_api_key_problem(api_key: str) -> str | None:
-    """Why the key cannot be sent as a header, or None. httpx2 takes a key with a line break or a space until the
-    request is sent, and a non-ASCII key raises UnicodeEncodeError, not a transport error, so LlmSettings checks it up
-    front."""
-    if not api_key:
-        return "is empty"
-    if not api_key.isascii() or not api_key.isprintable() or " " in api_key:
-        return "has whitespace, control or non-ASCII characters"
-    return None
+@dataclass(frozen=True)
+class UpstageEndpoint:
+    """An Upstage API key and the base URL it is sent to. It cannot exist with a key that cannot go in a header, or
+    with a URL the key must not be sent to: the key goes out as a Bearer header, so the URL must be https; plain http
+    is allowed only to a loopback host, for a test server on the same machine. The settings of each model client hold
+    one."""
+
+    api_key: str = field(repr=False)
+    base_url: str = "https://api.upstage.ai/v1"
+
+    def __post_init__(self) -> None:
+        _refuse("Upstage endpoint", [self._key_problem(), self._base_url_problem()])
+
+    @classmethod
+    def from_env(cls) -> Self:
+        """The key in UPSTAGE_API_KEY, sent to the default URL."""
+        return cls(os.environ.get(LLM_KEY_ENV, "").strip())  # secret files often end with a newline
+
+    def _key_problem(self) -> str | None:
+        """httpx2 takes a key with a line break or a space until the request is sent, and a non-ASCII key raises
+        UnicodeEncodeError, not a transport error, so the key is checked up front. The message leaves the key out."""
+        if not self.api_key:  # truthiness on purpose: a caller outside the type checker may pass None
+            return f"the API key is empty: check {LLM_KEY_ENV}"
+        if not self.api_key.isascii() or not self.api_key.isprintable() or " " in self.api_key:
+            return f"the API key has whitespace, control or non-ASCII characters: check {LLM_KEY_ENV}"
+        return None
+
+    def _base_url_problem(self) -> str | None:
+        base_url = self.base_url
+        # httpx2 would percent-encode whitespace and unprintable characters into another URL and send the key there
+        # without a word; refuse them where they are read.
+        if base_url != base_url.strip():
+            return f"base_url has spaces or other whitespace around it, got {base_url!r}"
+        if not base_url.isprintable():
+            return (
+                "base_url has a character that is not printable, such as a control or zero-width character, "
+                f"got {base_url!r}"
+            )
+        try:
+            parts = urllib.parse.urlsplit(base_url)
+        except ValueError:  # brackets that hold no IPv6 address, such as https://[::1
+            return f"base_url cannot be read as a URL, got {base_url!r}"
+        try:
+            _ = parts.port  # a bad port raises here, not at the first call
+        except ValueError:
+            written = self._written_port(parts)
+            problem = "is out of the range 0 to 65535" if written.isdigit() else "is not a number"
+            return f"base_url has a port that {problem}, got {base_url!r}"
+        host = parts.hostname or ""
+        if host == "" or not (parts.scheme == "https" or (parts.scheme == "http" and _is_loopback_spelling(host))):
+            return f"base_url must be an https URL (http only to a loopback host), got {base_url!r}"
+        return None
+
+    @staticmethod
+    def _written_port(parts: urllib.parse.SplitResult) -> str:
+        """The port as written in the URL, after the host (or after the brackets of an IPv6 host), or "" for none."""
+        host_and_port = parts.netloc.rpartition("@")[2]
+        if host_and_port.startswith("["):
+            host_and_port = host_and_port.partition("]")[2]
+        return host_and_port.partition(":")[2]
 
 
 @dataclass(frozen=True)
 class LlmSettings:
-    """The Upstage API key, the cost cap in USD (None, no cap, is for development only), the endpoint and the
-    concurrency limits. Only the key and the cap are read from the environment; the rest keep their defaults unless
-    built in code. The concurrency limits are per process: the provider's rate limit is per API key, so
-    max_concurrent_per_key caps all orgs together, and max_concurrent_per_org keeps one org from taking it all.
+    """The LLM client's settings: the endpoint, the cost cap in USD (None, no cap, is for development only), the
+    model, the request timeout and the concurrency limits. Only the key and the cap are read from the environment; the
+    rest keep their defaults unless built in code. The concurrency limits are per process: the provider's rate limit is
+    per API key, so max_concurrent_per_key caps all orgs together, and max_concurrent_per_org keeps one org from taking
+    it all.
 
     max_connections bounds the model HTTP client's connections, open and kept alive (connection_limit). None, the
     default, follows max_concurrent_per_key: the key slots already bound the calls in flight, so the client needs one
@@ -435,10 +491,9 @@ class LlmSettings:
     client for a connection, a wait that counts as model time and ends as a failure after timeout, and the per-key
     limit would not take effect. A larger value is allowed, for a client that more than one key's calls share."""
 
-    api_key: str = field(repr=False)
+    endpoint: UpstageEndpoint
     budget_usd: float | None
     model: str = "solar-mini-4-5"
-    base_url: str = "https://api.upstage.ai/v1"
     max_tokens: int = 2048
     timeout: float = 60.0  # seconds per request
     max_concurrent_per_org: int = 4
@@ -446,24 +501,23 @@ class LlmSettings:
     max_connections: int | None = None
 
     def __post_init__(self) -> None:
-        if problem := llm_api_key_problem(self.api_key):
-            raise ValueError(f"the LLM API key {problem}: check {LLM_KEY_ENV}")
-        if not self.model:
-            raise ValueError("LlmSettings.model is empty")
-        check_endpoint("LlmSettings", self.base_url, self.timeout)
-        if self.budget_usd is not None and not (math.isfinite(self.budget_usd) and self.budget_usd >= 0):
-            raise ValueError(f"{LLM_BUDGET_ENV} must be a finite number >= 0, got {self.budget_usd!r}")
-        for name, limit in (
-            ("max_concurrent_per_org", self.max_concurrent_per_org),
-            ("max_concurrent_per_key", self.max_concurrent_per_key),
-        ):
-            if limit < 1:  # a limit of 0 would make every call wait forever for a slot
-                raise ValueError(f"{name} must be at least 1, got {limit}")
-        if self.max_connections is not None and self.max_connections < self.max_concurrent_per_key:
-            raise ValueError(
-                f"max_connections ({self.max_connections}) is below max_concurrent_per_key "
-                f"({self.max_concurrent_per_key}): the calls over it would wait for a connection inside the client"
-            )
+        _refuse(
+            "LLM settings",
+            [
+                # Truthiness on purpose: a caller outside the type checker may pass None.
+                _unless(bool(self.model), "model is empty"),
+                _finite_problem("timeout", self.timeout, ">", 0),
+                None if self.budget_usd is None else _finite_problem(LLM_BUDGET_ENV, self.budget_usd, ">=", 0),
+                # A limit of 0 would make every call wait forever for a slot.
+                _below_one_problem("max_concurrent_per_org", self.max_concurrent_per_org),
+                _below_one_problem("max_concurrent_per_key", self.max_concurrent_per_key),
+                _unless(
+                    self.connection_limit >= self.max_concurrent_per_key,
+                    f"max_connections ({self.max_connections}) is below max_concurrent_per_key "
+                    f"({self.max_concurrent_per_key}): the calls over it would wait for a connection inside the client",
+                ),
+            ],
+        )
 
     @property
     def connection_limit(self) -> int:
@@ -472,45 +526,24 @@ class LlmSettings:
 
     @classmethod
     def from_env(cls) -> LlmSettings:
-        key = os.environ.get(LLM_KEY_ENV, "").strip()  # secret files often end with a newline
-        raw = os.environ.get(LLM_BUDGET_ENV) or None  # unset and empty both mean "no cap"
-        try:
-            budget = None if raw is None else float(raw)
-        except ValueError:
-            raise ValueError(f"{LLM_BUDGET_ENV} must be a finite number >= 0, got {raw!r}") from None
-        return cls(api_key=key, budget_usd=budget)
-
-
-# The provider takes at most this many inputs in one embeddings request.
-EMBED_MAX_BATCH = 100
-# The provider takes at most this many tokens, summed over the inputs, in one embeddings request.
-EMBED_MAX_REQUEST_TOKENS = 204_800
-# The two embedding models. They are not settings: the stored vectors belong to the passage model, so moving to
-# another model needs a migration.
-EMBED_PASSAGE_MODEL = "solar-embedding-2-passage"
-EMBED_QUERY_MODEL = "solar-embedding-2-query"
+        """Unset and empty both mean "no cap"."""
+        return cls(UpstageEndpoint.from_env(), budget_usd=_env_number(LLM_BUDGET_ENV, float, None))
 
 
 @dataclass(frozen=True)
 class EmbedSettings:
-    """The Upstage API key, the endpoint, the inputs per request and the request timeout.
+    """The embedding client's settings: the endpoint and the request timeout.
 
     Only the key is read from the environment, the same one as LlmSettings. The embedder has no cost cap or
     concurrency limits of its own: its caller passes it the LLM's PaidCalls, which holds the cap and the limits.
     """
 
-    api_key: str = field(repr=False)
-    base_url: str = "https://api.upstage.ai/v1"
-    batch_size: int = EMBED_MAX_BATCH
+    endpoint: UpstageEndpoint
     timeout: float = 30.0  # seconds per request
 
     def __post_init__(self) -> None:
-        if problem := llm_api_key_problem(self.api_key):
-            raise ValueError(f"the embedding API key {problem}: check {LLM_KEY_ENV}")
-        if not 1 <= self.batch_size <= EMBED_MAX_BATCH:
-            raise ValueError(f"batch_size must be within 1..{EMBED_MAX_BATCH}, got {self.batch_size}")
-        check_endpoint("EmbedSettings", self.base_url, self.timeout)
+        _refuse("embedding settings", [_finite_problem("timeout", self.timeout, ">", 0)])
 
     @classmethod
     def from_env(cls) -> EmbedSettings:
-        return cls(api_key=os.environ.get(LLM_KEY_ENV, "").strip())  # secret files often end with a newline
+        return cls(UpstageEndpoint.from_env())

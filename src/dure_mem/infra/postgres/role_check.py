@@ -57,9 +57,9 @@ def check_app_role(url: str, settings: PoolSettings) -> None:
         try:
             verify_db_role(conn)
         except psycopg.Error as e:
-            raise DbConnectError(
+            raise DbConnectError.from_driver(
                 f"cannot check the database role on {DbUrl(url).redacted()} ({type(e).__name__}, sqlstate {e.sqlstate})",
-                sqlstate=e.sqlstate,
+                e.sqlstate,
             ) from None
 
 

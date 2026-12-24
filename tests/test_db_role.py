@@ -298,11 +298,15 @@ def test_the_role_check_connection_has_the_pools_server_timeouts(fresh_db: DbUnd
 
 
 @pytest.mark.parametrize(
-    ("sqlstate", "permanent"),
-    [(None, False), ("08006", False), ("57P01", False), ("28P01", True), ("42501", True), ("42P01", True)],
+    ("sqlstate", "retryable"),
+    [(None, True), ("08006", True), ("57P01", True), ("28P01", False), ("42501", False), ("42P01", False)],
 )
-def test_only_a_refused_login_or_a_missing_privilege_or_object_is_permanent(sqlstate: str | None, permanent: bool) -> None:
-    assert DbConnectError("cannot check the database role", sqlstate=sqlstate).is_permanent is permanent
+def test_a_driver_failure_is_retryable_unless_it_is_a_refused_login_or_a_missing_privilege_or_object(
+    sqlstate: str | None, retryable: bool
+) -> None:
+    error = DbConnectError.from_driver("cannot check the database role", sqlstate)
+    assert error.retryable is retryable
+    assert error.sqlstate == sqlstate
 
 
 def test_the_role_check_passes_for_dure_app_on_its_own_connection(fresh_db: DbUnderTest) -> None:
