@@ -73,8 +73,11 @@ def test_a_run_mixing_scripts_is_split_where_the_script_changes():
         ("API를 v2로", {"api": 1, "v2": 1}),
         ("API도 바꾼다", {"api": 1, "바꾼": 1, "꾼다": 1}),
         ("A1이", {"a1": 1}),
+        ("v2도 바꾼다", {"v2": 1, "바꾼": 1, "꾼다": 1}),
+        ("Python3도", {"python3": 1}),
+        ("IPv4만 쓴다", {"ipv4": 1, "쓴다": 1}),
     ],
-    ids=["reul-ro", "do", "i"],
+    ids=["reul-ro", "do", "i", "do-after-v2", "do-after-python3", "man-after-ipv4"],
 )
 def test_a_particle_right_after_a_latin_word_or_a_number_is_not_a_term(text: str, terms: dict[str, int]):
     assert index_terms(text) == Counter(terms)

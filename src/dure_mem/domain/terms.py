@@ -20,7 +20,8 @@ otherwise also meet every passage with a word that starts with "배".
 A run that mixes Hangul with other letters, such as "API를", is split where the script changes. Right after a Latin
 word or a number, a lone syllable that is a particle ("를" in "API를") is not a term, and a run that starts with
 one ("에서" in "API에서") gives no first syllable. Any other syllable there is a word and is kept: "A팀", "3월",
-"API키를". After a number, "도" and "만" are units ("30도", "3만"), not particles.
+"API키를". After a number, "도" and "만" are units ("30도", "3만"), not particles; after a word that only ends in a
+digit ("v2도", "IPv4만") they are particles.
 
 passage_text writes a line break inside a claim or a value as a backslash and "n". passage_terms reads that escape as
 the line break it stands for, so the "n" is no term and the next line does not start right after a Latin word.
@@ -94,7 +95,7 @@ def _runs(text: str) -> list[_Run]:
         attached = match.start() == previous_end
         runs.append(_Run(run, hangul, hangul and attached and run[0] in particles))
         previous_end = match.end()
-        after_number = run[-1].isdigit()
+        after_number = run.isdigit()
     return runs
 
 
