@@ -284,6 +284,9 @@ def test_a_changed_number_is_not_preserved(new: str, target: str) -> None:
         ("It shipped yesterday", "It ships today"),
         ("It ships last week", "It ships next week"),
         ("It ships next month", "It ships next week"),
+        ("It ships this month", "It ships this week"),
+        ("We meet last weekend", "We meet last week"),
+        ("배포는 next month로 정했다", "배포는 next week로 정했다"),
     ],
     ids=[
         "weekday-ko",
@@ -296,6 +299,9 @@ def test_a_changed_number_is_not_preserved(new: str, target: str) -> None:
         "yesterday-en",
         "last-week-en",
         "next-month-en",
+        "this-month-en",
+        "weekend-is-not-a-week",
+        "en-date-before-a-korean-particle",
     ],
 )
 def test_a_changed_date_is_not_preserved(new: str, target: str) -> None:
