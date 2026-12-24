@@ -71,9 +71,9 @@ def is_loopback(address: str) -> bool:
         return False
 
 
-def is_local(host: str) -> bool:
-    """A socket directory, `localhost`, or a loopback address. Any other name is not local, since only the
-    connection would show what it resolves to."""
+def names_local_host(host: str) -> bool:
+    """For one host entry of a URL: a socket directory, `localhost`, or a loopback address. Any other name is not
+    local, since only the connection would show what it resolves to."""
     return is_socket_directory(host) or host.lower() == "localhost" or is_loopback(host)
 
 
@@ -85,9 +85,8 @@ def named_hosts(admin_url: str) -> tuple[str, ...]:
     except (psycopg.ProgrammingError, UnicodeDecodeError):
         # libpq quotes the string it could not parse, and that can include the password.
         raise AdminUrlRefusedError("cannot read --admin-url") from None
-    return tuple(
-        entry.strip() for key in ("host", "hostaddr") if key in params for entry in str(params[key]).split(",")
-    )
+    named = ",".join(str(params[key]) for key in ("host", "hostaddr") if key in params)
+    return tuple(entry.strip() for entry in named.split(",")) if named else ()
 
 
 def require_local_server(admin_url: str) -> None:
@@ -97,7 +96,7 @@ def require_local_server(admin_url: str) -> None:
     if not hosts:
         raise AdminUrlRefusedError("--admin-url names no host; name a loopback address or a socket directory")
     for host in hosts:
-        if not is_local(host):
+        if not names_local_host(host):
             raise AdminUrlRefusedError(
                 f"--admin-url names the host {host!r}, which is not a loopback address, localhost or a socket"
                 " directory; the seed sets the dure_app password for the whole server, so it runs only against a"
@@ -105,7 +104,7 @@ def require_local_server(admin_url: str) -> None:
             )
 
 
-def is_local_peer(host: str, hostaddr: str) -> bool:
+def reached_local_server(host: str, hostaddr: str) -> bool:
     """For the host and the address a connection reports: a loopback address, or a socket, which has no address."""
     return is_loopback(hostaddr) if hostaddr else is_socket_directory(host)
 
@@ -116,7 +115,7 @@ def local_connection(url: str) -> Generator[Connection]:
     otherwise, with nothing run on it."""
     with connect(url, autocommit=True) as conn:
         host, hostaddr = conn.info.host, conn.info.hostaddr
-        if not is_local_peer(host, hostaddr):
+        if not reached_local_server(host, hostaddr):
             raise AdminUrlRefusedError(
                 f"--admin-url connected to {hostaddr or host!r}, which is not a loopback address or a socket;"
                 " PGHOSTADDR or a service file may have chosen it"
@@ -169,7 +168,9 @@ def write_private(path: Path, text: str) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="bench-seed", description=__doc__)
-    parser.add_argument("--admin-url", required=True, help="the migration role on the bench Postgres, by a local address")
+    parser.add_argument(
+        "--admin-url", required=True, help="the migration role on the bench Postgres, by a local address"
+    )
     parser.add_argument("--rows", type=int, default=DEFAULT_ROWS)
     parser.add_argument("--out-dir", type=Path, required=True, help="gets app_url and token")
     args = parser.parse_args(argv)

@@ -97,7 +97,7 @@ The matrix is in `combos.py`:
 Use a Postgres of its own: the seed drops and recreates the `dure_bench` database and sets the cluster-wide
 `dure_app` role's password. Check the port is free first.
 
-Two things limit what a mistaken `--admin-url` can do:
+Three things limit what a mistaken `--admin-url` can do:
 
 - **The seed refuses a URL that is not local**, before it connects. Every `host` and `hostaddr` entry has to be a
   loopback address (`127.0.0.1`, `::1`), `localhost` or a socket directory, and the URL has to name its host.

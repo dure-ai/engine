@@ -1,25 +1,38 @@
 """The bench seed's guard on the server it changes: it sets the cluster-wide dure_app password, so it runs only
 against a server its --admin-url names by a local address and that the connection did reach, and with a password
-made for that run, kept in a file of its owner's. Nothing here connects to a database."""
+made for that run, kept in a file of its owner's. Nothing here connects to a database: where seed would connect,
+it gets the connections of tests/bench_seed_doubles.py."""
 
-from dataclasses import dataclass, field
 from pathlib import Path
-from types import TracebackType
-from typing import Self
 
 import pytest
+from psycopg import conninfo
 
 from scripts.bench_concurrency import seed as bench_seed
 from scripts.bench_concurrency.seed import (
     AdminUrlRefusedError,
-    is_local_peer,
     new_app_password,
+    reached_local_server,
     require_local_server,
     seed,
     write_private,
 )
+from tests.bench_seed_doubles import LOCAL, Connections, Peer, StubOperator, no_migrations
 
 SECRET = "s3cr3t-migrator-password"
+LOCAL_URL = "postgresql://dure_migrator:pw@localhost:55530/dure"
+ELSEWHERE = Peer(host="localhost", hostaddr="192.0.2.10")
+
+
+@pytest.fixture
+def connections(monkeypatch: pytest.MonkeyPatch) -> Connections:
+    """Seed's connections, migrations and operator replaced, so a seed call runs to its end without a server.
+    Every connection reports a local peer unless the test queues others."""
+    opened = Connections()
+    monkeypatch.setattr(bench_seed, "connect", opened)
+    monkeypatch.setattr(bench_seed, "apply_migrations", no_migrations)
+    monkeypatch.setattr(bench_seed, "OrgOperator", StubOperator)
+    return opened
 
 
 @pytest.mark.parametrize(
@@ -85,15 +98,21 @@ def test_seed_refuses_an_admin_url_naming_a_host_that_is_not_local(admin_url: st
 @pytest.mark.parametrize(
     "admin_url",
     [
-        "postgresql://dure_migrator:pw@/dure?connect_timeout=1",
-        "dbname=dure user=dure_migrator connect_timeout=1",
-        "postgresql://dure_migrator:pw@127.0.0.1:1,:2/dure?connect_timeout=1",
+        "postgresql://dure_migrator:pw@/dure",
+        "dbname=dure user=dure_migrator",
+        "postgresql://dure_migrator:pw@127.0.0.1:1,:2/dure",
     ],
     ids=["url-without-a-host", "keywords-without-a-host", "an-empty-host-among-several"],
 )
-def test_seed_refuses_an_admin_url_that_leaves_a_host_to_libpqs_defaults(admin_url: str) -> None:
+def test_an_admin_url_that_leaves_a_host_to_libpqs_defaults_is_refused(admin_url: str) -> None:
     with pytest.raises(AdminUrlRefusedError):
-        _ = seed(admin_url, 1)
+        require_local_server(admin_url)
+
+
+def test_seed_opens_no_connection_for_an_admin_url_without_a_host(connections: Connections) -> None:
+    with pytest.raises(AdminUrlRefusedError):
+        _ = seed("dbname=dure user=dure_migrator", 1)
+    assert connections.opened == []
 
 
 def test_the_refusal_names_the_host_and_not_the_password() -> None:
@@ -133,36 +152,49 @@ def test_each_run_gets_a_password_of_its_own() -> None:
     assert len(first) >= 32
 
 
-@dataclass(frozen=True)
-class Peer:
-    host: str
-    hostaddr: str
-
-
-@dataclass
-class ConnectionElsewhere:
-    """What psycopg gives for a URL naming localhost when PGHOSTADDR sends the connection to another server."""
-
-    info: Peer = Peer(host="localhost", hostaddr="192.0.2.10")
-    statements: list[object] = field(default_factory=list[object])
-
-    def execute(self, statement: object, params: object = None) -> None:
-        self.statements.append(statement)
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, kind: type[BaseException] | None, error: BaseException | None, tb: TracebackType | None) -> None:
-        return None
-
-
-def test_seed_runs_nothing_on_a_connection_that_reached_another_server(monkeypatch: pytest.MonkeyPatch) -> None:
-    elsewhere = ConnectionElsewhere()
-    monkeypatch.setattr(bench_seed, "connect", lambda url, autocommit: elsewhere)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+def test_seed_runs_nothing_on_a_connection_that_reached_another_server(connections: Connections) -> None:
+    connections.peers = [ELSEWHERE]
     with pytest.raises(AdminUrlRefusedError) as caught:
-        _ = seed("postgresql://dure_migrator:pw@localhost:55530/dure", 1)
+        _ = seed(LOCAL_URL, 1)
     assert "'192.0.2.10'" in str(caught.value)
-    assert elsewhere.statements == []
+    assert connections.opened[0].statements == []
+
+
+def test_seed_checks_its_second_connection_too_and_sets_no_password_elsewhere(connections: Connections) -> None:
+    connections.peers = [LOCAL, ELSEWHERE]
+    with pytest.raises(AdminUrlRefusedError) as caught:
+        _ = seed(LOCAL_URL, 1)
+    assert "'192.0.2.10'" in str(caught.value)
+    assert len(connections.opened) == 2
+    assert connections.opened[1].statements == []
+
+
+def test_seed_sets_the_password_it_returns_in_the_app_url(connections: Connections) -> None:
+    app_url, _ = seed(LOCAL_URL, 1)
+    password = str(conninfo.conninfo_to_dict(app_url)["password"])
+    assert len(password) >= 32
+    assert connections.statements_with("ALTER ROLE") == [f"ALTER ROLE dure_app PASSWORD '{password}'"]
+
+
+def test_two_seeds_set_different_passwords(connections: Connections) -> None:
+    _ = seed(LOCAL_URL, 1)
+    _ = seed(LOCAL_URL, 1)
+    first, second = connections.statements_with("ALTER ROLE")
+    assert first != second
+
+
+def test_the_command_writes_the_app_url_and_the_token_for_their_owner_only(
+    connections: Connections, tmp_path: Path
+) -> None:
+    out_dir = tmp_path / "bench"
+    assert bench_seed.main(["--admin-url", LOCAL_URL, "--rows", "1", "--out-dir", str(out_dir)]) == 0
+    modes = {entry.name: entry.stat().st_mode & 0o777 for entry in out_dir.iterdir()}
+    password = connections.statements_with("ALTER ROLE")[0].removeprefix("ALTER ROLE dure_app PASSWORD ").strip("'")
+    assert modes == {"app_url": 0o600, "token": 0o600}
+    assert (out_dir / "app_url").read_text(encoding="utf-8") == conninfo.make_conninfo(
+        LOCAL_URL, dbname="dure_bench", user="dure_app", password=password
+    )
+    assert (out_dir / "token").read_text(encoding="utf-8") == "stub-agent-token"
 
 
 @pytest.mark.parametrize(
@@ -189,7 +221,7 @@ def test_seed_runs_nothing_on_a_connection_that_reached_another_server(monkeypat
     ],
 )
 def test_a_connection_is_local_by_the_address_it_reached(host: str, hostaddr: str, local: bool) -> None:
-    assert is_local_peer(host, hostaddr) is local
+    assert reached_local_server(host, hostaddr) is local
 
 
 def test_a_written_file_is_readable_by_its_owner_only(tmp_path: Path) -> None:
