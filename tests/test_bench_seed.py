@@ -199,10 +199,29 @@ def test_a_written_file_is_readable_by_its_owner_only(tmp_path: Path) -> None:
     assert path.read_text(encoding="utf-8") == "postgresql://dure_app:pw@127.0.0.1/dure_bench"
 
 
-def test_a_file_that_was_readable_by_others_is_closed_before_it_is_written(tmp_path: Path) -> None:
+def test_a_file_that_was_readable_by_others_is_replaced_by_one_that_is_not(tmp_path: Path) -> None:
     path = tmp_path / "app_url"
     _ = path.write_text("old", encoding="utf-8")
     path.chmod(0o644)
     write_private(path, "new")
     assert path.stat().st_mode & 0o777 == 0o600
     assert path.read_text(encoding="utf-8") == "new"
+
+
+def test_a_link_at_the_path_is_replaced_and_its_target_left_alone(tmp_path: Path) -> None:
+    target = tmp_path / "someone-elses-file"
+    _ = target.write_text("untouched", encoding="utf-8")
+    target.chmod(0o644)
+    path = tmp_path / "out" / "app_url"
+    path.parent.mkdir()
+    path.symlink_to(target)
+    write_private(path, "new")
+    assert not path.is_symlink()
+    assert path.read_text(encoding="utf-8") == "new"
+    assert target.read_text(encoding="utf-8") == "untouched"
+    assert target.stat().st_mode & 0o777 == 0o644
+
+
+def test_writing_leaves_no_other_file_beside_it(tmp_path: Path) -> None:
+    write_private(tmp_path / "app_url", "new")
+    assert [entry.name for entry in tmp_path.iterdir()] == ["app_url"]

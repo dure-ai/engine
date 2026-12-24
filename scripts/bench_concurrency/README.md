@@ -106,7 +106,7 @@ Two things limit what a mistaken `--admin-url` can do:
   and not a socket.
 - **The password is made for the run** and written into `<out-dir>/app_url`, which the runner reads. It is not in
   the repository, and seeding again replaces it, so the runs after a new seed need the new `app_url`. `app_url`
-  and `token` are written readable by their owner only.
+  and `token` are written as new files readable by their owner only.
 
 A tunnel or a forwarded port to another server looks local to both checks, so they do not replace pointing the seed
 at the bench's own Postgres.

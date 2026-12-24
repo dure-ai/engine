@@ -13,7 +13,9 @@ or a forwarded port on a loopback address passes both checks, so run this agains
 
 import argparse
 import ipaddress
+import os
 import secrets
+import tempfile
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -30,7 +32,6 @@ from dure_mem.infra.postgres.operator_registry import OrgOperator
 SQL_DIR = Path(__file__).resolve().parents[2] / "sql"
 BENCH_DB = "dure_bench"
 APP_PASSWORD_BYTES = 32
-OWNER_ONLY = 0o600
 ORG = "bench-org"
 TEAM = "team-a"
 ADMIN = "admin-1"
@@ -158,10 +159,12 @@ def seed(admin_url: str, rows: int) -> tuple[str, str]:
 
 
 def write_private(path: Path, text: str) -> None:
-    """Writes a file only its owner can read, also when the file was there with a wider mode."""
-    path.touch(mode=OWNER_ONLY)
-    path.chmod(OWNER_ONLY)
-    _ = path.write_text(text, encoding="utf-8")
+    """Puts a new file only its owner can read at the path. What was there is replaced, not written through, so
+    a link planted at the path is not followed and a file with a wider mode does not keep it."""
+    descriptor, partial = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.")
+    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+        _ = file.write(text)
+    Path(partial).replace(path)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
