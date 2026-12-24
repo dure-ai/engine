@@ -522,6 +522,34 @@ async def test_the_condition_quotes_of_both_sides_count_as_values(
     assert result.value_changed is True
 
 
+@pytest.mark.parametrize(
+    ("claim_text", "quote"),
+    [("Deploys freeze on Thursdays", FREEZE), (FREEZE_CLAIM, "Deploys freeze on Thursdays.")],
+    ids=["in-the-claim", "in-the-quote"],
+)
+async def test_a_value_that_one_text_of_the_target_states_otherwise_is_a_change(
+    store: PgStore, seeded: Seeded, claim_text: str, quote: str
+) -> None:
+    _ = revision_saying(seeded, claim_text, quote)
+
+    result = only(await judge(ingest(store, Judge([claim()], says("update")))))
+
+    assert result.value_changed is True
+
+
+async def test_a_mark_that_goes_from_a_condition_and_comes_in_the_claim_is_a_change(
+    store: PgStore, seeded: Seeded
+) -> None:
+    _ = revision_saying(seeded, FREEZE_CLAIM, FREEZE, [Condition("except", "hotfix", HOTFIX)])
+    absorbed = claim(text=f"{FREEZE_CLAIM}, hotfixes are the exception")
+
+    result = only(await judge(ingest(store, Judge([absorbed], says("update")))))
+
+    # Counted over all its texts, each side states "exception" once: the claim is compared with the claim, the quote
+    # with the quote and the condition quotes with the condition quotes.
+    assert result.value_changed is True
+
+
 async def test_a_deleted_candidate_is_not_checked_for_values(store: PgStore, seeded: Seeded) -> None:
     _ = revision_saying(seeded, "Deploys freeze on Thursdays", "Deploys freeze on Thursdays.")
 

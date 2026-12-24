@@ -603,17 +603,19 @@ def _passage(draft: ExtractedClaimDraft) -> str:
     return passage_text(draft.claim_text, [(c.key, c.value) for c in draft.conditions])
 
 
-def _stated(claim_text: str, quote_text: str, conditions: Sequence[Condition]) -> list[str]:
-    """The texts the value-preservation gate reads on one side: the claim, its quote and its condition quotes."""
-    return [claim_text, quote_text, *(c.quote_text for c in conditions)]
-
-
 def _value_changed(draft: ExtractedClaimDraft, verdict: Verdict, target: ExistingKnowledgeBrief | None) -> bool:
+    """Whether a candidate that would stand in target's place states other values than it: in its claim, in its
+    quote, or in its condition quotes taken together.
+
+    Each is compared with its own counterpart. Counted over all the texts of a side, a negation that comes in the
+    claim would stand in for one that goes with a dropped condition.
+    """
     if target is None or verdict not in _REPLACES_TARGET:
         return False
-    return not values_preserved(
-        _stated(draft.claim_text, draft.quote_text, draft.conditions),
-        _stated(target.claim_text, target.quote_text, target.conditions),
+    return not (
+        values_preserved([draft.claim_text], [target.claim_text])
+        and values_preserved([draft.quote_text], [target.quote_text])
+        and values_preserved([c.quote_text for c in draft.conditions], [c.quote_text for c in target.conditions])
     )
 
 
