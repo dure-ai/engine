@@ -1,0 +1,4 @@
+# The uv that CI installs: ci.yml gives this file to setup-uv as its version-file. Nothing installs from it.
+# Dependabot moves the version (the pip entry in dependabot.yml), so a new uv release reaches CI through a pull
+# request, after the cooldown. Local runs use whichever uv the contributor has.
+uv==0.14.0
