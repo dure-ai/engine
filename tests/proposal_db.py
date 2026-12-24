@@ -1,6 +1,8 @@
 """What the change set tests share: a leased record, the release a proposal is based on, and change sets in states
 only the migration role can write."""
 
+from collections.abc import Sequence
+
 import psycopg
 
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
@@ -32,23 +34,32 @@ def base(seeded: Seeded) -> int:
         return current_release(conn, "acme-org")
 
 
-def seed_change_set(
-    seeded: Seeded, record_id: int, *, status: str = "rejected", judge_version: str = "fake@x1+j1", items: str = "[]"
+def seed_change_set(  # noqa: PLR0913 - one argument for each thing a test varies
+    seeded: Seeded,
+    record_id: int,
+    *,
+    status: str = "rejected",
+    judge_version: str = "fake@x1+j1",
+    items: str = "[]",
+    reasons: Sequence[str] = ("auto_mode_off",),
 ) -> int:
     """A change set of a team-a record written by the migration role, in a state the store's own writes do not
-    reach. items is the JSON its items column holds."""
+    reach. items is the JSON its items column holds; reasons are the ones it waits for, the one it is listed under
+    first."""
     [(change_set_id,)] = migrator_rows(
         seeded.db,
         "INSERT INTO change_sets (record_id, org_id, scope_type, owner_id, base_release_id, items, primary_verdict,"
         " verbalized_confidence, effective_confidence, confidence_formula_version, judge_version, diff_hmac,"
-        " pending_reason, status)"
+        " pending_reason, reasons, status)"
         " VALUES (%s, 'acme-org', 'team', 'team-a', %s, %s::jsonb, 'new', 0.5, 0.5, 'conf-v0', %s, %s,"
-        " 'auto_mode_off', %s) RETURNING change_set_id",
+        " %s, %s::text[], %s) RETURNING change_set_id",
         record_id,
         base(seeded),
         items,
         judge_version,
         DIFF_HMAC,
+        reasons[0],
+        list(reasons),
         status,
     )
     assert isinstance(change_set_id, int)

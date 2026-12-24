@@ -1,8 +1,11 @@
 """The candidates and the change set a judged record's proposal is stored as, and what a record remembers of it, on
 the database."""
 
+import json
 from collections.abc import Sequence
+from dataclasses import replace
 from decimal import Decimal
+from typing import get_args
 
 import psycopg
 import pytest
@@ -13,9 +16,9 @@ from dure_mem.domain.text_norm import content_hmac
 from dure_mem.errors import StoreAccessError, StoreError
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.llm import Inconsistency
-from dure_mem.ports.store import Lease, NewClaim, NewProposal, Proposal, ProposalItem, Waiting
+from dure_mem.ports.store import Lease, LiveRecord, NewClaim, NewProposal, Proposal, ProposalItem, Waiting
 from tests.proposal_db import DIFF_HMAC, KEY, TEAM_A, TEAM_B, TEXT, base, change_sets, leased, seed_change_set
-from tests.store_db import Seeded, add_release, add_revision, caller, current_release, migrator_rows
+from tests.store_db import Seeded, add_release, add_revision, caller, current_release, migrator_rows, with_role
 
 pytestmark = pytest.mark.anyio
 
@@ -42,9 +45,21 @@ def item(  # noqa: PLR0913 - one argument for each thing a test varies
     confidence: float = 0.9,
     inconsistency: Inconsistency | None = None,
     conditions: tuple[Condition, ...] = (),
+    conditions_quoted: bool = True,
+    value_changed: bool = False,
 ) -> ProposalItem:
-    texts = (f"claim {claim_id}", f"quote {claim_id}")
-    return ProposalItem(claim_id, *texts, conditions, verdict, confidence, inconsistency, target)
+    return ProposalItem(
+        claim_id=claim_id,
+        claim_text=f"claim {claim_id}",
+        quote_text=f"quote {claim_id}",
+        conditions=conditions,
+        verdict=verdict,
+        confidence=confidence,
+        inconsistency=inconsistency,
+        target_revision_id=target,
+        conditions_quoted=conditions_quoted,
+        value_changed=value_changed,
+    )
 
 
 def proposal(  # noqa: PLR0913 - one argument for each thing a test varies
@@ -139,6 +154,43 @@ async def test_a_caller_of_another_team_stores_no_claims_for_the_record(store: P
     assert (ids, migrator_rows(seeded.db, "SELECT count(*) FROM candidate_claims")) == (None, [(0,)])
 
 
+# The record's lock
+
+
+def is_locked(seeded: Seeded, record_id: int) -> bool:
+    """Whether a transaction holds the record's row against a change of its state. The probe asks for the lock a
+    take-over needs. A lock for a change of the key would also wait for the key share an insert into candidate_claims
+    takes through its foreign key, and so tell nothing."""
+    with psycopg.connect(seeded.db.migrator_url) as other:
+        try:
+            _ = other.execute("SELECT 1 FROM raw_records WHERE record_id = %s FOR NO KEY UPDATE NOWAIT", (record_id,))
+        except psycopg.errors.LockNotAvailable:
+            return True
+        return False
+
+
+async def test_the_record_stays_locked_while_its_claims_wait_for_the_proposal(store: PgStore, seeded: Seeded) -> None:
+    """A take-over of the record, and a delete of it, wait until the proposal made of the claims is stored too."""
+    lease = await leased(store)
+    assert not is_locked(seeded, lease.record_id)
+
+    async with store.write_tx(caller()) as uow:
+        _ = await uow.proposals.add_claims(lease, [FREEZE])
+
+        assert is_locked(seeded, lease.record_id)
+
+
+async def test_the_record_is_locked_before_its_change_sets_are_looked_at(store: PgStore, seeded: Seeded) -> None:
+    """A proposal that is not stored, because one already waits, changes nothing of the record and still held it."""
+    lease = await leased(store)
+    _ = seed_change_set(seeded, lease.record_id, status="pending")
+
+    async with store.write_tx(caller()) as uow:
+        assert await uow.proposals.add(lease, proposal(seeded, [item(1)])) is None
+
+        assert is_locked(seeded, lease.record_id)
+
+
 # The change set
 
 
@@ -154,7 +206,8 @@ async def test_a_proposal_is_stored_as_the_pending_change_set_of_the_record(stor
         seeded,
         "change_set_id, record_id, org_id, scope_type, owner_id, base_release_id, read_revision_ids,"
         " touched_revision_ids, unclaimed_sentences, primary_verdict, verbalized_confidence, effective_confidence,"
-        " confidence_formula_version, judge_version, diff_hmac, pending_reason, status, previous_change_set_id",
+        " confidence_formula_version, judge_version, diff_hmac, pending_reason, reasons, status,"
+        " previous_change_set_id",
     ) == [
         (
             stored.change_set_id,
@@ -173,6 +226,7 @@ async def test_a_proposal_is_stored_as_the_pending_change_set_of_the_record(stor
             "fake@x1+j1",
             DIFF_HMAC,
             "auto_mode_off",
+            ["auto_mode_off"],
             "pending",
             None,
         )
@@ -182,7 +236,16 @@ async def test_a_proposal_is_stored_as_the_pending_change_set_of_the_record(stor
 async def test_an_item_keeps_the_candidate_and_no_text_of_its_target(store: PgStore, seeded: Seeded) -> None:
     lease = await leased(store)
     target = seeded.revisions[TEAM_A]
-    one = item(7, "new", target=target, confidence=0.8, inconsistency="new_with_target", conditions=(EXCEPT,))
+    one = item(
+        7,
+        "new",
+        target=target,
+        confidence=0.8,
+        inconsistency="new_with_target",
+        conditions=(EXCEPT,),
+        conditions_quoted=False,
+        value_changed=True,
+    )
 
     _ = await add(store, lease, proposal(seeded, [one]))
 
@@ -198,6 +261,8 @@ async def test_an_item_keeps_the_candidate_and_no_text_of_its_target(store: PgSt
                     "confidence": 0.8,
                     "inconsistency": "new_with_target",
                     "target_revision_id": target,
+                    "conditions_quoted": False,
+                    "value_changed": True,
                 }
             ],
         )
@@ -253,11 +318,16 @@ async def test_the_confidence_of_a_proposal_is_that_of_its_least_certain_item(st
     assert change_sets(seeded, "verbalized_confidence, effective_confidence") == [(Decimal("0.400"), Decimal("0.400"))]
 
 
-async def test_the_confidence_comes_back_as_the_row_keeps_it(store: PgStore, seeded: Seeded) -> None:
-    stored = await add(store, await leased(store), proposal(seeded, [item(1, confidence=0.87654)]))
+async def test_the_confidence_of_a_proposal_is_never_kept_above_that_of_its_least_certain_item(
+    store: PgStore, seeded: Seeded
+) -> None:
+    items = [item(1, confidence=0.95), item(2, confidence=0.8996)]
+
+    stored = await add(store, await leased(store), proposal(seeded, items))
 
     assert stored is not None
-    assert stored.effective_confidence == 0.877
+    assert stored.effective_confidence == 0.899
+    assert change_sets(seeded, "verbalized_confidence, effective_confidence") == [(Decimal("0.899"), Decimal("0.899"))]
 
 
 async def test_a_proposal_lists_each_revision_it_read_and_each_it_names_once(store: PgStore, seeded: Seeded) -> None:
@@ -400,6 +470,23 @@ async def test_the_newest_closed_change_set_of_a_record_is_the_one_a_new_one_fol
     assert await store.read(caller(), lambda uow: uow.proposals.last_closed(lease.record_id)) == newest
 
 
+@pytest.mark.parametrize("status", ["rejected", "edit_requested", "stale", "conflict"])
+async def test_a_new_proposal_follows_a_change_set_closed_without_being_confirmed(
+    store: PgStore, seeded: Seeded, status: str
+) -> None:
+    lease = await leased(store)
+    closed = seed_change_set(seeded, lease.record_id, status=status)
+
+    assert await store.read(caller(), lambda uow: uow.proposals.last_closed(lease.record_id)) == closed
+
+
+async def test_a_new_proposal_does_not_follow_an_approved_change_set(store: PgStore, seeded: Seeded) -> None:
+    lease = await leased(store)
+    _ = seed_change_set(seeded, lease.record_id, status="approved")
+
+    assert await store.read(caller(), lambda uow: uow.proposals.last_closed(lease.record_id)) is None
+
+
 async def test_a_record_that_was_never_decided_follows_no_change_set(store: PgStore, seeded: Seeded) -> None:
     lease, _ = await proposed(store, seeded)
     _ = seed_change_set(seeded, lease.record_id, status="rejected", judge_version="reconfirm-v0")
@@ -418,6 +505,18 @@ async def test_a_caller_outside_the_scope_finds_no_closed_change_set_of_the_reco
     assert found is None
 
 
+async def test_admin_review_finds_no_closed_change_set_of_a_record_of_another_team(
+    store: PgStore, seeded: Seeded
+) -> None:
+    lease = await leased(store)
+    _ = seed_change_set(seeded, lease.record_id, status="rejected")
+    dave = with_role(caller(principal="dave"), "admin")  # in team-b
+
+    found = await store.read(dave, lambda uow: uow.proposals.last_closed(lease.record_id), admin_review=True)
+
+    assert found is None
+
+
 async def test_a_change_set_whose_items_are_damaged_is_not_read_as_a_proposal(store: PgStore, seeded: Seeded) -> None:
     lease, stored = await proposed(store, seeded)
     _ = migrator_rows(
@@ -425,6 +524,66 @@ async def test_a_change_set_whose_items_are_damaged_is_not_read_as_a_proposal(st
         """UPDATE change_sets SET items = '[{"claim_id": 1}]' WHERE change_set_id = %s RETURNING change_set_id""",
         stored.change_set_id,
     )
+
+    with pytest.raises(StoreError, match="stored items are not the candidates of a proposal"):
+        _ = await store.read(caller(), lambda uow: uow.proposals.waiting_of(lease.record_id))
+
+
+STORED_ITEM: dict[str, object] = {
+    "claim_id": 1,
+    "claim_text": "claim 1",
+    "quote_text": "quote 1",
+    "conditions": [],
+    "verdict": "new",
+    "confidence": 0.9,
+    "inconsistency": None,
+    "target_revision_id": None,
+    "conditions_quoted": True,
+    "value_changed": False,
+}
+
+
+def store_items(seeded: Seeded, change_set_id: int, items: object) -> None:
+    _ = migrator_rows(
+        seeded.db,
+        "UPDATE change_sets SET items = %s::jsonb WHERE change_set_id = %s RETURNING change_set_id",
+        json.dumps(items),
+        change_set_id,
+    )
+
+
+async def test_an_item_written_as_the_store_writes_it_is_read_as_a_candidate(store: PgStore, seeded: Seeded) -> None:
+    lease, stored = await proposed(store, seeded)
+    store_items(seeded, stored.change_set_id, [STORED_ITEM])
+
+    found = await store.read(caller(), lambda uow: uow.proposals.waiting_of(lease.record_id))
+
+    assert found is not None
+    assert found.proposal.items == (item(1),)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {"claim_id": True},
+        {"claim_id": 0},
+        {"target_revision_id": False},
+        {"target_revision_id": 0},
+        {"confidence": True},
+        {"confidence": 7.5},
+        {"confidence": -1},
+        {"verdict": "maybe"},
+        {"inconsistency": "odd"},
+        {"conditions_quoted": 1},
+        {"value_changed": "no"},
+    ],
+    ids=json.dumps,
+)
+async def test_a_change_set_with_one_damaged_value_in_an_item_is_not_read_as_a_proposal(
+    store: PgStore, seeded: Seeded, damage: dict[str, object]
+) -> None:
+    lease, stored = await proposed(store, seeded)
+    store_items(seeded, stored.change_set_id, [{**STORED_ITEM, **damage}])
 
     with pytest.raises(StoreError, match="stored items are not the candidates of a proposal"):
         _ = await store.read(caller(), lambda uow: uow.proposals.waiting_of(lease.record_id))
@@ -485,33 +644,38 @@ async def test_the_quotes_of_a_scope_the_caller_may_not_see_are_refused(store: P
         _ = await quotes(store, [seeded.revisions[TEAM_B]], scope=TEAM_B)
 
 
-# What the record remembers
+async def test_admin_review_does_not_open_the_quotes_of_another_teams_targets(store: PgStore, seeded: Seeded) -> None:
+    alice = caller(principal="alice")  # the org's admin, in team-a
+
+    with pytest.raises(StoreAccessError):
+        _ = await store.read(
+            alice, lambda uow: uow.proposals.target_quotes(TEAM_B, [seeded.revisions[TEAM_B]]), admin_review=True
+        )
+
+
+# The reasons a change set waits for, and what the record remembers
 
 
 def record_states(seeded: Seeded) -> list[tuple[object, ...]]:
-    return migrator_rows(
-        seeded.db, "SELECT ingest_status, next_retry_at IS NULL, provenance -> 'decision_reasons' FROM raw_records"
-    )
+    return migrator_rows(seeded.db, "SELECT ingest_status, next_retry_at IS NULL FROM raw_records")
 
 
-async def test_storing_a_proposal_ends_the_records_judging_and_keeps_every_reason(
-    store: PgStore, seeded: Seeded
-) -> None:
+async def test_storing_a_proposal_ends_the_records_judging(store: PgStore, seeded: Seeded) -> None:
     lease = await leased(store)
 
-    _ = await add(store, lease, proposal(seeded, [item(1)], reasons=("gate_failed", "auto_mode_off")))
+    _ = await add(store, lease, proposal(seeded, [item(1)]))
 
-    assert record_states(seeded) == [("judged", True, ["gate_failed", "auto_mode_off"])]
+    assert record_states(seeded) == [("judged", True)]
 
 
-async def test_a_proposal_is_listed_under_the_first_of_its_reasons(store: PgStore, seeded: Seeded) -> None:
+async def test_a_change_set_keeps_every_reason_it_waits_for_under_the_first(store: PgStore, seeded: Seeded) -> None:
     new = proposal(seeded, [item(1)], reasons=("gate_failed", "auto_mode_off"))
 
     stored = await add(store, await leased(store), new)
 
     assert stored is not None
     assert (stored.reason, stored.reasons) == ("gate_failed", ("gate_failed", "auto_mode_off"))
-    assert change_sets(seeded, "pending_reason") == [("gate_failed",)]
+    assert change_sets(seeded, "pending_reason, reasons") == [("gate_failed", ["gate_failed", "auto_mode_off"])]
 
 
 async def test_the_reasons_of_a_waiting_proposal_are_read_with_it(store: PgStore, seeded: Seeded) -> None:
@@ -524,32 +688,108 @@ async def test_the_reasons_of_a_waiting_proposal_are_read_with_it(store: PgStore
     assert found.proposal.reasons == ("gate_failed", "auto_mode_off")
 
 
-async def test_a_proposal_whose_record_kept_no_reasons_still_lists_its_own(store: PgStore, seeded: Seeded) -> None:
+async def test_a_closed_change_set_keeps_its_reasons_when_its_record_gets_another(
+    store: PgStore, seeded: Seeded
+) -> None:
     lease = await leased(store)
-    _ = seed_change_set(seeded, lease.record_id, status="pending")
+    _ = seed_change_set(seeded, lease.record_id, status="rejected", reasons=("gate_failed", "auto_mode_off"))
 
-    found = await store.read(caller(), lambda uow: uow.proposals.waiting_of(lease.record_id))
+    _ = await add(store, lease, proposal(seeded, [item(1)], reasons=("auto_mode_off",)))
 
+    assert change_sets(seeded, "reasons") == [(["gate_failed", "auto_mode_off"],), (["auto_mode_off"],)]
+
+
+async def test_a_change_set_may_wait_for_each_reason_a_proposal_waits_for(store: PgStore, seeded: Seeded) -> None:
+    lease = await leased(store)
+
+    for reason in get_args(PendingReason):
+        _ = seed_change_set(seeded, lease.record_id, reasons=(reason,))
+
+    assert change_sets(seeded, "pending_reason, reasons") == [(r, [r]) for r in get_args(PendingReason)]
+
+
+@pytest.mark.parametrize(
+    "reasons",
+    [["auto_mode_off", "sometimes"], ["gate_failed", "auto_mode_off"], []],
+    ids=["a-word-that-is-no-reason", "another-first-than-the-one-listed", "none"],
+)
+async def test_the_table_refuses_reasons_that_are_not_those_of_the_one_listed(
+    store: PgStore, seeded: Seeded, reasons: list[str]
+) -> None:
+    lease = await leased(store)
+    listed_under_auto_mode_off = seed_change_set(seeded, lease.record_id)
+
+    with pytest.raises(psycopg.errors.CheckViolation):
+        _ = migrator_rows(
+            seeded.db,
+            "UPDATE change_sets SET reasons = %s::text[] WHERE change_set_id = %s RETURNING change_set_id",
+            reasons,
+            listed_under_auto_mode_off,
+        )
+
+
+@pytest.mark.parametrize(
+    "reasons",
+    [["auto_mode_off", "sometimes"], ["gate_failed", "auto_mode_off"], []],
+    ids=["a-word-that-is-no-reason", "another-first-than-the-one-listed", "none"],
+)
+async def test_a_change_set_whose_reasons_are_damaged_is_not_read_as_a_proposal(
+    store: PgStore, seeded: Seeded, reasons: list[str]
+) -> None:
+    lease, stored = await proposed(store, seeded)
+    with psycopg.connect(seeded.db.migrator_url) as conn:
+        # The table refuses such reasons, so the row is damaged with its check taken away.
+        _ = conn.execute("ALTER TABLE change_sets DROP CONSTRAINT change_sets_reasons_chk")
+        _ = conn.execute(
+            "UPDATE change_sets SET reasons = %s::text[] WHERE change_set_id = %s", (reasons, stored.change_set_id)
+        )
+
+    with pytest.raises(StoreError, match="stored reasons are not those of the one it is listed under"):
+        _ = await store.read(caller(), lambda uow: uow.proposals.waiting_of(lease.record_id))
+
+
+async def live_record(store: PgStore) -> LiveRecord:
+    found = await store.read(caller(), lambda uow: uow.records.find_live(TEAM_A, content_hmac(KEY.secret, TEXT)))
     assert found is not None
-    assert (found.proposal.reason, found.proposal.reasons) == ("auto_mode_off", ("auto_mode_off",))
+    return found
 
 
 async def test_a_record_that_ended_with_a_proposal_is_read_as_proposed(store: PgStore, seeded: Seeded) -> None:
     _ = await proposed(store, seeded)
 
-    found = await store.read(caller(), lambda uow: uow.records.find_live(TEAM_A, content_hmac(KEY.secret, TEXT)))
+    found = await live_record(store)
 
-    assert found is not None
     assert (found.status, found.proposed) == ("judged", True)
 
 
 async def test_a_record_that_ended_without_a_proposal_is_not_read_as_proposed(store: PgStore) -> None:
     await end_judging(store, await leased(store))
 
-    found = await store.read(caller(), lambda uow: uow.records.find_live(TEAM_A, content_hmac(KEY.secret, TEXT)))
+    found = await live_record(store)
 
-    assert found is not None
     assert (found.status, found.proposed) == ("judged", False)
+
+
+@pytest.mark.parametrize("status", ["pending", "approved", "rejected", "edit_requested", "stale", "conflict"])
+async def test_a_record_is_read_as_proposed_from_the_change_sets_made_by_judging_it(
+    store: PgStore, seeded: Seeded, status: str
+) -> None:
+    """Whether a proposal was made of a record is read where the proposal is, so the two cannot disagree."""
+    lease = await leased(store)
+    await end_judging(store, lease)
+    _ = seed_change_set(seeded, lease.record_id, status=status)
+
+    assert (await live_record(store)).proposed
+
+
+async def test_a_reconfirm_proposal_does_not_make_its_record_one_that_was_proposed(
+    store: PgStore, seeded: Seeded
+) -> None:
+    lease = await leased(store)
+    await end_judging(store, lease)
+    _ = seed_change_set(seeded, lease.record_id, status="pending", judge_version="reconfirm-v0")
+
+    assert not (await live_record(store)).proposed
 
 
 async def test_a_proposal_that_is_not_stored_leaves_its_record_to_be_judged(store: PgStore, seeded: Seeded) -> None:
@@ -558,7 +798,10 @@ async def test_a_proposal_that_is_not_stored_leaves_its_record_to_be_judged(stor
 
     _ = await add(store, lease, proposal(seeded, [item(1)]))
 
-    assert record_states(seeded) == [("collected", False, None)]
+    assert record_states(seeded) == [("collected", False)]
+
+
+# What a proposal to store must be
 
 
 def test_a_proposal_of_no_candidate_is_refused(seeded: Seeded) -> None:
@@ -569,3 +812,38 @@ def test_a_proposal_of_no_candidate_is_refused(seeded: Seeded) -> None:
 def test_a_proposal_that_waits_for_no_reason_is_refused(seeded: Seeded) -> None:
     with pytest.raises(ValueError, match="at least one candidate and one reason"):
         _ = proposal(seeded, [item(1)], reasons=())
+
+
+def test_a_proposal_whose_reasons_are_out_of_their_order_is_refused(seeded: Seeded) -> None:
+    with pytest.raises(ValueError, match="reasons are each given once, in the order they are listed in"):
+        _ = proposal(seeded, [item(1)], reasons=("auto_mode_off", "gate_failed"))
+
+
+def test_a_proposal_that_gives_a_reason_twice_is_refused(seeded: Seeded) -> None:
+    with pytest.raises(ValueError, match="reasons are each given once, in the order they are listed in"):
+        _ = proposal(seeded, [item(1)], reasons=("auto_mode_off", "auto_mode_off"))
+
+
+def test_a_proposal_made_by_judging_a_record_does_not_wait_as_a_reconfirm_does(seeded: Seeded) -> None:
+    with pytest.raises(ValueError, match="reconfirm_superseded is the reason of a reconfirm proposal"):
+        _ = proposal(seeded, [item(1)], reasons=("reconfirm_superseded", "auto_mode_off"))
+
+
+@pytest.mark.parametrize("digest", [b"", bytes(31), bytes(33)], ids=["empty", "short", "long"])
+def test_a_proposal_whose_hash_is_not_one_digest_long_is_refused(seeded: Seeded, digest: bytes) -> None:
+    with pytest.raises(ValueError, match="a SHA-256 digest is 32 bytes"):
+        _ = replace(proposal(seeded, [item(1)]), diff_hmac=digest)
+
+
+def test_what_a_proposal_says_as_a_whole_follows_from_its_items(seeded: Seeded) -> None:
+    new = proposal(
+        seeded,
+        [
+            item(3, "update", target=7, confidence=0.95),
+            item(1, "new", confidence=0.8996),
+            item(2, "contradict", target=5, confidence=0.9),
+            item(4, "update", target=7, confidence=0.9),
+        ],
+    )
+
+    assert (new.primary_verdict, new.effective_confidence, new.touched_revision_ids) == ("contradict", 0.899, (5, 7))

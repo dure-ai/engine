@@ -13,10 +13,10 @@ from httpx2 import AsyncClient
 from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.record_tool import add_record_tool
 from dure_mem.adapters.mcp.server import create_app
+from dure_mem.app import proposal_service
 from dure_mem.app.ingest_service import IngestService, Judged, RecordOutcome
-from dure_mem.app.proposal_service import ProposalService
 from dure_mem.config import ServerSettings
-from dure_mem.domain.models import CallerPrincipal, ScopeRef
+from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac
 from dure_mem.domain.tokens import Scope
 from dure_mem.infra.hash_embedder import HashEmbedder
@@ -164,7 +164,7 @@ async def proposing_client(
 ) -> AsyncIterator[AsyncClient]:
     """The tool with the step that stores the proposal, not its stand-in."""
     mcp = DureMCPServer(audit)
-    add_record_tool(mcp, ingest, ProposalService(pg_store, b"test-diff-key").propose)
+    add_record_tool(mcp, ingest, partial(proposal_service.propose, pg_store, HmacKey("test-diff-key-1", b"d" * 32)))
     async with serving(create_app(world.verifier, mcp)) as c:
         yield c
 

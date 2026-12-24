@@ -276,8 +276,8 @@ class DiffSubject:
 
 
 def diff_payload(subject: DiffSubject) -> JsonValue:
-    """The payload a change set's diff_hash is taken over. Every hash of a proposal is taken over this form: when the
-    change set is stored, when a reconfirm proposal is made, and again when a decision arrives.
+    """The payload a change set's diff_hash is taken over. Every hash of a proposal is taken over this form, so that
+    one taken again later from what the store holds can be compared with the one stored.
 
     Items are in the order of claim_id. Each item's conditions are in the order of key, then value, then quote_text,
     compared in NFC and by UTF-16 code unit, the order canonical JSON gives names. The change set's own id is not part

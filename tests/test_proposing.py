@@ -4,25 +4,34 @@ answer the same text gets when it is sent again. On the database."""
 import json
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import get_args
 
 import pytest
 
 from dure_mem.app.ingest_service import (
     Admitted,
     CandidateView,
-    DecisionReason,
     GatedCandidate,
     IngestService,
     Judged,
     JudgedCandidate,
     RecordOutcome,
+    decision_answer,
 )
-from dure_mem.app.proposal_service import ProposalService, diff_subject
-from dure_mem.domain.models import CallerPrincipal, Condition, ScopeRef
-from dure_mem.domain.proposals import PendingReason, Verdict
-from dure_mem.domain.text_norm import JsonValue, diff_hash_text, diff_hmac, diff_payload, quote_norm_hmac
+from dure_mem.app.proposal_service import propose
+from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, ScopeRef
+from dure_mem.domain.proposals import Verdict
+from dure_mem.domain.text_norm import (
+    DiffCondition,
+    DiffItem,
+    DiffSubject,
+    JsonValue,
+    diff_hash_text,
+    diff_hmac,
+    diff_payload,
+    quote_norm_hmac,
+)
 from dure_mem.domain.tokens import Scope
+from dure_mem.errors import LockTimeoutError
 from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.upstage.fake import FakeLlm
@@ -32,14 +41,15 @@ from dure_mem.ports.llm import (
     Inconsistency,
     LlmComparisonResult,
 )
+from dure_mem.ports.store import Proposal
 from tests.auth_world import MemoryAudit
 from tests.knowledge_db import add_knowledge, index_seeded
 from tests.proposal_db import DIFF_HMAC, KEY, TEAM_A, TEXT, base, change_sets, leased, seed_change_set
-from tests.store_db import MEMBERS, Seeded, buckets, caller, migrator_rows
+from tests.store_db import MEMBERS, Seeded, buckets, caller, migrator_rows, table_locked
 
 pytestmark = pytest.mark.anyio
 
-DIFF_KEY = b"test-diff-key"
+DIFF_KEY = HmacKey("test-diff-key-1", b"d" * 32)
 ALL_WRITES: frozenset[Scope] = frozenset(
     {"memory:read", "memory:write:personal", "memory:write:team", "memory:write:org"}
 )
@@ -68,6 +78,7 @@ def candidate(  # noqa: PLR0913 - one argument for each thing a test varies
     inconsistency: Inconsistency | None = None,
     conditions: tuple[Condition, ...] = (),
     conditions_quoted: bool = True,
+    value_changed: bool = False,
 ) -> JudgedCandidate:
     """A candidate of TEXT as judging hands it on, with the judge's answer about it."""
     start = TEXT.index(quote)
@@ -75,7 +86,7 @@ def candidate(  # noqa: PLR0913 - one argument for each thing a test varies
     gated = GatedCandidate(draft, start, start + len(quote), quote_norm_hmac(KEY.secret, quote), conditions_quoted)
     named = None if target is None else target.revision_id
     comparison = LlmComparisonResult(verdict, named, confidence, inconsistency, True, "unrelated")
-    return JudgedCandidate(gated, comparison, () if named is None else (named,), target, value_changed=False)
+    return JudgedCandidate(gated, comparison, () if named is None else (named,), target, value_changed)
 
 
 async def judged(
@@ -86,8 +97,8 @@ async def judged(
     return Judged(lease, TEAM_A, base(seeded), "fake@x1+j1", tuple(candidates), unclaimed, "fake@x1", KEY.key_id)
 
 
-def proposals(store: PgStore) -> ProposalService:
-    return ProposalService(store, DIFF_KEY)
+async def proposed(store: PgStore, record: Judged, by: CallerPrincipal | None = None) -> RecordOutcome:
+    return await propose(store, DIFF_KEY, by or caller(), record)
 
 
 def claim_ids(seeded: Seeded) -> list[int]:
@@ -104,9 +115,7 @@ def only_change_set(seeded: Seeded) -> tuple[int, bytes]:
 
 
 def record_states(seeded: Seeded) -> list[tuple[object, ...]]:
-    return migrator_rows(
-        seeded.db, "SELECT ingest_status, next_retry_at, provenance -> 'decision_reasons' FROM raw_records"
-    )
+    return migrator_rows(seeded.db, "SELECT ingest_status, next_retry_at FROM raw_records")
 
 
 def retract(seeded: Seeded, revision_id: int) -> None:
@@ -123,7 +132,7 @@ def retract(seeded: Seeded, revision_id: int) -> None:
 async def test_a_judged_record_is_answered_with_the_proposal_made_of_it(store: PgStore, seeded: Seeded) -> None:
     record = await judged(store, seeded, [candidate(confidence=0.8)])
 
-    answer = await proposals(store).propose(caller(), record)
+    answer = await proposed(store, record)
 
     change_set_id, digest = only_change_set(seeded)
     [claim_id] = claim_ids(seeded)
@@ -147,7 +156,7 @@ async def test_each_candidate_is_shown_with_the_judges_answer_and_its_targets_qu
     update = candidate(verdict="update", target=brief(target), confidence=0.7, conditions=(EXCEPT,))
     record = await judged(store, seeded, [update, candidate(LUNCH, LUNCH_CLAIM)])
 
-    answer = await proposals(store).propose(caller(), record)
+    answer = await proposed(store, record)
 
     first, second = claim_ids(seeded)
     assert answer.candidates == (
@@ -161,13 +170,13 @@ async def test_the_confidence_of_the_answer_is_that_of_its_least_certain_candida
 ) -> None:
     record = await judged(store, seeded, [candidate(confidence=0.9), candidate(LUNCH, LUNCH_CLAIM, confidence=0.35)])
 
-    answer = await proposals(store).propose(caller(), record)
+    answer = await proposed(store, record)
 
     assert answer.effective_confidence == 0.35
 
 
-async def test_the_answer_names_no_threshold_while_no_policy_is_read(store: PgStore, seeded: Seeded) -> None:
-    answer = await proposals(store).propose(caller(), await judged(store, seeded, [candidate()]))
+async def test_the_answer_names_no_threshold(store: PgStore, seeded: Seeded) -> None:
+    answer = await proposed(store, await judged(store, seeded, [candidate()]))
 
     assert answer.threshold_used is None
 
@@ -176,7 +185,7 @@ async def test_the_answer_names_no_threshold_while_no_policy_is_read(store: PgSt
 
 
 async def test_a_proposal_waits_because_nothing_is_confirmed_without_a_person(store: PgStore, seeded: Seeded) -> None:
-    answer = await proposals(store).propose(caller(), await judged(store, seeded, [candidate()]))
+    answer = await proposed(store, await judged(store, seeded, [candidate()]))
 
     assert (answer.reason, answer.reasons) == ("auto_mode_off", ("auto_mode_off",))
     assert change_sets(seeded, "pending_reason, status") == [("auto_mode_off", "pending")]
@@ -188,7 +197,7 @@ async def test_a_candidate_with_a_condition_the_text_does_not_state_fails_the_ga
     unquoted = candidate(LUNCH, LUNCH_CLAIM, conditions=(EXCEPT,), conditions_quoted=False)
     record = await judged(store, seeded, [candidate(), unquoted])
 
-    answer = await proposals(store).propose(caller(), record)
+    answer = await proposed(store, record)
 
     assert (answer.reason, answer.reasons) == ("gate_failed", ("gate_failed", "auto_mode_off"))
     assert change_sets(seeded, "pending_reason") == [("gate_failed",)]
@@ -199,7 +208,7 @@ async def test_a_candidate_the_judge_answered_inconsistently_is_given_as_the_rea
 ) -> None:
     record = await judged(store, seeded, [candidate(verdict="update", inconsistency="missing_target")])
 
-    answer = await proposals(store).propose(caller(), record)
+    answer = await proposed(store, record)
 
     assert (answer.reason, answer.reasons) == ("judge_inconsistent", ("judge_inconsistent", "auto_mode_off"))
     assert [view.inconsistency for view in answer.candidates] == ["missing_target"]
@@ -212,7 +221,7 @@ async def test_two_candidates_that_name_one_revision_leave_the_proposal_to_a_per
     one = candidate(verdict="update", target=brief(target), inconsistency="duplicate_target")
     other = candidate(LUNCH, LUNCH_CLAIM, verdict="contradict", target=brief(target), inconsistency="duplicate_target")
 
-    answer = await proposals(store).propose(caller(), await judged(store, seeded, [one, other]))
+    answer = await proposed(store, await judged(store, seeded, [one, other]))
 
     assert (answer.reason, [view.inconsistency for view in answer.candidates]) == (
         "judge_inconsistent",
@@ -225,13 +234,9 @@ async def test_a_failed_gate_is_given_before_an_inconsistent_answer(store: PgSto
     unquoted = candidate(LUNCH, LUNCH_CLAIM, conditions=(EXCEPT,), conditions_quoted=False)
     record = await judged(store, seeded, [inconsistent, unquoted])
 
-    answer = await proposals(store).propose(caller(), record)
+    answer = await proposed(store, record)
 
     assert (answer.reason, answer.reasons) == ("gate_failed", ("gate_failed", "judge_inconsistent", "auto_mode_off"))
-
-
-def test_every_reason_of_a_recorded_texts_proposal_is_one_a_change_set_may_wait_for() -> None:
-    assert set(get_args(DecisionReason)) == set(get_args(PendingReason)) - {"reconfirm_superseded"}
 
 
 # What is stored
@@ -240,7 +245,7 @@ def test_every_reason_of_a_recorded_texts_proposal_is_one_a_change_set_may_wait_
 async def test_the_candidates_are_stored_as_claims_of_the_record(store: PgStore, seeded: Seeded) -> None:
     record = await judged(store, seeded, [candidate(conditions=(EXCEPT,)), candidate(LUNCH, LUNCH_CLAIM)])
 
-    _ = await proposals(store).propose(caller(), record)
+    _ = await proposed(store, record)
 
     assert migrator_rows(
         seeded.db,
@@ -269,7 +274,7 @@ async def test_the_change_set_keeps_what_was_judged_and_at_which_release(store: 
     lunch = replace(candidate(LUNCH, LUNCH_CLAIM), read_revision_ids=(other, target))
     record = await judged(store, seeded, [update, lunch], unclaimed=(HOTFIX,))
 
-    _ = await proposals(store).propose(caller(), record)
+    _ = await proposed(store, record)
 
     assert change_sets(
         seeded,
@@ -278,12 +283,49 @@ async def test_the_change_set_keeps_what_was_judged_and_at_which_release(store: 
     ) == [(record.record_id, base(seeded), [target, other], [target], [HOTFIX], "update", "fake@x1+j1", None)]
 
 
-async def test_the_record_ends_judged_and_remembers_every_reason(store: PgStore, seeded: Seeded) -> None:
+async def test_the_change_set_keeps_what_the_gates_found_for_each_candidate(store: PgStore, seeded: Seeded) -> None:
+    target = add_knowledge(seeded.db, TEAM_A, "Deploys freeze on Thursdays", quote=THURSDAYS)
+    unquoted = candidate(conditions=(EXCEPT,), conditions_quoted=False)
+    changing = candidate(LUNCH, LUNCH_CLAIM, verdict="update", target=brief(target), value_changed=True)
+
+    _ = await proposed(store, await judged(store, seeded, [unquoted, changing]))
+
+    assert change_sets(
+        seeded,
+        "jsonb_path_query_array(items, '$[*].conditions_quoted'), jsonb_path_query_array(items, '$[*].value_changed')",
+    ) == [([False, True], [False, True])]
+
+
+async def test_the_change_set_keeps_every_reason_and_the_record_ends_judged(store: PgStore, seeded: Seeded) -> None:
     unquoted = candidate(conditions=(EXCEPT,), conditions_quoted=False)
 
-    _ = await proposals(store).propose(caller(), await judged(store, seeded, [unquoted]))
+    _ = await proposed(store, await judged(store, seeded, [unquoted]))
 
-    assert record_states(seeded) == [("judged", None, ["gate_failed", "auto_mode_off"])]
+    assert change_sets(seeded, "reasons") == [(["gate_failed", "auto_mode_off"],)]
+    assert record_states(seeded) == [("judged", None)]
+
+
+async def test_a_confidence_is_answered_and_kept_no_higher_than_the_judge_stated_it(
+    store: PgStore, seeded: Seeded
+) -> None:
+    record = await judged(store, seeded, [candidate(confidence=0.95), candidate(LUNCH, LUNCH_CLAIM, confidence=0.8996)])
+
+    answer = await proposed(store, record)
+
+    assert answer.effective_confidence == 0.899
+    assert [view.confidence for view in answer.candidates] == [0.95, 0.899]
+
+
+async def test_a_proposal_that_cannot_be_stored_keeps_none_of_its_claims(store: PgStore, seeded: Seeded) -> None:
+    """The claims and the change set are one transaction: a request that fails between the two leaves the record as
+    it was, for the next request to take over."""
+    record = await judged(store, seeded, [candidate()])
+
+    with table_locked(seeded.db, "change_sets"), pytest.raises(LockTimeoutError):
+        _ = await proposed(store, record)
+
+    assert (claim_ids(seeded), change_sets(seeded, "change_set_id")) == ([], [])
+    assert record_states(seeded) == [("collected", record.lease.until)]
 
 
 # The hash
@@ -294,7 +336,7 @@ async def test_the_diff_hash_is_taken_over_the_proposal_a_person_reads(store: Pg
     update = candidate(verdict="update", target=brief(target), conditions=(EXCEPT,))
     record = await judged(store, seeded, [update, candidate(LUNCH, LUNCH_CLAIM)])
 
-    answer = await proposals(store).propose(caller(), record)
+    answer = await proposed(store, record)
 
     first, second = claim_ids(seeded)
     payload: JsonValue = {
@@ -324,7 +366,7 @@ async def test_the_diff_hash_is_taken_over_the_proposal_a_person_reads(store: Pg
             },
         ],
     }
-    assert answer.diff_hash == diff_hash_text(diff_hmac(DIFF_KEY, payload))
+    assert answer.diff_hash == diff_hash_text(diff_hmac(DIFF_KEY.secret, payload))
 
 
 async def test_the_hash_of_a_stored_proposal_can_be_taken_again_from_what_the_store_holds(
@@ -332,13 +374,33 @@ async def test_the_hash_of_a_stored_proposal_can_be_taken_again_from_what_the_st
 ) -> None:
     target = add_knowledge(seeded.db, TEAM_A, "Deploys freeze on Thursdays", quote=THURSDAYS)
     record = await judged(store, seeded, [candidate(verdict="update", target=brief(target), conditions=(EXCEPT,))])
-    answer = await proposals(store).propose(caller(), record)
+    answer = await proposed(store, record)
 
     waiting = await store.read(caller(), lambda uow: uow.proposals.waiting_of(record.record_id))
 
     assert waiting is not None
-    again = diff_hmac(DIFF_KEY, diff_payload(diff_subject(waiting.proposal, waiting.target_quotes)))
-    assert (waiting.proposal.diff_hmac, answer.diff_hash) == (again, diff_hash_text(again))
+    stored, quotes = waiting.proposal, waiting.target_quotes
+    subject = DiffSubject(
+        stored.record_id,
+        stored.base_release_id,
+        stored.scope.scope_type,
+        stored.scope.owner_id,
+        stored.previous_change_set_id,
+        tuple(
+            DiffItem(
+                one.claim_id,
+                one.verdict,
+                one.claim_text,
+                one.quote_text,
+                tuple(DiffCondition(c.key, c.value, c.quote_text) for c in one.conditions),
+                one.target_revision_id,
+                None if one.target_revision_id is None else quotes.get(one.target_revision_id),
+            )
+            for one in stored.items
+        ),
+    )
+    again = diff_hmac(DIFF_KEY.secret, diff_payload(subject))
+    assert (stored.diff_hmac, answer.diff_hash) == (again, diff_hash_text(again))
 
 
 async def test_a_target_retracted_since_judging_is_shown_and_hashed_without_its_quote(
@@ -348,7 +410,7 @@ async def test_a_target_retracted_since_judging_is_shown_and_hashed_without_its_
     record = await judged(store, seeded, [candidate(verdict="update", target=brief(target))])
     retract(seeded, target)
 
-    answer = await proposals(store).propose(caller(), record)
+    answer = await proposed(store, record)
 
     [claim_id] = claim_ids(seeded)
     payload: JsonValue = {
@@ -370,14 +432,14 @@ async def test_a_target_retracted_since_judging_is_shown_and_hashed_without_its_
         ],
     }
     assert [view.target_quote_text for view in answer.candidates] == [None]
-    assert answer.diff_hash == diff_hash_text(diff_hmac(DIFF_KEY, payload))
+    assert answer.diff_hash == diff_hash_text(diff_hmac(DIFF_KEY.secret, payload))
 
 
 async def test_a_proposal_follows_the_change_set_that_closed_before_it(store: PgStore, seeded: Seeded) -> None:
     record = await judged(store, seeded, [candidate()])
     closed = seed_change_set(seeded, record.record_id, status="rejected")
 
-    answer = await proposals(store).propose(caller(), record)
+    answer = await proposed(store, record)
 
     [claim_id] = claim_ids(seeded)
     payload: JsonValue = {
@@ -399,7 +461,7 @@ async def test_a_proposal_follows_the_change_set_that_closed_before_it(store: Pg
         ],
     }
     assert change_sets(seeded, "previous_change_set_id") == [(None,), (closed,)]
-    assert answer.diff_hash == diff_hash_text(diff_hmac(DIFF_KEY, payload))
+    assert answer.diff_hash == diff_hash_text(diff_hmac(DIFF_KEY.secret, payload))
 
 
 # A request that no longer holds the record
@@ -411,7 +473,7 @@ async def test_a_request_whose_lease_ended_proposes_nothing(store: PgStore, seed
         assert await uow.records.release(record.lease)
         _ = await uow.records.take_over(record.record_id)
 
-    answer = await proposals(store).propose(caller(), record)
+    answer = await proposed(store, record)
 
     assert answer == RecordOutcome("queued_for_judging", record.record_id)
     assert (claim_ids(seeded), change_sets(seeded, "change_set_id")) == ([], [])
@@ -424,9 +486,9 @@ async def test_a_request_another_took_the_record_over_from_answers_with_the_othe
     async with store.write_tx(caller()) as uow:
         assert await uow.records.release(slow.lease)
         taken = await uow.records.take_over(slow.record_id)
-    first = await proposals(store).propose(caller(), replace(slow, lease=taken))
+    first = await proposed(store, replace(slow, lease=taken))
 
-    answer = await proposals(store).propose(caller(), slow)
+    answer = await proposed(store, slow)
 
     assert (first.outcome, answer) == ("needs_decision", first)
     assert (len(claim_ids(seeded)), change_sets(seeded, "change_set_id")) == (1, [(first.change_set_id,)])
@@ -443,10 +505,12 @@ async def test_a_record_that_already_has_a_proposal_waiting_gets_no_second_one(s
         "confidence": 0.5,
         "inconsistency": None,
         "target_revision_id": None,
+        "conditions_quoted": True,
+        "value_changed": False,
     }
     waiting = seed_change_set(seeded, record.record_id, status="pending", items=json.dumps([lunch]))
 
-    answer = await proposals(store).propose(caller(), record)
+    answer = await proposed(store, record)
 
     assert answer == RecordOutcome(
         "needs_decision",
@@ -480,7 +544,7 @@ async def recorded(store: PgStore, service: IngestService, by: CallerPrincipal |
     async with service.holding(by, admitted.lease) as hold:
         result = await service.judge(by, admitted, hold)
         assert isinstance(result, Judged), result
-        return await proposals(store).propose(by, result)
+        return await proposed(store, result, by)
 
 
 async def again(service: IngestService, by: CallerPrincipal | None = None) -> RecordOutcome:
@@ -534,7 +598,7 @@ async def test_the_same_text_again_shows_a_targets_quote_as_the_store_holds_it_n
 ) -> None:
     target = add_knowledge(seeded.db, TEAM_A, "Deploys freeze on Thursdays", quote=THURSDAYS)
     record = await judged(store, seeded, [candidate(verdict="update", target=brief(target))])
-    first = await proposals(store).propose(caller(), record)
+    first = await proposed(store, record)
     retract(seeded, target)
 
     second = await again(ingest(store, []))
@@ -543,10 +607,40 @@ async def test_the_same_text_again_shows_a_targets_quote_as_the_store_holds_it_n
     assert second == replace(first, candidates=(replace(first.candidates[0], target_quote_text=None),))
 
 
-@pytest.mark.parametrize("status", ["stale", "conflict"])
-async def test_the_same_text_again_waits_while_its_proposal_is_closed_without_a_decision(
+async def test_the_same_text_again_gets_the_confidence_the_first_answer_gave(store: PgStore, seeded: Seeded) -> None:
+    first = await proposed(store, await judged(store, seeded, [candidate(confidence=0.8996)]))
+
+    second = await again(ingest(store, []))
+
+    assert (first.effective_confidence, [view.confidence for view in first.candidates]) == (0.899, [0.899])
+    assert second == first
+
+
+def test_a_reconfirm_proposal_is_not_answered_as_the_proposal_of_a_recorded_text() -> None:
+    reconfirm = Proposal(
+        change_set_id=1,
+        record_id=2,
+        scope=TEAM_A,
+        base_release_id=3,
+        previous_change_set_id=None,
+        items=(),
+        primary_verdict="deleted",
+        effective_confidence=1.0,
+        reason="reconfirm_superseded",
+        reasons=("reconfirm_superseded",),
+        diff_hmac=DIFF_HMAC,
+    )
+
+    with pytest.raises(ValueError, match="'reconfirm_superseded' is not a reason a recorded text's proposal waits for"):
+        _ = decision_answer(reconfirm, {})
+
+
+@pytest.mark.parametrize("status", ["stale", "conflict", "rejected", "edit_requested", "approved"])
+async def test_the_same_text_again_waits_to_be_judged_once_its_proposal_is_closed(
     store: PgStore, seeded: Seeded, status: str
 ) -> None:
+    """Whatever closes a proposal has to put its record back to be judged, or answer for it another way: until then
+    the text is answered as one that waits."""
     service = ingest(store, [ExtractedClaimDraft(FREEZE_CLAIM, FREEZE, ())])
     first = await recorded(store, service)
     _ = migrator_rows(
@@ -600,7 +694,7 @@ async def test_a_text_recorded_in_a_bucket_is_answered_with_nothing_of_another_b
         async with service.holding(by, admitted.lease) as hold:
             judged_record = await service.judge(by, admitted, hold)
             assert isinstance(judged_record, Judged), judged_record
-            answer = await proposals(store).propose(by, judged_record)
+            answer = await proposed(store, judged_record, by)
         again = await service.record(by, text, scope_type=bucket.scope_type)
 
         shown = [(view.target_revision_id, view.target_quote_text) for view in answer.candidates]

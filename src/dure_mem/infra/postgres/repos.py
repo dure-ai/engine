@@ -25,8 +25,6 @@ from dure_mem.domain.proposals import (
     CONFIDENCE_FORMULA_VERSION,
     PendingReason,
     Verdict,
-    primary_verdict,
-    proposal_confidence,
 )
 from dure_mem.domain.terms import doc_len, passage_terms
 from dure_mem.domain.text_norm import embed_text_hmac
@@ -562,10 +560,16 @@ class PgRecords:
                 " (ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())) AS expired,"
                 " provenance -> 'no_change_reasons' AS no_change_reasons,"
                 " provenance @> {attached} AS dedup_attached,"
-                " provenance ? 'decision_reasons' AS proposed"
+                " EXISTS (SELECT 1 FROM change_sets"
+                " WHERE change_sets.record_id = raw_records.record_id AND {judged}) AS proposed"
                 " FROM raw_records WHERE {scope}"
                 " AND ingest_status IN ('collected', 'judging_pending', 'judged') ORDER BY record_id LIMIT 1{lock}"
-            ).format(attached=_ATTACHED, scope=_SAME_CONTENT, lock=sql.SQL(" FOR NO KEY UPDATE" if locking else ""))
+            ).format(
+                attached=_ATTACHED,
+                judged=_JUDGED,
+                scope=_SAME_CONTENT,
+                lock=sql.SQL(" FOR NO KEY UPDATE" if locking else ""),
+            )
             match await self._session.rows(query, {**scope_params(scope), "content_hmac": content_hmac}, _LiveRow):
                 case [row]:
                     return row.to_live_record()
@@ -722,6 +726,15 @@ def _is_inconsistency(word: object) -> TypeIs[Inconsistency | None]:
     return word is None or word in get_args(Inconsistency)
 
 
+def _is_id(value: object) -> TypeIs[int]:
+    """An id as a row has one. A JSON true or false is an int to Python and is none."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _is_confidence(value: object) -> TypeIs[int | float]:
+    return isinstance(value, int | float) and not isinstance(value, bool) and 0 <= value <= 1
+
+
 def _items_json(items: Sequence[ProposalItem]) -> str:
     """items as change_sets.items keeps them, and as _items reads them back."""
     return json.dumps(
@@ -735,6 +748,8 @@ def _items_json(items: Sequence[ProposalItem]) -> str:
                 "confidence": item.confidence,
                 "inconsistency": item.inconsistency,
                 "target_revision_id": item.target_revision_id,
+                "conditions_quoted": item.conditions_quoted,
+                "value_changed": item.value_changed,
             }
             for item in items
         ]
@@ -766,30 +781,53 @@ def _items(stored: object) -> tuple[ProposalItem, ...]:
     for element in elements:
         match element:
             case {
-                "claim_id": int() as claim_id,
+                "claim_id": object() as claim_id,
                 "claim_text": str() as claim_text,
                 "quote_text": str() as quote_text,
                 "conditions": object() as conditions,
-                "verdict": str() as verdict,
-                "confidence": int() | float() as confidence,
-                "inconsistency": str() | None as inconsistency,
-                "target_revision_id": int() | None as target,
-            } if _is_verdict(verdict) and _is_inconsistency(inconsistency):
+                "verdict": object() as verdict,
+                "confidence": object() as confidence,
+                "inconsistency": object() as inconsistency,
+                "target_revision_id": object() as target,
+                "conditions_quoted": bool() as conditions_quoted,
+                "value_changed": bool() as value_changed,
+            } if (
+                _is_id(claim_id)
+                and _is_verdict(verdict)
+                and _is_confidence(confidence)
+                and _is_inconsistency(inconsistency)
+                and (target is None or _is_id(target))
+            ):
                 items.append(
                     ProposalItem(
-                        claim_id,
-                        claim_text,
-                        quote_text,
-                        _item_conditions(conditions),
-                        verdict,
-                        float(confidence),
-                        inconsistency,
-                        target,
+                        claim_id=claim_id,
+                        claim_text=claim_text,
+                        quote_text=quote_text,
+                        conditions=_item_conditions(conditions),
+                        verdict=verdict,
+                        confidence=float(confidence),
+                        inconsistency=inconsistency,
+                        target_revision_id=target,
+                        conditions_quoted=conditions_quoted,
+                        value_changed=value_changed,
                     )
                 )
             case _:
                 raise damaged
     return tuple(items)
+
+
+def _is_pending_reason(word: object) -> TypeIs[PendingReason]:
+    return word in get_args(PendingReason)
+
+
+def _reasons(listed_under: PendingReason, stored: Sequence[object]) -> tuple[PendingReason, ...]:
+    """The reasons column of a change set as values: reasons a proposal waits for, the one it is listed under first.
+    The table's check holds that, so anything else is damaged data."""
+    reasons: tuple[PendingReason, ...] = tuple(word for word in stored if _is_pending_reason(word))
+    if len(reasons) != len(stored) or reasons[:1] != (listed_under,):
+        raise StoreError("a change set's stored reasons are not those of the one it is listed under")
+    return reasons
 
 
 @dataclass(frozen=True)
@@ -821,12 +859,10 @@ class _ProposalRow:
     primary_verdict: Verdict
     effective_confidence: Decimal
     pending_reason: PendingReason
-    decision_reasons: object  # the decoded JSON of the record's provenance -> 'decision_reasons', or None
+    reasons: list[object]  # the words of the reasons column
     diff_hmac: bytes
 
     def to_proposal(self) -> Proposal:
-        # The reason a proposal is listed under is one of its reasons, whatever its record kept of them.
-        kept = _strings(self.decision_reasons)
         return Proposal(
             change_set_id=self.change_set_id,
             record_id=self.record_id,
@@ -837,19 +873,15 @@ class _ProposalRow:
             primary_verdict=self.primary_verdict,
             effective_confidence=float(self.effective_confidence),
             reason=self.pending_reason,
-            reasons=kept if self.pending_reason in kept else (self.pending_reason, *kept),
+            reasons=_reasons(self.pending_reason, self.reasons),
             diff_hmac=self.diff_hmac,
         )
 
 
-# The columns of a change set that _ProposalRow reads, besides the reasons its record keeps.
+# The columns of a change set that _ProposalRow reads.
 _PROPOSAL_COLUMNS = sql.SQL(
     "change_set_id, record_id, org_id, scope_type, owner_id, base_release_id, previous_change_set_id, items,"
-    " primary_verdict, effective_confidence, pending_reason, diff_hmac"
-)
-# Where a record keeps every reason its proposal waits for. change_sets has a column for one.
-_REASONS_OF_RECORD = sql.SQL(
-    "(SELECT provenance -> 'decision_reasons' FROM raw_records WHERE raw_records.record_id = change_sets.record_id)"
+    " primary_verdict, effective_confidence, pending_reason, reasons, diff_hmac"
 )
 
 # The change sets made by judging a record. A reconfirm proposal carries its own judge_version and is none of them.
@@ -900,7 +932,8 @@ class PgProposals:
             scope, params = own_scope_filter(self._admission)
             query = sql.SQL(
                 "SELECT change_set_id FROM change_sets WHERE record_id = %(record_id)s AND {scope}"
-                " AND status <> 'pending' AND {judged} ORDER BY change_set_id DESC LIMIT 1"
+                " AND status IN ('rejected', 'edit_requested', 'stale', 'conflict') AND {judged}"
+                " ORDER BY change_set_id DESC LIMIT 1"
             ).format(scope=scope, judged=_JUDGED)
             match await self._session.rows(query, {**params, "record_id": record_id}, _ChangeSetId):
                 case [row]:
@@ -910,9 +943,6 @@ class PgProposals:
 
     async def add(self, lease: Lease, proposal: NewProposal) -> Proposal | None:
         with self._session.guarded():
-            items = sorted(proposal.items, key=lambda item: item.claim_id)
-            verdict = primary_verdict(item.verdict for item in items)
-            confidence = proposal_confidence(item.confidence for item in items)
             scope = await _lock_held(self._session, self._admission, lease)
             if scope is None:
                 return None
@@ -921,28 +951,28 @@ class PgProposals:
                 "INSERT INTO change_sets (record_id, org_id, scope_type, owner_id, base_release_id,"
                 " read_revision_ids, touched_revision_ids, items, unclaimed_sentences, primary_verdict,"
                 " verbalized_confidence, effective_confidence, confidence_formula_version, judge_version,"
-                " diff_hmac, pending_reason, previous_change_set_id)"
+                " diff_hmac, pending_reason, reasons, previous_change_set_id)"
                 " VALUES (%(record_id)s, %(org)s, %(scope_type)s, %(owner)s, %(base)s, %(read)s::bigint[],"
                 " %(touched)s::bigint[], %(items)s::jsonb, %(unclaimed)s::jsonb, %(verdict)s, %(confidence)s,"
-                " %(confidence)s, %(formula)s, %(judge_version)s, %(diff_hmac)s, %(reason)s, %(previous)s)"
-                " ON CONFLICT (record_id) WHERE status = 'pending' AND {judged} DO NOTHING"
-                " RETURNING {columns}, %(reasons)s::jsonb AS decision_reasons"
+                " %(confidence)s, %(formula)s, %(judge_version)s, %(diff_hmac)s, %(reason)s, %(reasons)s::text[],"
+                " %(previous)s)"
+                " ON CONFLICT (record_id) WHERE status = 'pending' AND {judged} DO NOTHING RETURNING {columns}"
             ).format(judged=_JUDGED, columns=_PROPOSAL_COLUMNS)
             params = {
                 **scope_params(scope),
                 "record_id": lease.record_id,
                 "base": proposal.base_release_id,
                 "read": sorted(set(proposal.read_revision_ids)),
-                "touched": sorted({item.target_revision_id for item in items if item.target_revision_id is not None}),
-                "items": _items_json(items),
+                "touched": list(proposal.touched_revision_ids),
+                "items": _items_json(sorted(proposal.items, key=lambda item: item.claim_id)),
                 "unclaimed": json.dumps(list(proposal.unclaimed_sentences)),
-                "verdict": verdict,
-                "confidence": confidence,
+                "verdict": proposal.primary_verdict,
+                "confidence": proposal.effective_confidence,
                 "formula": CONFIDENCE_FORMULA_VERSION,
                 "judge_version": proposal.judge_version,
                 "diff_hmac": proposal.diff_hmac,
                 "reason": proposal.reasons[0],
-                "reasons": json.dumps(list(proposal.reasons)),
+                "reasons": list(proposal.reasons),
                 "previous": proposal.previous_change_set_id,
             }
             match await self._session.rows(query, params, _ProposalRow):
@@ -952,12 +982,8 @@ class PgProposals:
                     return None
             held, held_params = _held(self._admission, lease)
             ended = await self._session.run(
-                sql.SQL(
-                    "UPDATE raw_records SET ingest_status = 'judged', next_retry_at = NULL,"
-                    " provenance = provenance || jsonb_build_object('decision_reasons', %(reasons)s::jsonb)"
-                    " WHERE {}"
-                ).format(held),
-                {**held_params, "reasons": params["reasons"]},
+                sql.SQL("UPDATE raw_records SET ingest_status = 'judged', next_retry_at = NULL WHERE {}").format(held),
+                held_params,
             )
             if ended != 1:
                 raise StoreError("a record whose row is locked for its lease could not be ended with its proposal")
@@ -967,9 +993,9 @@ class PgProposals:
         with self._session.guarded():
             scope, params = own_scope_filter(self._admission)
             query = sql.SQL(
-                "SELECT {columns}, {reasons} AS decision_reasons FROM change_sets"
+                "SELECT {columns} FROM change_sets"
                 " WHERE record_id = %(record_id)s AND {scope} AND status = 'pending' AND {judged}"
-            ).format(columns=_PROPOSAL_COLUMNS, reasons=_REASONS_OF_RECORD, scope=scope, judged=_JUDGED)
+            ).format(columns=_PROPOSAL_COLUMNS, scope=scope, judged=_JUDGED)
             match await self._session.rows(query, {**params, "record_id": record_id}, _ProposalRow):
                 case [row]:
                     proposal = row.to_proposal()
@@ -980,11 +1006,11 @@ class PgProposals:
 
     async def target_quotes(self, scope: ScopeRef, revision_ids: Collection[int]) -> Mapping[int, str]:
         with self._session.guarded():
-            check_visible(self._admission, scope)
+            _require_own_scope(self._admission, scope)
             return await self._quotes(scope, revision_ids)
 
     async def _quotes(self, scope: ScopeRef, revision_ids: Collection[int]) -> Mapping[int, str]:
-        """The quotes target_quotes gives, for a scope the caller was already found to see."""
+        """The quotes target_quotes gives, for a scope already found to be one of the caller's own."""
         if not revision_ids:
             return {}
         query = sql.SQL(

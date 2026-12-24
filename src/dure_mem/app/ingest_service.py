@@ -32,7 +32,7 @@ from dure_mem.domain.gates import (
     values_preserved,
 )
 from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, InternalCapability, ScopeRef, ScopeType
-from dure_mem.domain.proposals import Verdict
+from dure_mem.domain.proposals import DecisionReason, Verdict
 from dure_mem.domain.terms import passage_text
 from dure_mem.domain.text_norm import (
     content_hmac,
@@ -72,19 +72,6 @@ MAX_TEXT_CHARS = 65536
 Outcome = Literal["auto_approved", "needs_decision", "dedup_attached", "queued_for_judging", "no_change"]
 # Why a record waits for judging. The LLM's failure reasons are folded into the three a caller can act on.
 QueuedReason = Literal["llm_unavailable", "llm_rate_limited", "budget_exceeded"]
-# Why a proposal needs a person. The store's reconfirm_superseded is not one of these: it marks a proposal that a
-# retract or a delete creates, never the answer to a recorded text.
-DecisionReason = Literal[
-    "gate_failed",
-    "core_requires_human",
-    "contradict",
-    "deleted_verdict",
-    "value_change_gate",
-    "auto_mode_off",
-    "shared_scope",
-    "below_threshold",
-    "judge_inconsistent",
-]
 # Why a candidate was dropped before judging. no_change lists these in reasons.
 DropReason = Literal["quote_not_found", "suppressed_quote"]
 
@@ -806,8 +793,8 @@ def candidate_view(item: ProposalItem, quotes: Mapping[int, str]) -> CandidateVi
 
 def decision_answer(proposal: Proposal, quotes: Mapping[int, str]) -> RecordOutcome:
     """The needs_decision answer for a stored proposal, the same for the request that made it and for the same text
-    sent again: every value but the quotes of its targets is the one the store holds. No threshold is named: none is
-    read yet."""
+    sent again: every value but the quotes of its targets is the one the store holds. No threshold is named: a
+    stored proposal keeps none."""
     if not _is_decision_reason(proposal.reason):
         raise ValueError(f"{proposal.reason!r} is not a reason a recorded text's proposal waits for")
     return RecordOutcome(
@@ -826,9 +813,9 @@ def waiting_answer(record_id: int, waiting: Waiting | None) -> RecordOutcome:
     """The answer for a record that a proposal was made of, from what the store's waiting_of read for it: the
     proposal while it waits, with the quotes of its targets as the store holds them now."""
     if waiting is None:
-        # No proposal of the record waits: another request is still making it, or it was closed. A stale or
-        # conflicting one leaves its text waiting to be judged again. Nothing decides a proposal yet, so a text
-        # whose proposal was rejected waits the same way.
+        # No proposal of the record waits: another request is still making it, or it was closed. The text is
+        # answered as one that waits to be judged, so whatever closes a proposal must put its record back to be
+        # judged, or answer for it another way.
         return RecordOutcome("queued_for_judging", record_id)
     return decision_answer(waiting.proposal, waiting.target_quotes)
 

@@ -10,8 +10,10 @@ import pytest
 
 from dure_mem.domain.proposals import (
     REVIEW_ORDER,
+    DecisionReason,
     PendingReason,
     Verdict,
+    kept_confidence,
     ordered_reasons,
     primary_verdict,
     proposal_confidence,
@@ -78,12 +80,48 @@ def test_no_reason_gives_no_reason() -> None:
 
 
 def test_a_word_that_is_no_reason_is_refused() -> None:
-    with pytest.raises(ValueError, match="'llm_unavailable' is not a reason a proposal waits for"):
+    with pytest.raises(ValueError, match=r"^'llm_unavailable': not a reason a proposal waits for$"):
         _ = ordered_reasons(("gate_failed", "llm_unavailable"))  # pyright: ignore[reportArgumentType]
+
+
+def test_every_word_that_is_no_reason_is_named() -> None:
+    with pytest.raises(ValueError, match=r"^'aaa', 'zzz': not a reason a proposal waits for$"):
+        _ = ordered_reasons(("zzz", "gate_failed", "aaa"))  # pyright: ignore[reportArgumentType]
+
+
+def test_a_recorded_texts_proposal_waits_for_every_reason_but_the_one_a_reconfirm_has() -> None:
+    assert get_args(DecisionReason) == (
+        "gate_failed",
+        "judge_inconsistent",
+        "core_requires_human",
+        "contradict",
+        "deleted_verdict",
+        "value_change_gate",
+        "auto_mode_off",
+        "shared_scope",
+        "below_threshold",
+    )
+    assert set(get_args(DecisionReason)) == set(get_args(PendingReason)) - {"reconfirm_superseded"}
+
+
+@pytest.mark.parametrize(
+    ("stated", "kept"),
+    [(0.8996, 0.899), (0.8999, 0.899), (0.9, 0.9), (0.4, 0.4), (0.0004, 0.0), (0.0, 0.0), (1.0, 1.0)],
+)
+def test_a_confidence_is_kept_to_three_decimals_and_never_above_the_one_stated(stated: float, kept: float) -> None:
+    assert kept_confidence(stated) == kept
+
+
+def test_a_confidence_of_three_decimals_is_kept_as_it_is() -> None:
+    assert [k for k in range(1001) if kept_confidence(k / 1000) != k / 1000] == []
 
 
 def test_proposal_confidence_is_that_of_its_least_certain_candidate() -> None:
     assert proposal_confidence((0.95, 0.4, 0.8)) == 0.4
+
+
+def test_proposal_confidence_is_never_above_its_least_certain_candidate() -> None:
+    assert proposal_confidence((0.95, 0.8996)) == 0.899
 
 
 def test_proposal_confidence_of_no_candidate_is_refused() -> None:
