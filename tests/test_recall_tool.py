@@ -1,5 +1,6 @@
 """The memory_recall tool over MCP Streamable HTTP: its schema, its answer and its errors, on the database."""
 
+import unicodedata
 from collections.abc import AsyncIterator
 from functools import partial
 
@@ -194,6 +195,18 @@ async def test_a_query_of_the_longest_length_is_taken(
     client: AsyncClient, world: World, visible: dict[str, int]
 ) -> None:
     assert answer(await call(client, world.issue(), {"query": "x" * 2000}))["abstained"] is False
+
+
+async def test_a_query_within_the_limit_in_nfc_is_taken_when_sent_decomposed(
+    client: AsyncClient, world: World, visible: dict[str, int]
+) -> None:
+    """The limit counts the NFC form, the text that is embedded: 1200 syllables sent as 2400 jamo are within it."""
+    query = unicodedata.normalize("NFD", "배포" * 600)
+
+    result = answer(await call(client, world.issue(), {"query": query}))
+
+    assert len(query) == 2400
+    assert result["abstained"] is False
 
 
 async def test_a_token_without_read_is_refused_and_audited(
