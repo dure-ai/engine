@@ -44,18 +44,10 @@ jobs:
       - run: uv sync --locked
       - run: uv run pytest -n auto
 
-  # Audits the workflows and dependabot.yml, and fails on any finding.
+  # The audit is a workflow of its own so that it can also run on a schedule; it is called here so that a pull
+  # request is gated on it through "CI passed".
   zizmor:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
-        with:
-          # Without this the action uploads the findings to code scanning and passes; off, it fails on them.
-          advanced-security: false
-          annotations: true
+    uses: $/.github/workflows/zizmor.yml
 
   # One stable check name for the branch rules, so the matrix can change without touching them. always() makes
   # it run, and fail, when a needed job failed or was cancelled; a matrix job succeeds only if every leg did.
