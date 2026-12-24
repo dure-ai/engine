@@ -704,6 +704,26 @@ async def test_a_lone_surrogate_in_the_answer_is_an_invalid_response():
     assert e.value.reason == "invalid_response"
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"claims": [{"claim_text": "no deploy \\u0000", "quote_text": "q", "conditions": []}], "unclaimed_sentences": []}',
+        '{"claims": [{"claim_text": "c", "quote_text": "q", "conditions": [{"key": "k\\u0000", "value": "v", "quote_text": "q"}]}], "unclaimed_sentences": []}',
+        '{"claims": [{"claim_text": "c", "quote_text": "q", "conditions": [{"key": "k", "value": "v\\u0000", "quote_text": "q"}]}], "unclaimed_sentences": []}',
+        '{"claims": [], "unclaimed_sentences": ["Lunch\\u0000."]}',
+        '{"claims": [], "unclaimed_sentences": [], "note\\u0000": 1}',
+    ],
+    ids=["claim", "condition-key", "condition-value", "unclaimed-sentence", "a-name"],
+)
+async def test_a_nul_in_the_answer_is_an_invalid_response(raw: str):
+    """A database text holds no NUL. A candidate stored with one would fail its record's transaction, and again
+    for every request that judges the record after it, since the model answers the same."""
+    llm, _ = client(Script(ok(None, raw_content=raw)))
+    with pytest.raises(LlmUnavailableError) as e:
+        await llm.extract_claims("text", previous_text=None, scope=SCOPE)
+    assert (e.value.reason, "content has a NUL character" in str(e.value)) == ("invalid_response", True)
+
+
 def with_failing_ledger(response: HttpResponse | Exception) -> tuple[SolarLlm, Rig]:
     async def failing_ledger(row: LedgerRow) -> None:
         # A database error can repeat the failing row, prompt_hmac included.
