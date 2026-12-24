@@ -209,10 +209,17 @@ class PoolSettings:
     transaction_timeout_s: float = 60.0
 
     def __post_init__(self) -> None:
-        server_timeouts = (
-            ("lock_timeout_s", self.lock_timeout_s),
-            ("statement_timeout_s", self.statement_timeout_s),
-            ("idle_in_transaction_timeout_s", self.idle_in_transaction_timeout_s),
+        server_timeout_problems = {
+            name: _finite_problem(name, value, ">=", SERVER_TIMEOUT_MIN_S, maximum=SERVER_TIMEOUT_MAX_S)
+            for name, value in (
+                ("lock_timeout_s", self.lock_timeout_s),
+                ("statement_timeout_s", self.statement_timeout_s),
+                ("idle_in_transaction_timeout_s", self.idle_in_transaction_timeout_s),
+            )
+        }
+        # The two are compared only when each is a number within its own limits; otherwise its own problem says enough.
+        lock_wait_is_comparable = (
+            server_timeout_problems["lock_timeout_s"] is None and server_timeout_problems["statement_timeout_s"] is None
         )
         _refuse(
             "pool settings",
@@ -221,12 +228,9 @@ class PoolSettings:
                 _unless(0 <= self.min_size <= self.max_size, "min_size must be between 0 and max_size"),
                 _finite_problem("checkout_timeout_s", self.checkout_timeout_s, ">", 0),
                 _finite_problem("transaction_timeout_s", self.transaction_timeout_s, ">", 0),
-                *(
-                    _finite_problem(name, value, ">=", SERVER_TIMEOUT_MIN_S, maximum=SERVER_TIMEOUT_MAX_S)
-                    for name, value in server_timeouts
-                ),
+                *server_timeout_problems.values(),
                 _unless(
-                    self.statement_timeout_s > self.lock_timeout_s,
+                    not lock_wait_is_comparable or self.statement_timeout_s > self.lock_timeout_s,
                     "statement_timeout_s must be above lock_timeout_s, so a lock wait ends as a lock timeout",
                 ),
             ],
@@ -449,7 +453,10 @@ class UpstageEndpoint:
                 "base_url has a character that is not printable, such as a control or zero-width character, "
                 f"got {base_url!r}"
             )
-        parts = urllib.parse.urlsplit(base_url)
+        try:
+            parts = urllib.parse.urlsplit(base_url)
+        except ValueError:  # brackets that hold no IPv6 address, such as https://[::1
+            return f"base_url cannot be read as a URL, got {base_url!r}"
         try:
             _ = parts.port  # a bad port raises here, not at the first call
         except ValueError:

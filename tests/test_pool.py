@@ -7,6 +7,7 @@ import time
 import traceback
 from collections.abc import Callable
 from dataclasses import replace
+from typing import cast
 
 import anyio
 import psycopg
@@ -93,6 +94,31 @@ def test_pool_settings_defaults() -> None:
 def test_pool_settings_reject_a_bad_value(field: str, overrides: dict[str, float]) -> None:
     with pytest.raises(ValueError, match=field):
         _ = replace(PoolSettings(), **overrides)
+
+
+# PoolSettings called the way untyped input reaches it, so a test can pass a value of the wrong type.
+untyped_pool_settings = cast(Callable[..., PoolSettings], PoolSettings)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "shown"),
+    [
+        ("lock_timeout_s", "5", "'5'"),
+        ("statement_timeout_s", None, "None"),
+        ("lock_timeout_s", math.nan, "nan"),
+        ("statement_timeout_s", math.nan, "nan"),
+    ],
+    ids=["str-lock", "none-statement", "nan-lock", "nan-statement"],
+)
+def test_a_server_timeout_that_is_not_a_number_is_named_alone_without_being_compared(
+    field: str, value: object, shown: str
+) -> None:
+    with pytest.raises(ValueError) as caught:
+        _ = untyped_pool_settings(**{field: value})
+
+    assert str(caught.value) == (
+        f"invalid pool settings: {field} must be a finite number >= 0.001 and <= 2147483.647, got {shown}"
+    )
 
 
 def test_pool_settings_name_every_problem_in_one_error() -> None:

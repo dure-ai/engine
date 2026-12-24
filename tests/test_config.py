@@ -707,6 +707,16 @@ def test_an_endpoint_refuses_a_base_url_with_a_character_that_is_not_printable(b
         UpstageEndpoint("test-key", base_url=base_url)
 
 
+@pytest.mark.parametrize("base_url", ["https://[::1", "https://[zz]/v1"], ids=["unclosed-bracket", "not-an-address"])
+def test_an_endpoint_names_a_url_that_cannot_be_read_together_with_a_bad_key(base_url: str) -> None:
+    with pytest.raises(ValueError) as caught:
+        UpstageEndpoint("", base_url=base_url)
+    assert str(caught.value) == (
+        "invalid Upstage endpoint: the API key is empty: check UPSTAGE_API_KEY; "
+        f"base_url cannot be read as a URL, got {base_url!r}"
+    )
+
+
 @pytest.mark.parametrize(
     ("base_url", "problem"),
     [
