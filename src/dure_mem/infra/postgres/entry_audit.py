@@ -20,9 +20,10 @@ def pg_entry_audit(store: PgStore, settings: PoolSettings) -> AuditPort:
     """An AuditPort that writes each row through store, shielded with a bound derived from the pool's settings
     (session.write_bound_s, one statement): the refusal has happened, so a request cancelled while its row is written
     still leaves the row. A row that cannot be written is logged with the refusal it records, and its StoreError
-    leaves to the entry, which keeps the call refused. A cancel that leaves the write means the write ran out of its
-    bound in a request already cancelled (session.finish_shielded): the row is logged as lost the same way, and the
-    cancel goes on."""
+    leaves to the entry, which keeps the call refused. A cancel that leaves the write (for example the write ran out
+    of its bound in a request already cancelled, session.finish_shielded) is logged as lost the same way, and the
+    cancel goes on. That line says the row may be there: a COMMIT under way when the bound ran out may have gone
+    through."""
     bound_s = write_bound_s(settings, statements=1)
 
     async def record(caller: CallerPrincipal, tool: str, refusal: EntryRefusal) -> None:
@@ -32,14 +33,14 @@ def pg_entry_audit(store: PgStore, settings: PoolSettings) -> AuditPort:
             _log_lost(caller, tool, refusal, f"{type(e).__name__}, sqlstate {e.sqlstate}")
             raise
         except anyio.get_cancelled_exc_class():
-            _log_lost(caller, tool, refusal, "cancelled before the write was confirmed")
+            _log_lost(caller, tool, refusal, "cancelled before the write was confirmed; the row may be there")
             raise
 
     return record
 
 
 def _log_lost(caller: CallerPrincipal, tool: str, refusal: EntryRefusal, why: str) -> None:
-    """The one line a refusal leaves when its audit row does not: who was refused what, and why the row is lost."""
+    """Log the refusal whose audit row was not written: who was refused what, and why the row is lost."""
     logger.error(
         "entry audit row lost: tool=%s org=%s principal=%s result=%s (%s)",
         tool,

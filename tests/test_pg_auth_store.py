@@ -13,7 +13,6 @@ import pytest
 
 from dure_mem.adapters.mcp.auth import TokenVerifier
 from dure_mem.config import PoolSettings
-from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import IssuedToken
 from dure_mem.errors import LockTimeoutError, StoreUnavailableError
@@ -25,6 +24,8 @@ from dure_mem.ports.audit import SCOPE_REFUSAL, AuditPort
 from dure_mem.ports.tokens import TokenLookup, TokenMatch, TokenRecord
 from tests.db import DbUnderTest
 from tests.store_db import (
+    BOB,
+    BOB_ROW_LOST,
     ONE_CONNECTION,
     TEST_SETTINGS,
     app_backends_waiting_on_a_lock,
@@ -39,7 +40,6 @@ from tests.store_db import (
 
 CREATED = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 REVOKED = datetime(2026, 12, 2, 9, 0, tzinfo=UTC)
-BOB = CallerPrincipal("acme", "bob", "core", "member", "human", frozenset({"memory:read"}))
 # Long enough that a write waiting on a table lock waits until the test releases it.
 PATIENT = replace(TEST_SETTINGS, lock_timeout_s=3.0)
 
@@ -267,12 +267,14 @@ async def test_a_cancelled_lookup_gives_its_connection_back_to_the_pool(db: DbUn
     assert match is not None
 
 
+# The entry audit. Its tests on a stalled pool, which need no database, are in test_finish_shielded.py.
+
+
 @pytest.mark.anyio
 async def test_a_refused_call_leaves_one_committed_audit_row(db: DbUnderTest) -> None:
-    bob = CallerPrincipal("acme", "bob", "core", "member", "human", frozenset({"memory:read"}))
     async with open_store(db.app_url) as (store, _):
         audit: AuditPort = pg_entry_audit(store, TEST_SETTINGS)
-        await audit(bob, "memory_policy", SCOPE_REFUSAL)
+        await audit(BOB, "memory_policy", SCOPE_REFUSAL)
     assert audit_rows(db) == BOB_REFUSED
 
 
@@ -355,10 +357,7 @@ async def test_a_lost_audit_row_is_logged_with_the_refusal_it_records(
         with table_locked(db, "decision_audit_log"), pytest.raises(LockTimeoutError):
             await pg_entry_audit(store, EQUAL_TIMEOUTS)(BOB, "memory_policy", SCOPE_REFUSAL)
     [record] = caplog.records
-    assert record.getMessage() == (
-        "entry audit row lost: tool=memory_policy org=acme principal=bob result=rejected_scope"
-        " (LockTimeoutError, sqlstate 55P03)"
-    )
+    assert record.getMessage() == f"{BOB_ROW_LOST} (LockTimeoutError, sqlstate 55P03)"
 
 
 @pytest.mark.anyio

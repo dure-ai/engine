@@ -11,7 +11,6 @@ import pytest
 from psycopg_pool import AsyncConnectionPool
 
 from dure_mem.config import PoolSettings
-from dure_mem.domain.models import CallerPrincipal
 from dure_mem.errors import StoreUnavailableError
 from dure_mem.infra.postgres import entry_audit
 from dure_mem.infra.postgres.connection_type import AsyncConnection
@@ -19,7 +18,7 @@ from dure_mem.infra.postgres.entry_audit import pg_entry_audit
 from dure_mem.infra.postgres.session import SETTLE_S, finish_shielded, write_bound_s
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.audit import SCOPE_REFUSAL, AuditPort
-from tests.store_db import short_write_bound
+from tests.store_db import BOB, BOB_ROW_LOST, short_write_bound
 
 pytestmark = pytest.mark.anyio
 
@@ -88,7 +87,7 @@ def test_the_bound_with_the_default_settings_outlasts_every_wait_inside_it() -> 
     assert write_bound_s(defaults, statements=2) == 5.0 + 2 * 30.0 + 5.0
 
 
-# The entry audit row cut at its bound
+# The entry audit row cut at its bound. The entry audit tests that need a database are in test_pg_auth_store.py.
 
 
 class StalledPool(AsyncConnectionPool[AsyncConnection]):
@@ -108,9 +107,6 @@ def _never_committed() -> None:
     raise AssertionError("a write on a stalled pool cannot commit")
 
 
-BOB = CallerPrincipal("acme", "bob", "core", "member", "human", frozenset({"memory:read"}))
-# How the line for BOB's refused memory_policy call starts, whatever lost the row.
-BOB_ROW_LOST = "entry audit row lost: tool=memory_policy org=acme principal=bob result=rejected_scope"
 
 
 @pytest.fixture
@@ -152,4 +148,4 @@ async def test_an_audit_row_cut_at_its_bound_in_a_cancelled_request_is_logged_as
 
     assert scope.cancelled_caught
     assert reached == []
-    assert _entry_audit_errors(caplog) == [f"{BOB_ROW_LOST} (cancelled before the write was confirmed)"]
+    assert _entry_audit_errors(caplog) == [f"{BOB_ROW_LOST} (cancelled before the write was confirmed; the row may be there)"]
