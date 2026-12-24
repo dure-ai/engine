@@ -4,6 +4,8 @@ as the refused caller, so the row stays although the call itself changes nothing
 import logging
 from functools import partial
 
+import anyio
+
 from dure_mem.config import PoolSettings
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.errors import StoreError
@@ -18,25 +20,34 @@ def pg_entry_audit(store: PgStore, settings: PoolSettings) -> AuditPort:
     """An AuditPort that writes each row through store, shielded with a bound derived from the pool's settings
     (session.write_bound_s, one statement): the refusal has happened, so a request cancelled while its row is written
     still leaves the row. A row that cannot be written is logged with the refusal it records, and its StoreError
-    leaves to the entry, which keeps the call refused."""
+    leaves to the entry, which keeps the call refused. A cancel that leaves the write means the write ran out of its
+    bound in a request already cancelled (session.finish_shielded): the row is logged as lost the same way, and the
+    cancel goes on."""
     bound_s = write_bound_s(settings, statements=1)
 
     async def record(caller: CallerPrincipal, tool: str, refusal: EntryRefusal) -> None:
         try:
             await finish_shielded(partial(_add_row, store, caller, tool, refusal), bound_s=bound_s, what="the entry audit row")
         except StoreError as e:
-            logger.error(
-                "entry audit row lost: tool=%s org=%s principal=%s result=%s (%s, sqlstate %s)",
-                tool,
-                caller.org_id,
-                caller.principal_id,
-                refusal.result,
-                type(e).__name__,
-                e.sqlstate,
-            )
+            _log_lost(caller, tool, refusal, f"{type(e).__name__}, sqlstate {e.sqlstate}")
+            raise
+        except anyio.get_cancelled_exc_class():
+            _log_lost(caller, tool, refusal, "cancelled before the write was confirmed")
             raise
 
     return record
+
+
+def _log_lost(caller: CallerPrincipal, tool: str, refusal: EntryRefusal, why: str) -> None:
+    """The one line a refusal leaves when its audit row does not: who was refused what, and why the row is lost."""
+    logger.error(
+        "entry audit row lost: tool=%s org=%s principal=%s result=%s (%s)",
+        tool,
+        caller.org_id,
+        caller.principal_id,
+        refusal.result,
+        why,
+    )
 
 
 async def _add_row(store: PgStore, caller: CallerPrincipal, tool: str, refusal: EntryRefusal) -> None:
