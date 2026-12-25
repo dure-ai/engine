@@ -326,8 +326,8 @@ class IngestService:
         """Store text once in caller's own scope of scope_type and run it up to judging.
 
         Raises DureError: INVALID_ARGUMENT for an unknown scope type or a text that is blank or longer than
-        MAX_TEXT_CHARS in NFC, INSUFFICIENT_SCOPE or PERMISSION_DENIED (both audited) for a scope the caller may not write, and
-        SUPPRESSED_CONTENT for a text that was deleted from this scope. A refused call stores nothing.
+        MAX_TEXT_CHARS in NFC, INSUFFICIENT_SCOPE or PERMISSION_DENIED (both audited) for a scope the caller may not
+        write, and SUPPRESSED_CONTENT for a text that was deleted from this scope. A refused call stores nothing.
         NOT_ENOUGH_TIME when the request has too little time left for the extraction call: the text is stored, its
         record stays collected with its lease ended, and the same call may be sent again.
         """
