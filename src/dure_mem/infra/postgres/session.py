@@ -114,8 +114,9 @@ def driver_errors_translated(conn: AsyncConnection | Connection | None, *, writi
 
     The driver error leaves the chain altogether. `from None` would keep it as __context__, where a handler that walks
     the chain itself, such as an error reporter, still finds it, and the row its text can quote. What the log needs of
-    it is on the store error (DriverDiag), and the traceback still has the engine's own frames. Those frames hold the
-    statement's parameters as locals, so a reporter that records frame locals would see the row."""
+    it is on the store error (DriverDiag), and the traceback still has the engine's frames that called into the block.
+    A reporter that records frame locals would still see the row: those frames hold the statement's parameters, and the
+    frame of contextlib that runs this function holds the driver error itself."""
     try:
         yield
     except psycopg.Error as e:
@@ -282,7 +283,7 @@ class Session:
     async def commit(self, committed: Callable[[], None]) -> None:
         """Commit and end the session, and call committed once the COMMIT has succeeded. When a failure was seen,
         raise CommitRefusedError instead, so a partial write is never committed; pooled rolls the connection back when
-        the block ends.
+        the block ends. A driver error of the COMMIT leaves as a StoreError.
 
         A COMMIT nobody cancels is not bounded here; the server's statement_timeout bounds it. When a cancel arrives
         during COMMIT, the commit gets SETTLE_S more to finish, so its outcome is known: committed is still called if it
@@ -315,11 +316,10 @@ class Session:
                     await finished.wait()
                 await self._after_a_cancel(conn, settling.cancelled_caught, failures, committed)
                 raise
-        match failures:
-            case [e, *_]:
-                raise e  # a driver error leaves pooled, whose block this commit runs in, as a StoreError
-            case _:
-                committed()
+        if failures:
+            with driver_errors_translated(conn, writing=self._mode == "write"):
+                raise failures[0]
+        committed()
 
     @staticmethod
     async def _after_a_cancel(

@@ -20,7 +20,7 @@ value came from the caller.
 """
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from types import MappingProxyType
 from typing import Literal, assert_never, override
 
@@ -118,8 +118,9 @@ class DriverDiag:
     the constraint, table and column the server named, each None when it named none. Codes and schema names only: the
     driver's own text can quote the values of a row, recorded text and its HMAC included, so none of it is kept."""
 
-    error: str
+    error_class: str
     sqlstate: str | None = None
+    _: KW_ONLY
     constraint: str | None = None
     table: str | None = None
     column: str | None = None
@@ -132,14 +133,14 @@ class DriverDiag:
             "table": self.table,
             "column": self.column,
         }
-        return ", ".join([self.error, *(f"{what} {name}" for what, name in named.items() if name is not None)])
+        return ", ".join([self.error_class, *(f"{what} {name}" for what, name in named.items() if name is not None)])
 
 
 class StoreError(Exception):
     """A storage-layer failure. retryable tells the caller whether running the same request again may
     succeed. driver says what the database driver reported, when the failure came from it. The message is the engine's
-    own, followed by driver, and the driver's exception is never in the chain (session.driver_errors_translated), so a
-    logged traceback names what failed without quoting a row."""
+    own, followed by driver. The store builds it with no driver exception in its chain
+    (session.driver_errors_translated), so a logged traceback names what failed without quoting a row."""
 
     retryable: bool = False
 
