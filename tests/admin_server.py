@@ -6,18 +6,17 @@ are checked once, and where a connection went is checked on each connection the 
 connections made with one URL can reach different servers. DURE_TEST_DB_ALLOW_REMOTE=1 turns both checks off, for
 a throwaway server reached by another address, such as a service container."""
 
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import partial
-from typing import Self
+from typing import NoReturn, Self
 
 import pytest
 from psycopg import conninfo
 
 from dure_mem.infra.postgres.connection import connect
 from dure_mem.infra.postgres.connection_type import Connection
-from tests.local_server import NotLocalServerError, Peer, require_local_hosts, require_local_peer
+from tests.local_server import NotLocalServerError, require_local_connection, require_local_hosts
 
 URL_VARIABLE = "DURE_TEST_DB_URL"
 ALLOW_REMOTE_VARIABLE = "DURE_TEST_DB_ALLOW_REMOTE"
@@ -30,24 +29,33 @@ CONNECT_TIMEOUT_S = 10
 @dataclass(frozen=True)
 class AdminServer:
     """The server the database tests run on, reached as the migration role, with the decision whether it has to
-    be on this machine. The two are kept together so that the setup opens no connection without that decision."""
+    be on this machine. The two are kept together so that the setup opens no connection without that decision:
+    get connections from connection(), and do not connect to url directly. url is there to derive the URLs of
+    the per-test databases from.
+
+    Raises NotLocalServerError when made to be local with a URL that names a host that is not."""
 
     url: str = field(repr=False)
     must_be_local: bool
+
+    def __post_init__(self) -> None:
+        if self.must_be_local:
+            require_local_hosts(self.url)
 
     @classmethod
     def from_environ(cls, environ: Mapping[str, str]) -> Self:
         """Unset or empty skips the calling test, or fails it in CI. A URL that may reach a server that is not on
         this machine fails it, unless the opt-in is set. No connection is opened."""
-        url = environ.get(URL_VARIABLE)
-        if not url:
+        url = environ.get(URL_VARIABLE) or None
+        if url is None:
             if environ.get("CI"):
                 pytest.fail(f"{URL_VARIABLE} is not set")
             pytest.skip(f"{URL_VARIABLE} is not set")
-        if environ.get(ALLOW_REMOTE_VARIABLE) == ALLOW_REMOTE:
-            return cls(url, must_be_local=False)
-        _fail_if_refused(partial(require_local_hosts, url))
-        return cls(url, must_be_local=True)
+        try:
+            return cls(url, must_be_local=environ.get(ALLOW_REMOTE_VARIABLE) != ALLOW_REMOTE)
+        except NotLocalServerError as e:
+            refusal = str(e)
+        return _fail(refusal)
 
     @contextmanager
     def connection(self, dbname: str | None = None) -> Generator[Connection]:
@@ -57,20 +65,23 @@ class AdminServer:
         url = self.url if dbname is None else conninfo.make_conninfo(self.url, dbname=dbname)
         with connect(conninfo.make_conninfo(url, connect_timeout=CONNECT_TIMEOUT_S), autocommit=True) as conn:
             if self.must_be_local:
-                peer = Peer(host=conn.info.host, hostaddr=conn.info.hostaddr)
-                _fail_if_refused(partial(require_local_peer, peer))
+                self._fail_unless_local(conn)
             yield conn
 
+    @staticmethod
+    def _fail_unless_local(conn: Connection) -> None:
+        try:
+            require_local_connection(conn.info.host, conn.info.hostaddr)
+        except NotLocalServerError as e:
+            refusal = str(e)
+        else:
+            return
+        _fail(refusal)
 
-def _fail_if_refused(check: Callable[[], None]) -> None:
-    # The refusal is kept as text and pytest.fail is called outside the except block, so the report is the one
-    # message and not a chain of two.
-    try:
-        check()
-    except NotLocalServerError as e:
-        refusal = str(e)
-    else:
-        return
+
+def _fail(refusal: str) -> NoReturn:
+    # Called outside the except block that caught the refusal, so the report is the one message and not a chain
+    # of two.
     pytest.fail(
         f"{URL_VARIABLE} {refusal}. The tests set the dure_app password for the whole server to a constant of this"
         f" repository, so they run only against a local one. Set {ALLOW_REMOTE_VARIABLE}={ALLOW_REMOTE} if the server"

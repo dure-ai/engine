@@ -5,20 +5,29 @@ from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Self
 
-from tests.local_server import Peer
+from psycopg import sql
+
+
+@dataclass(frozen=True)
+class Peer:
+    """What a connection reports of the server it reached, as psycopg's conn.info does."""
+
+    host: str
+    hostaddr: str
+
 
 LOCAL = Peer(host="localhost", hostaddr="127.0.0.1")
 
 
 @dataclass
 class RecordingConnection:
-    """A connection that reports one peer and keeps the statements run on it."""
+    """A connection that reports one peer and keeps the text of the statements run on it."""
 
     info: Peer
-    statements: list[object] = field(default_factory=list[object])
+    statements: list[str] = field(default_factory=list[str])
 
-    def execute(self, statement: object, params: object = None) -> None:
-        self.statements.append(statement)
+    def execute(self, statement: str | sql.Composable, params: object = None) -> None:
+        self.statements.append(statement if isinstance(statement, str) else statement.as_string())
 
     def __enter__(self) -> Self:
         return self
@@ -29,10 +38,10 @@ class RecordingConnection:
 
 @dataclass
 class Connections:
-    """Fills the place of the connect function. Each connection reports the next peer of `peers`, and the last
-    one from then on."""
+    """Fills the place of the connect function. Each connection reports the next of `peers`, and the last one
+    from then on."""
 
-    peers: list[Peer] = field(default_factory=lambda: [LOCAL])
+    peers: tuple[Peer, ...] = (LOCAL,)
     opened: list[RecordingConnection] = field(default_factory=list[RecordingConnection])
     urls: list[str] = field(default_factory=list[str])
 
@@ -44,5 +53,5 @@ class Connections:
         return connection
 
     @property
-    def statements(self) -> list[object]:
+    def statements(self) -> list[str]:
         return [statement for connection in self.opened for statement in connection.statements]

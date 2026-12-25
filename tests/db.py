@@ -9,7 +9,7 @@ import psycopg
 from psycopg import conninfo, sql
 
 from dure_mem.infra.postgres.migrate import apply_migrations
-from tests.db_url import AdminServer
+from tests.admin_server import AdminServer
 
 SQL_DIR = Path(__file__).resolve().parents[1] / "sql"
 
@@ -52,7 +52,9 @@ def with_db(url: str, dbname: str, **override: str) -> str:
 @contextmanager
 def temporary_database(server: AdminServer, name: str, template: str | None = None) -> Generator[str]:
     """Create the database and drop it on the way out, also when the body raised. Both statements run on
-    connections the server has checked, so nothing is created on a server it does not allow."""
+    connections the server has checked, so nothing is created or dropped on a server it does not allow. A drop
+    refused that way leaves the database where it was created, and its failure is the one reported, also when
+    the body had raised."""
     create = sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name))
     if template is not None:
         create = sql.SQL("{} TEMPLATE {}").format(create, sql.Identifier(template))

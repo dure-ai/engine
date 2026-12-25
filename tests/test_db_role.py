@@ -20,8 +20,8 @@ from dure_mem.infra.postgres.connection import connect_bounded
 from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.migrate import apply_migrations
 from dure_mem.infra.postgres.role_check import verify_db_role
+from tests.admin_server import AdminServer
 from tests.db import SQL_DIR, DbUnderTest, api_token_insert, principal_insert, temporary_database
-from tests.db_url import AdminServer
 
 # The ledgers dure_app may insert into but never change or remove rows from.
 APPEND_ONLY_TABLES = ("releases", "decision_records", "decision_audit_log", "deletion_receipts")

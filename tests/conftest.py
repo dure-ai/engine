@@ -10,10 +10,11 @@ in compose.yaml and CI). Without it the database tests are skipped, except in CI
 
 The server has to be on this machine, because building the template sets the password of dure_app, a
 cluster-wide role, to APP_PASSWORD. The URL names every host by a loopback address, `localhost` or a socket
-directory and names no service, and each connection the fixtures open with it (to create and drop databases, and
-to build the template) is checked to have reached a loopback address or a socket before anything runs on it.
-Otherwise the database tests fail. A test's own connections are not checked: they name a database that exists
-only where a checked connection created it.
+directory and names no service. Each connection that creates or drops a database or builds the template is
+checked to have reached a loopback address or a socket before anything runs on it. Otherwise the database tests
+fail. A connection made with a DbUnderTest URL is not checked, whether a test opens it or a fixture built on
+fresh_db does (seeded, store, recall_seed): it names a database that exists only where a checked connection
+created it.
 
 DURE_TEST_DB_ALLOW_REMOTE=1 turns the checks off for a throwaway server reached by another address; that server
 then gets APP_PASSWORD, which anyone can read here, as its dure_app password. A tunnel or a forwarded port on a
@@ -29,10 +30,10 @@ from functools import partial
 import pytest
 
 from dure_mem.infra.postgres.uow import PgStore
+from tests.admin_server import AdminServer
 from tests.async_barrier import Barrier
 from tests.auth_world import World
 from tests.db import DbUnderTest, build_template, temporary_database, with_db
-from tests.db_url import AdminServer
 from tests.recall_db import RecallSeed, open_seed
 from tests.store_db import Seeded, open_store, seed
 

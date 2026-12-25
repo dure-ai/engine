@@ -9,7 +9,6 @@ port on a loopback address."""
 
 import ipaddress
 from collections.abc import Mapping
-from dataclasses import dataclass
 
 from psycopg import conninfo
 
@@ -24,25 +23,16 @@ class NotLocalServerError(Exception):
     it in the text."""
 
 
-@dataclass(frozen=True)
-class Peer:
-    """What a connection reports about the server it reached. The two are kept together because the address
-    alone cannot tell a socket from a connection that reported nothing."""
-
-    host: str
-    hostaddr: str
-
-    @property
-    def is_local(self) -> bool:
-        """A loopback address, or a socket, which has no address. The host name is not counted for a TCP
-        connection: a local name may have been sent elsewhere."""
-        return _is_loopback(self.hostaddr) if self.hostaddr else _is_socket_directory(self.host)
+def reached_local_server(host: str, hostaddr: str) -> bool:
+    """For the host and the address a connection reports: a loopback address, or a socket, which has no address.
+    The host name is not counted for a TCP connection: a local name may have been sent elsewhere."""
+    return _is_loopback(hostaddr) if hostaddr else _is_socket_directory(host)
 
 
-def require_local_peer(peer: Peer) -> None:
-    """Raises NotLocalServerError for a connection that did not reach this machine. That server has been given
-    the password by then, so check before running anything, and check the URL first."""
-    if not peer.is_local:
+def require_local_connection(host: str, hostaddr: str) -> None:
+    """Raises NotLocalServerError for a connection that reports a host and an address not on this machine. That
+    server has been given the password by then, so check before running anything, and check the URL first."""
+    if not reached_local_server(host, hostaddr):
         raise NotLocalServerError(
             "reached a server that is not on a loopback address or a socket; PGHOSTADDR or a service file may have"
             " chosen it"

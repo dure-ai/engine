@@ -3,7 +3,7 @@ a database: the test gives the peer a connection would report."""
 
 import pytest
 
-from tests.local_server import NotLocalServerError, Peer, require_local_hosts, require_local_peer
+from tests.local_server import NotLocalServerError, reached_local_server, require_local_connection, require_local_hosts
 
 SECRET = "s3cr3t-migrator-password"
 
@@ -117,28 +117,24 @@ def test_a_url_with_an_empty_hostaddr_is_refused(url: str) -> None:
         require_local_hosts(url)
 
 
-def test_a_peer_at_a_loopback_address_is_accepted() -> None:
-    require_local_peer(Peer(host="localhost", hostaddr="127.0.0.1"))
-
-
-def test_a_peer_at_another_address_is_refused_without_naming_it() -> None:
+def test_a_connection_at_another_address_is_refused_without_naming_it() -> None:
     with pytest.raises(NotLocalServerError, match="reached a server that is not on a loopback address") as caught:
-        require_local_peer(Peer(host="localhost", hostaddr="192.0.2.10"))
+        require_local_connection("localhost", "192.0.2.10")
     assert "192.0.2.10" not in str(caught.value)
 
 
 @pytest.mark.parametrize(
-    ("peer", "local"),
+    ("host", "hostaddr", "local"),
     [
-        (Peer(host="localhost", hostaddr="127.0.0.1"), True),
-        (Peer(host="localhost", hostaddr="::1"), True),
-        (Peer(host="db.invalid", hostaddr="127.0.0.1"), True),
-        (Peer(host="/var/run/postgresql", hostaddr=""), True),
-        (Peer(host="localhost", hostaddr="192.0.2.10"), False),
-        (Peer(host="127.0.0.1", hostaddr="192.0.2.10"), False),
-        (Peer(host="/var/run/postgresql", hostaddr="192.0.2.10"), False),
-        (Peer(host="localhost", hostaddr=""), False),
-        (Peer(host="", hostaddr=""), False),
+        ("localhost", "127.0.0.1", True),
+        ("localhost", "::1", True),
+        ("db.invalid", "127.0.0.1", True),
+        ("/var/run/postgresql", "", True),
+        ("localhost", "192.0.2.10", False),
+        ("127.0.0.1", "192.0.2.10", False),
+        ("/var/run/postgresql", "192.0.2.10", False),
+        ("localhost", "", False),
+        ("", "", False),
     ],
     ids=[
         "ipv4-loopback",
@@ -152,5 +148,5 @@ def test_a_peer_at_another_address_is_refused_without_naming_it() -> None:
         "nothing-reported",
     ],
 )
-def test_a_peer_is_local_at_a_loopback_address_or_on_a_socket(peer: Peer, local: bool) -> None:
-    assert peer.is_local is local
+def test_a_connection_is_local_at_a_loopback_address_or_on_a_socket(host: str, hostaddr: str, local: bool) -> None:
+    assert reached_local_server(host, hostaddr) is local
