@@ -28,8 +28,8 @@ Both tools are registered only in the bench app, with the entry rule `memory:rea
 - `bench_call`, a stand-in for `memory_record`:
   1. 3 reads in one `read_tx`: the release pointer, `list_visible` (20 rows) and one `get` by a random revision id,
      over 10,000 seeded knowledge rows;
-  2. one `extract_claims` call through the real `SolarLlm` on `PaidCalls`: the call slots, the budget (with a cap no
-     run reaches), the httpx2 transport and the 429 retries, over a real socket to the stub;
+  2. one `extract_claims` call through the real `SolarLlm` on `PaidCalls`: the call slots, the budget (on Postgres,
+     with a cap no run reaches), the httpx2 transport and the 429 retries, over a real socket to the stub;
   3. the call's ledger row, written by the engine's `pg_ledger_sink`.
 - `bench_read`, a stand-in for a search: the same 3 reads and nothing else, so no slot to wait for.
 
@@ -44,10 +44,10 @@ a client should.
 
 The engine's own, unchanged: `create_app` (the request cap, the time limit, the bearer check, the MCP route),
 `DureMCPServer` and its entry checks, `TokenVerifier` on `pg_token_lookup`, `pg_entry_audit`, `open_pool`, `PgStore`,
-and `SolarLlm` on `PaidCalls` with `HttpTransport`, `BudgetGuard` and `pg_ledger_sink`. The transport is built from
-the run's model settings (`HttpTransport.from_settings`), so it holds as many connections as the key slots, as a
-deployment's does. uvicorn runs with `dure-serve`'s options (the app object, one worker, no access log, no proxy
-headers).
+and `SolarLlm` on `PaidCalls` with `HttpTransport`, `BudgetGuard` on `PgBudgetStore` and `pg_ledger_sink`. The
+transport is built from the run's model settings (`HttpTransport.from_settings`), so it holds as many connections as
+the key slots, as a deployment's does. uvicorn runs with `dure-serve`'s options (the app object, one worker, no access
+log, no proxy headers).
 
 Instrumentation, in the server process only (`probes.py`, `loop_hooks.py`):
 

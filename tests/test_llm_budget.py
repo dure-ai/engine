@@ -1,0 +1,399 @@
+"""What the LLM cost cap counts, in the stores that keep it: the contract every BudgetStore keeps, and on Postgres that
+processes share one cap, that a restart keeps it, that an abandoned hold expires, and what a cancel or a database
+failure leaves behind.
+
+Two processes are two pools here: Postgres sees their sessions the same way, and nothing of one is in the other's
+objects.
+"""
+
+import logging
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from typing import LiteralString
+
+import anyio
+import psycopg
+import pytest
+from psycopg import sql
+
+from dure_mem.config import PoolSettings
+from dure_mem.errors import LlmUnavailableError, LockTimeoutError, StoreError, StoreUnavailableError
+from dure_mem.infra.postgres.llm_budget import PgBudgetStore
+from dure_mem.infra.postgres.migrate import apply_migrations
+from dure_mem.infra.postgres.pool import close_pool
+from dure_mem.infra.upstage.budget import BudgetGuard, MemoryBudgetStore
+from dure_mem.ports.budget import BudgetHold, BudgetStore, OverCap
+from tests.db import SQL_DIR, DbUnderTest, with_db
+from tests.store_db import (
+    TEST_SETTINGS,
+    app_backends_waiting_on_a_lock,
+    default_to_repeatable_read,
+    migrator_rows,
+    open_test_pool,
+    slow_inserts,
+    table_locked,
+    terminate_app_connections,
+    wait_for,
+)
+
+pytestmark = pytest.mark.anyio
+
+KEY = b"\x01" * 32
+OTHER_KEY = b"\x02" * 32
+# Long enough that a test's own release or cancel, not lock_timeout, ends a lock wait.
+PATIENT = replace(TEST_SETTINGS, max_size=6, lock_timeout_s=10.0)
+
+
+@asynccontextmanager
+async def process(db: DbUnderTest, settings: PoolSettings = PATIENT) -> AsyncGenerator[PgBudgetStore]:
+    """The budget store of one process: a pool of its own, closed at the end as when the process stops."""
+    pool = await open_test_pool(db.app_url, settings)
+    try:
+        yield PgBudgetStore(pool, settings)
+    finally:
+        await close_pool(pool)
+
+
+@pytest.fixture
+async def pg(fresh_db: DbUnderTest) -> AsyncIterator[PgBudgetStore]:
+    async with process(fresh_db) as store:
+        yield store
+
+
+@pytest.fixture(params=["memory", "postgres"])
+async def any_store(request: pytest.FixtureRequest) -> AsyncIterator[BudgetStore]:
+    if request.param == "memory":
+        yield MemoryBudgetStore()
+        return
+    db = request.getfixturevalue("fresh_db")
+    assert isinstance(db, DbUnderTest)
+    async with process(db) as store:
+        yield store
+
+
+def held(result: BudgetHold | OverCap) -> BudgetHold:
+    assert isinstance(result, BudgetHold)
+    return result
+
+
+def spent(db: DbUnderTest) -> dict[date, float]:
+    """The cost counted per UTC day, over all keys."""
+    rows = migrator_rows(db, "SELECT utc_day, sum(spent_usd)::float8 FROM llm_budget_spent GROUP BY utc_day")
+    return {day: usd for day, usd in rows if isinstance(day, date) and isinstance(usd, float)}
+
+
+def holds(db: DbUnderTest) -> list[float]:
+    """The estimates held, expired ones that nobody has removed included."""
+    return [
+        usd
+        for (usd,) in migrator_rows(db, "SELECT estimate_usd::float8 FROM llm_budget_holds")
+        if isinstance(usd, float)
+    ]
+
+
+def change(db: DbUnderTest, statement: LiteralString) -> None:
+    with psycopg.connect(db.migrator_url) as conn:
+        changed = conn.execute(statement).rowcount
+    assert changed == 1
+
+
+# The contract every store keeps
+
+
+async def test_a_hold_up_to_the_cap_is_counted(any_store: BudgetStore) -> None:
+    _ = held(await any_store.hold(KEY, 1.0, 1.0))
+    assert await any_store.hold(KEY, 0.01, 1.0) == OverCap(1.0)
+
+
+async def test_a_refused_hold_is_not_counted(any_store: BudgetStore) -> None:
+    assert await any_store.hold(KEY, 1.5, 1.0) == OverCap(0.0)
+    assert isinstance(await any_store.hold(KEY, 1.0, 1.0), BudgetHold)
+
+
+async def test_a_settled_hold_counts_at_its_cost(any_store: BudgetStore) -> None:
+    await any_store.settle(held(await any_store.hold(KEY, 1.0, 1.0)), 0.25)
+    assert await any_store.hold(KEY, 1.0, 1.0) == OverCap(0.25)
+    assert isinstance(await any_store.hold(KEY, 0.75, 1.0), BudgetHold)
+
+
+async def test_costs_add_up_with_the_holds_in_flight(any_store: BudgetStore) -> None:
+    for _ in range(2):
+        await any_store.settle(held(await any_store.hold(KEY, 0.5, 2.0)), 0.25)
+    _ = held(await any_store.hold(KEY, 0.5, 2.0))
+    assert await any_store.hold(KEY, 1.5, 2.0) == OverCap(1.0)
+
+
+async def test_a_hold_settled_at_nothing_leaves_nothing_counted(any_store: BudgetStore) -> None:
+    await any_store.settle(held(await any_store.hold(KEY, 1.0, 1.0)), 0.0)
+    assert await any_store.hold(KEY, 2.0, 1.0) == OverCap(0.0)
+
+
+async def test_a_cost_above_its_estimate_is_counted_whole(any_store: BudgetStore) -> None:
+    await any_store.settle(held(await any_store.hold(KEY, 0.5, 1.0)), 1.5)
+    assert await any_store.hold(KEY, 0.0, 1.0) == OverCap(1.5)
+
+
+async def test_no_cap_refuses_nothing_and_counts_all_the_same(any_store: BudgetStore) -> None:
+    await any_store.settle(held(await any_store.hold(KEY, 5.0, None)), 5.0)
+    assert await any_store.hold(KEY, 0.5, 1.0) == OverCap(5.0)
+
+
+async def test_each_key_has_a_cap_of_its_own(any_store: BudgetStore) -> None:
+    _ = held(await any_store.hold(KEY, 1.0, 1.0))
+    assert isinstance(await any_store.hold(OTHER_KEY, 1.0, 1.0), BudgetHold)
+
+
+async def test_the_day_is_the_utc_day(any_store: BudgetStore) -> None:
+    before = datetime.now(UTC).date()
+    hold = held(await any_store.hold(KEY, 1.0, 1.0))
+    assert hold.utc_day in {before, datetime.now(UTC).date()}  # midnight may pass meanwhile
+
+
+# The day
+
+
+async def test_in_memory_the_next_utc_day_starts_from_zero_and_a_late_cost_counts_on_its_own_day() -> None:
+    now = [datetime(2026, 12, 20, 23, 59, tzinfo=UTC)]
+    store = MemoryBudgetStore(clock=lambda: now[0])
+    late = held(await store.hold(KEY, 1.0, 1.0))
+    now[0] += timedelta(minutes=2)
+    assert isinstance(await store.hold(KEY, 0.5, 1.0), BudgetHold)
+    await store.settle(late, 1.0)
+    assert isinstance(await store.hold(KEY, 0.5, 1.0), BudgetHold)
+
+
+async def test_what_was_spent_on_another_day_does_not_count_today(pg: PgBudgetStore, fresh_db: DbUnderTest) -> None:
+    await pg.settle(held(await pg.hold(KEY, 1.0, 1.0)), 1.0)
+    assert await pg.hold(KEY, 1.0, 1.0) == OverCap(1.0)
+    change(fresh_db, "UPDATE llm_budget_spent SET utc_day = utc_day - 1")
+    assert isinstance(await pg.hold(KEY, 1.0, 1.0), BudgetHold)
+
+
+async def test_a_call_that_ends_after_midnight_counts_on_the_day_it_was_held(
+    pg: PgBudgetStore, fresh_db: DbUnderTest
+) -> None:
+    today = held(await pg.hold(KEY, 1.0, 1.0))
+    yesterday = replace(today, utc_day=today.utc_day - timedelta(days=1))
+    change(fresh_db, "UPDATE llm_budget_holds SET utc_day = utc_day - 1")
+
+    # Its estimate does not count against the new day, and neither does its cost.
+    after_midnight = held(await pg.hold(KEY, 1.0, 1.0))
+    await pg.settle(yesterday, 0.75)
+    await pg.settle(after_midnight, 0.5)
+
+    assert spent(fresh_db) == {yesterday.utc_day: 0.75, today.utc_day: 0.5}
+
+
+# Several processes, and a restart
+
+
+async def test_two_guards_on_one_database_never_pass_the_cap_together(fresh_db: DbUnderTest) -> None:
+    """Forty calls from two processes race for a cap with room for ten, and each costs its whole estimate."""
+    answers: list[str] = []
+
+    async def call(guard: BudgetGuard) -> None:
+        try:
+            async with guard.reserve(0.1) as reservation:
+                reservation.charge(0.1)
+            answers.append("sent")
+        except LlmUnavailableError as e:
+            answers.append(e.reason)
+
+    async with process(fresh_db) as one, process(fresh_db) as two:
+        guards = [BudgetGuard(1.0, api_key="test-key", store=store) for store in (one, two)]
+        async with anyio.create_task_group() as tg:
+            for i in range(40):
+                tg.start_soon(call, guards[i % 2])
+
+    assert answers.count("sent") == 10
+    assert answers.count("budget_exceeded") == 30
+    assert list(spent(fresh_db).values()) == [1.0]
+
+
+@pytest.mark.parametrize("isolation", ["read committed", "repeatable read"])
+async def test_two_processes_racing_for_the_last_of_the_cap_cannot_both_have_it(
+    fresh_db: DbUnderTest, isolation: str
+) -> None:
+    """The first hold is still being written when the second one asks. Also on a server whose default isolation would
+    show the second one the counts from before it waited."""
+    if isolation == "repeatable read":
+        default_to_repeatable_read(fresh_db)
+    slow_inserts(fresh_db, "llm_budget_holds", 0.3)
+    results: list[BudgetHold | OverCap] = []
+
+    async def take(store: PgBudgetStore) -> None:
+        results.append(await store.hold(KEY, 1.0, 1.0))
+
+    async with process(fresh_db) as one, process(fresh_db) as two, anyio.create_task_group() as tg:
+        tg.start_soon(take, one)
+        tg.start_soon(take, two)
+
+    assert [type(result) for result in results] == [BudgetHold, OverCap]
+    assert results[1] == OverCap(1.0)
+
+
+async def test_keys_do_not_wait_for_each_other(fresh_db: DbUnderTest) -> None:
+    """While one key's hold is being written, another key's goes through."""
+    slow_inserts(fresh_db, "llm_budget_holds", 0.5)
+    order: list[bytes] = []
+
+    async def take(store: PgBudgetStore, key: bytes, cap: float) -> None:
+        _ = await store.hold(key, 1.0, cap)
+        order.append(key)
+
+    async with process(fresh_db) as one, process(fresh_db) as two, anyio.create_task_group() as tg:
+        tg.start_soon(take, one, KEY, 1.0)
+        await anyio.sleep(0.1)
+        tg.start_soon(take, two, OTHER_KEY, 0.5)  # refused, so it inserts nothing and only a lock could slow it
+
+    assert order == [OTHER_KEY, KEY]
+
+
+async def test_a_restart_keeps_what_was_spent_and_what_is_held(fresh_db: DbUnderTest) -> None:
+    async with process(fresh_db) as before:
+        await before.settle(held(await before.hold(KEY, 0.5, 1.0)), 0.25)
+        _ = held(await before.hold(KEY, 0.5, 1.0))
+    async with process(fresh_db) as after:
+        assert await after.hold(KEY, 0.5, 1.0) == OverCap(0.75)
+
+
+async def test_running_the_migrations_again_keeps_the_counts(pg: PgBudgetStore, fresh_db: DbUnderTest) -> None:
+    await pg.settle(held(await pg.hold(KEY, 0.5, 1.0)), 0.25)
+    with psycopg.connect(fresh_db.migrator_url) as conn:
+        _ = apply_migrations(conn, SQL_DIR)
+    assert await pg.hold(KEY, 1.0, 1.0) == OverCap(0.25)
+
+
+# A hold nobody settles
+
+EXPIRE = "UPDATE llm_budget_holds SET expires_at = now() - interval '1 second'"
+
+
+async def test_a_hold_is_kept_for_fifteen_minutes(pg: PgBudgetStore, fresh_db: DbUnderTest) -> None:
+    _ = held(await pg.hold(KEY, 1.0, 1.0))
+    [(seconds,)] = migrator_rows(fresh_db, "SELECT extract(epoch FROM expires_at - now())::float8 FROM llm_budget_holds")
+    assert isinstance(seconds, float)
+    assert 15 * 60 - 30 < seconds <= 15 * 60
+
+
+async def test_a_hold_left_by_a_process_that_died_stops_counting_once_it_expires(fresh_db: DbUnderTest) -> None:
+    async with process(fresh_db) as died:
+        _ = held(await died.hold(KEY, 1.0, 1.0))
+    async with process(fresh_db) as next_one:
+        assert await next_one.hold(KEY, 1.0, 1.0) == OverCap(1.0)
+        change(fresh_db, EXPIRE)
+        assert isinstance(await next_one.hold(KEY, 1.0, 1.0), BudgetHold)
+
+
+async def test_the_next_call_of_a_key_removes_its_expired_holds(pg: PgBudgetStore, fresh_db: DbUnderTest) -> None:
+    _ = held(await pg.hold(KEY, 1.0, 1.0))
+    change(fresh_db, EXPIRE)
+    _ = held(await pg.hold(KEY, 0.5, 1.0))
+    assert holds(fresh_db) == [0.5]
+
+
+async def test_a_call_that_outlived_its_hold_still_counts_its_cost(pg: PgBudgetStore, fresh_db: DbUnderTest) -> None:
+    slow = held(await pg.hold(KEY, 1.0, 1.0))
+    change(fresh_db, EXPIRE)
+    await pg.settle(held(await pg.hold(KEY, 0.5, 1.0)), 0.25)  # removes the expired hold
+    await pg.settle(slow, 0.5)
+    assert list(spent(fresh_db).values()) == [0.75]
+
+
+# A cancel
+
+
+async def test_a_cancel_while_waiting_for_the_key_holds_nothing(fresh_db: DbUnderTest) -> None:
+    async with process(fresh_db) as store:
+        with table_locked(fresh_db, "llm_budget_holds"), anyio.move_on_after(0.3) as limit:
+            _ = await store.hold(KEY, 1.0, 1.0)
+        assert limit.cancelled_caught is True
+        assert isinstance(await store.hold(KEY, 1.0, 1.0), BudgetHold)
+
+
+async def test_a_cancel_during_the_commit_releases_the_hold(fresh_db: DbUnderTest) -> None:
+    """The COMMIT goes through although the caller has gone, and nobody would settle the hold."""
+    with psycopg.connect(fresh_db.migrator_url) as conn:
+        _ = conn.execute(
+            "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS"
+            " $$ BEGIN PERFORM pg_sleep(0.6); RETURN NULL; END $$"
+        )
+        _ = conn.execute(
+            "CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON llm_budget_holds"
+            " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow_commit()"
+        )
+        _ = conn.execute("CREATE TABLE released (estimate_usd numeric)")
+        _ = conn.execute("GRANT INSERT ON released TO dure_app")
+        _ = conn.execute(
+            "CREATE FUNCTION note_release() RETURNS trigger LANGUAGE plpgsql AS"
+            " $$ BEGIN INSERT INTO released VALUES (OLD.estimate_usd); RETURN NULL; END $$"
+        )
+        _ = conn.execute(
+            "CREATE TRIGGER note_release AFTER DELETE ON llm_budget_holds FOR EACH ROW EXECUTE FUNCTION note_release()"
+        )
+    async with process(fresh_db) as store:
+        with anyio.move_on_after(0.3) as limit:
+            _ = await store.hold(KEY, 1.0, 1.0)
+
+    assert limit.cancelled_caught is True
+    # The hold was committed, so the case is exercised, and then released.
+    assert migrator_rows(fresh_db, "SELECT estimate_usd::float8 FROM released") == [(1.0,)]
+    assert holds(fresh_db) == []
+
+
+async def test_a_settle_finishes_although_the_call_is_cancelled_meanwhile(fresh_db: DbUnderTest) -> None:
+    async with process(fresh_db) as store:
+        hold = held(await store.hold(KEY, 1.0, 1.0))
+        with anyio.CancelScope() as scope:
+            async with anyio.create_task_group() as tg:
+                with table_locked(fresh_db, "llm_budget_spent") as locker:
+                    tg.start_soon(store.settle, hold, 0.5)
+                    await wait_for(lambda: app_backends_waiting_on_a_lock(fresh_db) == 1)
+                    scope.cancel()
+                    locker.rollback()
+
+    assert list(spent(fresh_db).values()) == [0.5]
+    assert holds(fresh_db) == []
+
+
+# A database that fails
+
+
+async def test_a_lock_wait_that_times_out_holds_nothing_and_is_a_store_error(fresh_db: DbUnderTest) -> None:
+    async with process(fresh_db, TEST_SETTINGS) as store:
+        with table_locked(fresh_db, "llm_budget_holds"), pytest.raises(LockTimeoutError):
+            _ = await store.hold(KEY, 1.0, 1.0)
+    assert holds(fresh_db) == []
+
+
+async def test_a_database_that_is_gone_refuses_the_call(fresh_db: DbUnderTest, caplog: pytest.LogCaptureFixture) -> None:
+    """The guard on a real store whose server no longer answers it: the block that would send the call never runs."""
+    sent = False
+    async with process(fresh_db, replace(TEST_SETTINGS, checkout_timeout_s=0.5)) as store:
+        guard = BudgetGuard(1.0, api_key="test-key", store=store)
+        elsewhere = with_db(fresh_db.migrator_url, "postgres")  # a database cannot refuse connections from inside
+        with psycopg.connect(elsewhere, autocommit=True) as conn:
+            refuse = sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS false")
+            _ = conn.execute(refuse.format(sql.Identifier(fresh_db.name)))
+        terminate_app_connections(elsewhere, fresh_db.name)
+        with caplog.at_level(logging.ERROR, logger="dure_mem"), pytest.raises(LlmUnavailableError) as e:
+            async with guard.reserve(0.5):
+                sent = True
+    assert (e.value.reason, sent) == ("llm_error", False)
+    assert isinstance(e.value.__cause__, StoreUnavailableError)
+    assert len([r for r in caplog.records if r.getMessage().startswith("LLM call not sent: ")]) == 1
+
+
+@pytest.mark.parametrize("usd", [float("nan"), float("inf"), -1.0], ids=["nan", "inf", "negative"])
+async def test_a_cost_that_is_not_an_amount_is_refused_and_keeps_the_hold(
+    pg: PgBudgetStore, fresh_db: DbUnderTest, usd: float
+) -> None:
+    """NaN in the day's count would make every later comparison with the cap meaningless."""
+    hold = held(await pg.hold(KEY, 1.0, 1.0))
+    with pytest.raises(StoreError) as e:
+        await pg.settle(hold, usd)
+    assert e.value.sqlstate == "23514"  # check_violation
+    assert spent(fresh_db) == {}
+    assert holds(fresh_db) == [1.0]

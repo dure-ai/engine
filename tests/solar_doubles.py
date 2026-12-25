@@ -13,7 +13,7 @@ import anyio
 
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import hmac_sha256
-from dure_mem.infra.upstage.budget import BudgetGuard
+from dure_mem.infra.upstage.budget import BudgetGuard, MemoryBudgetStore
 from dure_mem.infra.upstage.paid_call import PaidCalls
 from dure_mem.infra.upstage.slots import CallSlots
 from dure_mem.infra.upstage.transport import HttpResponse, Sleep, Transport
@@ -145,7 +145,7 @@ class Rig:
     """A PaidCalls on a transport double, and what a test reads after its calls."""
 
     calls: PaidCalls
-    budget: BudgetGuard
+    budget: MemoryBudgetStore  # what the cap has counted
     rows: list[LedgerRow]
     sleeps: list[float]
 
@@ -158,12 +158,12 @@ def rig(  # noqa: PLR0913 - each is a collaborator a test may set
     per_org: int = 4,
     per_key: int = 8,
     clock: Callable[[], datetime] | None = None,
-    budget: BudgetGuard | None = None,
     sleep: Sleep | None = None,
     ledger: LedgerSink | None = None,
+    budget: MemoryBudgetStore | None = None,
 ) -> Rig:
     """A PaidCalls on transport whose clock reads now (or clock), whose sleeps return at once and are recorded (or
-    run sleep), and whose ledger keeps its rows in Rig.rows (or is ledger)."""
+    run sleep), whose ledger keeps its rows in Rig.rows (or is ledger), and whose budget is in memory (or is budget)."""
     rows: list[LedgerRow] = []
     sleeps: list[float] = []
 
@@ -173,14 +173,14 @@ def rig(  # noqa: PLR0913 - each is a collaborator a test may set
     async def record_sleep(seconds: float) -> None:
         sleeps.append(seconds)
 
-    guard = BudgetGuard(cap) if budget is None else budget
+    store = MemoryBudgetStore() if budget is None else budget
     calls = PaidCalls(
         api_key=API_KEY,
-        budget=guard,
+        budget=BudgetGuard(cap, api_key=API_KEY, store=store),
         slots=CallSlots(per_org=per_org, per_key=per_key),
         ledger=keep if ledger is None else ledger,
         transport=transport,
         clock=(lambda: now) if clock is None else clock,
         sleep=record_sleep if sleep is None else sleep,
     )
-    return Rig(calls, guard, rows, sleeps)
+    return Rig(calls, store, rows, sleeps)

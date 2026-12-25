@@ -1,6 +1,7 @@
 """The engine served on a real socket for end-to-end tests: server.build_app on Postgres, with memory_record and
-memory_recall on the real Solar clients and the real ledger sink, under uvicorn in the test's event loop, and a Solar
-stub reached by IP address, so no host name is resolved. Judging embeds with the hash embedder, which makes no call."""
+memory_recall on the real Solar clients, the real budget store and the real ledger sink, under uvicorn in the test's
+event loop, and a Solar stub reached by IP address, so no host name is resolved. Judging embeds with the hash embedder,
+which makes no call."""
 
 import json
 from collections.abc import AsyncGenerator
@@ -28,6 +29,7 @@ from dure_mem.app.recall_service import RecallService
 from dure_mem.config import MIGRATOR_URL_ENV, EmbedSettings, LlmSettings, ServerSettings, UpstageEndpoint
 from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.infra.hash_embedder import HashEmbedder, hash_vector
+from dure_mem.infra.postgres.llm_budget import PgBudgetStore
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.postgres.usage_ledger import pg_ledger_sink
 from dure_mem.infra.upstage.embedder import SolarEmbedder
@@ -135,7 +137,10 @@ async def served_engine(db: DbUnderTest, settings: ServerSettings, stub: SolarSt
         transport = HttpTransport.from_settings(llm_settings)
         try:
             ledger = pg_ledger_sink(pool, TEST_SETTINGS)
-            calls = PaidCalls.from_settings(llm_settings, ledger=ledger, transport=transport)
+            budget_store = PgBudgetStore(pool, TEST_SETTINGS)
+            calls = PaidCalls.from_settings(
+                llm_settings, budget_store=budget_store, ledger=ledger, transport=transport
+            )
             llm = SolarLlm(llm_settings, calls=calls, prompt_hmac=hmac_sha256(b"prompt-key"))
             embedder = SolarEmbedder(EmbedSettings(endpoint), calls=calls, prompt_hmac=hmac_sha256(b"prompt-key"))
 
