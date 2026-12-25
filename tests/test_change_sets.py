@@ -25,9 +25,25 @@ pytestmark = pytest.mark.anyio
 QUOTE_HMAC = bytes(range(32))
 EXCEPT = Condition("except", "hotfix", "Hotfixes are the exception.")
 FREEZE = NewClaim(
-    "Deploys freeze on Fridays", "Deploys freeze on Fridays.", QUOTE_HMAC, "test-key-1", 0, 26, (EXCEPT,), "fake@x1"
+    claim_text="Deploys freeze on Fridays",
+    quote_text="Deploys freeze on Fridays.",
+    quote_norm_hmac=QUOTE_HMAC,
+    hmac_key_id="test-key-1",
+    quote_start=0,
+    quote_end=26,
+    conditions=(EXCEPT,),
+    extractor_version="fake@x1",
 )
-LUNCH = NewClaim("Lunch is at noon", "Lunch is at noon.", bytes(32), "test-key-1", 27, 44, (), "fake@x1")
+LUNCH = NewClaim(
+    claim_text="Lunch is at noon",
+    quote_text="Lunch is at noon.",
+    quote_norm_hmac=bytes(32),
+    hmac_key_id="test-key-1",
+    quote_start=27,
+    quote_end=44,
+    conditions=(),
+    extractor_version="fake@x1",
+)
 
 
 async def add_claims(

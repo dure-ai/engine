@@ -325,7 +325,7 @@ class RevisionSources(Protocol):
         ...
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class NewClaim:
     """A judged candidate to keep in candidate_claims: what it says, where its quote is in the record's text, and
     the key and the extractor it came from."""

@@ -779,15 +779,15 @@ def candidate_view(item: ProposalItem, quotes: Mapping[int, str]) -> CandidateVi
     answer."""
     target = item.target_revision_id
     return CandidateView(
-        item.claim_id,
-        item.claim_text,
-        item.quote_text,
-        item.conditions,
-        item.verdict,
-        item.confidence,
-        item.inconsistency,
-        target,
-        None if target is None else quotes.get(target),
+        claim_id=item.claim_id,
+        claim_text=item.claim_text,
+        quote_text=item.quote_text,
+        conditions=item.conditions,
+        verdict=item.verdict,
+        confidence=item.confidence,
+        inconsistency=item.inconsistency,
+        target_revision_id=target,
+        target_quote_text=None if target is None else quotes.get(target),
     )
 
 

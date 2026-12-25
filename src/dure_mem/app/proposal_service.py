@@ -101,14 +101,14 @@ def _claim(judged_candidate: JudgedCandidate, judged: Judged) -> NewClaim:
     candidate = judged_candidate.candidate
     draft = candidate.draft
     return NewClaim(
-        draft.claim_text,
-        draft.quote_text,
-        candidate.quote_norm_hmac,
-        judged.hmac_key_id,
-        candidate.quote_start,
-        candidate.quote_end,
-        draft.conditions,
-        judged.extractor_version,
+        claim_text=draft.claim_text,
+        quote_text=draft.quote_text,
+        quote_norm_hmac=candidate.quote_norm_hmac,
+        hmac_key_id=judged.hmac_key_id,
+        quote_start=candidate.quote_start,
+        quote_end=candidate.quote_end,
+        conditions=draft.conditions,
+        extractor_version=judged.extractor_version,
     )
 
 
