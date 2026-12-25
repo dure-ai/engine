@@ -110,6 +110,8 @@ DURE_TEST_DB_URL=postgresql://dure_migrator:dure_migrator@127.0.0.1:${DURE_PG_PO
 
 Without `DURE_TEST_DB_URL` the database tests are skipped, or fail when `CI` is set.
 
+The tests set the password of `dure_app`, a role of the whole server, to a constant in this repository. So the database tests fail unless the server is on this machine: `DURE_TEST_DB_URL` has to name every host by a loopback address, `localhost` or a socket directory, and the connection has to reach a loopback address or a socket. A URL without a host is refused too, since `PGHOST` or a service file would choose the server. Set `DURE_TEST_DB_ALLOW_REMOTE=1` to turn the check off for a throwaway server you reach by another address, such as a service container; no other value does. The check cannot see through a tunnel or a forwarded port on a loopback address, so do not point one at a server you keep.
+
 Pull the image again after each PostgreSQL minor release. The tag, such as `0.8.7-pg18`, stays the same when the server inside it is updated, and `docker compose up` keeps using the image you pulled before.
 
 The image keeps its data directory in an anonymous volume, and `docker compose up` carries that volume over when it recreates the container, so the old data survives a new image. `--renew-anon-volumes` gives the new container a fresh volume, so every start, including one after a pull or a change of `DURE_PG_TAG`, begins with an empty database. Leave the flag out to keep data across a restart; the tests do not need it, because they create their own databases.

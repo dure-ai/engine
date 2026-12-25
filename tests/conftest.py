@@ -7,6 +7,12 @@ so switching to another method changes this file alone.
 
 DURE_TEST_DB_URL points at any database on the test server, connected as the migration role (a superuser
 in compose.yaml and CI). Without it the database tests are skipped, except in CI where they fail.
+
+The server has to be on this machine: the URL names every host by a loopback address, `localhost` or a socket
+directory, and a connection made with it reached a loopback address or a socket. Otherwise the database tests
+fail, because building the template sets the password of dure_app, a cluster-wide role, to APP_PASSWORD.
+DURE_TEST_DB_ALLOW_REMOTE=1 turns the check off for a throwaway server reached by another address. A tunnel or a
+forwarded port on a loopback address passes the check.
 """
 
 import fcntl
@@ -24,6 +30,7 @@ from dure_mem.infra.postgres.uow import PgStore
 from tests.async_barrier import Barrier
 from tests.auth_world import World
 from tests.db import SQL_DIR, DbUnderTest, temporary_database, with_db
+from tests.db_url import admin_url_from, connected_peer
 from tests.recall_db import RecallSeed, open_seed
 from tests.store_db import Seeded, open_store, seed
 
@@ -32,13 +39,9 @@ APP_PASSWORD = "dure-app-test-password"
 
 @pytest.fixture(scope="session")
 def admin_url() -> str:
-    """DURE_TEST_DB_URL. Unset or empty skips the database tests, or fails them in CI."""
-    url = os.environ.get("DURE_TEST_DB_URL")
-    if not url:
-        if os.environ.get("CI"):
-            pytest.fail("DURE_TEST_DB_URL is not set")
-        pytest.skip("DURE_TEST_DB_URL is not set")
-    return url
+    """DURE_TEST_DB_URL, checked once per session to be on this machine. Unset or empty skips the database
+    tests, or fails them in CI; a server that is not local fails them, unless DURE_TEST_DB_ALLOW_REMOTE=1."""
+    return admin_url_from(os.environ, connected_peer)
 
 
 def _db_under_test(admin_url: str, name: str) -> DbUnderTest:
@@ -54,7 +57,7 @@ def template_db(admin_url: str, tmp_path_factory: pytest.TempPathFactory, worker
     """One migrated template per xdist worker. dure_app is a cluster-wide role, so creating it and setting
     its password are serialised across workers with a file lock. Building the template sets dure_app's
     password to APP_PASSWORD on the whole server, so a development database on the same server loses the
-    password it had."""
+    password it had. admin_url has checked that the server is local, or that the opt-in is set."""
     lock_path = tmp_path_factory.getbasetemp().parent / "dure_template.lock"
     with temporary_database(admin_url, f"dure_tpl_{worker_id}_{uuid.uuid4().hex[:8]}") as name:
         # Closing the file releases the lock.
