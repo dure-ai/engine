@@ -34,7 +34,11 @@ def test_the_settings_module_is_not_a_registered_module() -> None:
     assert [entry.path for entry in REGISTRY if entry.path == "config.py"] == []
 
 
-@pytest.mark.parametrize("reader", ["adapters/mcp/server.py", "infra/upstage/llm_client.py", "app/new_service.py"])
+def test_no_registry_row_lists_the_llm_client_as_a_caller() -> None:
+    assert [entry.path for entry in REGISTRY if "infra/upstage/llm_client.py" in entry.allowed_callers] == []
+
+
+@pytest.mark.parametrize("reader", ["app/new_service.py", "infra/upstage/new_client.py", "adapters/mcp/new_tool.py"])
 def test_reading_a_setting_needs_no_registry_row(tmp_path: Path, reader: str) -> None:
     root = _plant(tmp_path, {reader: "from dure_mem.config import ServerSettings\n"})
 
