@@ -41,6 +41,11 @@ TEST_SETTINGS = PoolSettings(min_size=1, max_size=2, checkout_timeout_s=2.0, loc
 # One connection, so the next checkout is certainly the connection the previous transaction used.
 ONE_CONNECTION = PoolSettings(min_size=1, max_size=1, checkout_timeout_s=2.0, lock_timeout_s=0.2)
 
+# The caller the entry audit tests refuse, and how the log line for his refused memory_policy call starts, whatever
+# lost the row.
+BOB = CallerPrincipal("acme", "bob", "core", "member", "human", frozenset({"memory:read"}))
+BOB_ROW_LOST = "entry audit row lost: tool=memory_policy org=acme principal=bob result=rejected_scope"
+
 
 @dataclass(frozen=True)
 class Seeded:
