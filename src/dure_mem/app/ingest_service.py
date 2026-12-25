@@ -68,7 +68,11 @@ from dure_mem.ports.store import (
 logger = logging.getLogger(__name__)
 
 TOOL = "memory_record"
-MAX_TEXT_CHARS = 65536
+MAX_TEXT_CHARS = 65536  # counted in NFC, the form the text is stored in
+# The most characters a text may be sent with, before it is normalized. A Hangul syllable decomposes into at most
+# three characters, so a text within MAX_TEXT_CHARS in NFC fits when sent in NFD; four leaves room for letters with
+# stacked marks.
+MAX_SENT_TEXT_CHARS = 4 * MAX_TEXT_CHARS
 
 Outcome = Literal["auto_approved", "needs_decision", "dedup_attached", "queued_for_judging", "no_change"]
 # Why a record waits for judging. The LLM's failure reasons are folded into the three a caller can act on.
@@ -321,8 +325,8 @@ class IngestService:
     ) -> RecordOutcome | Admitted:
         """Store text once in caller's own scope of scope_type and run it up to judging.
 
-        Raises DureError: INVALID_ARGUMENT for an unknown scope type or a text that is blank or too long,
-        INSUFFICIENT_SCOPE or PERMISSION_DENIED (both audited) for a scope the caller may not write, and
+        Raises DureError: INVALID_ARGUMENT for an unknown scope type or a text that is blank or longer than
+        MAX_TEXT_CHARS in NFC, INSUFFICIENT_SCOPE or PERMISSION_DENIED (both audited) for a scope the caller may not write, and
         SUPPRESSED_CONTENT for a text that was deleted from this scope. A refused call stores nothing.
         NOT_ENOUGH_TIME when the request has too little time left for the extraction call: the text is stored, its
         record stays collected with its lease ended, and the same call may be sent again.
@@ -717,7 +721,8 @@ def _not_enough_time(purpose: str) -> str:
 
 def _checked_text(text: str, external_doc_id: str | None) -> str:
     """The text as stored (NFC), or INVALID_ARGUMENT for a text that is blank or too long, or for NUL in either
-    argument: Postgres text cannot hold NUL, so the insert would fail as a server error rather than a refusal."""
+    argument: Postgres text cannot hold NUL, so the insert would fail as a server error rather than a refusal. The
+    length is counted in NFC, which can be shorter or longer than what was sent."""
     stored = nfc(text)
     if not fold_whitespace(stored):
         raise DureError("INVALID_ARGUMENT", "the text is blank", field="text")

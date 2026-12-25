@@ -1,6 +1,7 @@
 """The memory_record tool over MCP Streamable HTTP: its schema, its answer and its refusals, on the database."""
 
 import logging
+import unicodedata
 from collections.abc import AsyncIterator, Sequence
 from functools import partial
 from typing import override
@@ -27,7 +28,7 @@ from dure_mem.ports.llm import ExtractedClaimDraft, LlmComparisonResult
 from tests.auth_world import MemoryAudit, World
 from tests.db import DbUnderTest
 from tests.knowledge_db import add_knowledge
-from tests.mcp_http_client import answer, apost, call_tool, rpc, serving
+from tests.mcp_http_client import answer, apost, call_tool, rpc, serving, tool_error
 from tests.record_world import KEY, TEXT, Proposing
 from tests.store_db import add_org, open_store
 from tests.untyped import JsonObject, json_list, json_object
@@ -387,6 +388,61 @@ async def test_an_empty_text_is_an_invalid_argument(client: AsyncClient, world: 
     result = await call(client, world.issue(scopes=WRITER), {"text": ""})
 
     assert error_code(result) == "INVALID_ARGUMENT"
+
+
+@with_llm(FakeLlm())
+async def test_a_text_within_the_limit_in_nfc_is_taken_when_sent_decomposed(
+    client: AsyncClient, world: World, fresh_db: DbUnderTest
+) -> None:
+    """The limit counts the NFC form, the text that is stored: 40000 syllables sent as 80000 jamo are within it."""
+    text = unicodedata.normalize("NFD", "배포" * 20000)
+
+    result = answer(await call(client, world.issue(scopes=WRITER), {"text": text}))
+
+    stored = fresh_db.query("SELECT record_id FROM raw_records")
+    assert len(text) == 80000
+    assert (result["outcome"], stored) == ("no_change", [(result["record_id"],)])
+
+
+@with_llm(FakeLlm())
+async def test_the_longest_text_in_nfc_is_taken_when_sent_decomposed_into_three_jamo_a_syllable(
+    client: AsyncClient, world: World
+) -> None:
+    text = unicodedata.normalize("NFD", "각" * 65536)
+
+    result = answer(await call(client, world.issue(scopes=WRITER), {"text": text}))
+
+    assert len(text) == 196608
+    assert result["outcome"] == "no_change"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["a" * 65537, unicodedata.normalize("NFD", "각" * 65537)],
+    ids=["as sent", "sent decomposed"],
+)
+async def test_a_text_over_the_limit_in_nfc_is_refused_with_the_field_and_stores_nothing(
+    client: AsyncClient, world: World, fresh_db: DbUnderTest, text: str
+) -> None:
+    refused = tool_error(await call(client, world.issue(scopes=WRITER), {"text": text}))
+
+    stored = fresh_db.query("SELECT record_id FROM raw_records")
+    assert (refused["error_code"], refused["message"], json_object(refused["details"])["field"], stored) == (
+        "INVALID_ARGUMENT",
+        "the text is longer than 65536 characters",
+        "text",
+        [],
+    )
+
+
+async def test_a_text_sent_longer_than_four_times_the_limit_is_refused_by_the_schema(
+    client: AsyncClient, world: World
+) -> None:
+    """The bound on what is sent keeps the normalization of an oversized text from running at all."""
+    refused = tool_error(await call(client, world.issue(scopes=WRITER), {"text": "x" * 262145}))
+
+    assert (refused["error_code"], refused["message"]) == ("INVALID_ARGUMENT", "the arguments do not match the tool schema")
+    assert json_object(refused["details"])["field"] == "text"
 
 
 async def test_a_deleted_text_gets_suppressed_content(client: AsyncClient, world: World, fresh_db: DbUnderTest) -> None:
