@@ -264,8 +264,9 @@ class DiffItem:
 @dataclass(frozen=True)
 class DiffSubject:
     """What one diff_hash stands for: the proposal made of a record at a base release. previous_change_set_id is the
-    closed change set this one follows, so judging a record again after a close gives another hash, while sending the
-    same proposal again gives the same one."""
+    closed change set this one follows, so judging a record again after a close gives another hash. A proposal that is
+    stored again gets new claim ids, and so another hash too: only a hash taken again from a stored proposal is the
+    same as the one stored with it."""
 
     record_id: int
     base_release_id: int

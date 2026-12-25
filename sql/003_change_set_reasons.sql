@@ -5,6 +5,9 @@
 -- pending_reason is the one reason a change set is listed under. reasons holds every reason it waits for, that one
 -- first, so that an answer built from the row lists them all, and a later change set of the same record leaves the
 -- reasons of an earlier one as they were.
+--
+-- Every writer of change_sets keeps the two together, or the check below refuses the row: an insert that gives a
+-- pending_reason gives reasons that start with it, and an update that clears pending_reason empties reasons.
 ALTER TABLE change_sets ADD COLUMN IF NOT EXISTS reasons text[] NOT NULL DEFAULT '{}';
 
 -- A change set stored before the column existed waits for the one reason it is listed under.
