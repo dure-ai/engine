@@ -20,6 +20,7 @@ from dure_mem.config import PoolSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import (
     ConnectionLostError,
+    DriverDiag,
     DureError,
     LockTimeoutError,
     StoreError,
@@ -268,8 +269,8 @@ RULE_CASES: list[tuple[str, StoreError, int, bool]] = [
     ("lost-in-a-write", ConnectionLostError("lost", retryable=False), 1, False),
     ("no-free-connection", StoreUnavailableError("no connection", retryable=True), 1, False),
     ("pool-closed", StoreUnavailableError("closed", retryable=False), 1, False),
-    ("lock-timeout", LockTimeoutError("lock", sqlstate="55P03"), 1, False),
-    ("refused-statement", StoreError("refused", sqlstate="25006"), 1, False),
+    ("lock-timeout", LockTimeoutError("lock", driver=DriverDiag("LockNotAvailable", sqlstate="55P03")), 1, False),
+    ("refused-statement", StoreError("refused", driver=DriverDiag("ReadOnlySqlTransaction", sqlstate="25006")), 1, False),
 ]
 
 

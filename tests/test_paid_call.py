@@ -27,7 +27,7 @@ from anyio import wait_all_tasks_blocked
 
 from dure_mem.config import EmbedSettings, LlmSettings, UpstageEndpoint
 from dure_mem.domain.models import ScopeRef
-from dure_mem.errors import LlmUnavailableError, LockTimeoutError, NoTimeForCallError
+from dure_mem.errors import DriverDiag, LlmUnavailableError, LockTimeoutError, NoTimeForCallError
 from dure_mem.infra.upstage.embedder import SolarEmbedder
 from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.paid_call import Endpoint, Paid, PaidCalls, PaidRequest, paid_request
@@ -408,7 +408,7 @@ async def test_a_store_failure_of_the_ledger_is_logged_with_its_class_and_sqlsta
     lost connection."""
 
     async def locked(row: LedgerRow) -> None:
-        raise LockTimeoutError("lock wait timed out (LockNotAvailable, 55P03)", sqlstate="55P03")
+        raise LockTimeoutError("lock wait timed out", driver=DriverDiag("LockNotAvailable", sqlstate="55P03"))
 
     r = rig(Script(ANSWER), now=NOW, ledger=locked)
 
@@ -416,7 +416,7 @@ async def test_a_store_failure_of_the_ledger_is_logged_with_its_class_and_sqlsta
         _ = await r.calls.run(request(), read)
 
     (message,) = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
-    assert message.endswith("(LockTimeoutError: lock wait timed out (LockNotAvailable, 55P03))")
+    assert message.endswith("(LockTimeoutError: lock wait timed out (LockNotAvailable, sqlstate 55P03))")
 
 
 async def test_the_row_of_a_cancelled_call_reaches_a_sink_that_shields_its_own_write():
