@@ -90,9 +90,9 @@ def test_an_admin_url_naming_only_local_addresses_is_accepted(admin_url: str) ->
     ],
 )
 def test_seed_refuses_an_admin_url_naming_a_host_that_is_not_local(admin_url: str, refused: str) -> None:
-    with pytest.raises(AdminUrlRefusedError) as caught:
+    with pytest.raises(AdminUrlRefusedError, match="names a host or hostaddr that is not a loopback address") as caught:
         _ = seed(admin_url, 1)
-    assert f"'{refused}'" in str(caught.value)
+    assert refused not in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -115,10 +115,38 @@ def test_seed_opens_no_connection_for_an_admin_url_without_a_host(connections: C
     assert connections.opened == []
 
 
-def test_the_refusal_names_the_host_and_not_the_password() -> None:
-    with pytest.raises(AdminUrlRefusedError) as caught:
-        _ = seed(f"postgresql://dure_migrator:{SECRET}@db.invalid:5432/dure?connect_timeout=1", 1)
-    assert SECRET not in str(caught.value)
+@pytest.mark.parametrize(
+    ("admin_url", "refusal"),
+    [
+        (f"postgresql://dure_migrator:{SECRET}@db.invalid:5432/dure?connect_timeout=1", "names a host or hostaddr"),
+        (f"postgresql://dure_migrator:p@{SECRET}@127.0.0.1:1/dure?connect_timeout=1", "cannot read --admin-url"),
+        (f"host=127.0.0.1 port=1 password=abc host={SECRET} connect_timeout=1", "names a host or hostaddr"),
+    ],
+    ids=["password-in-its-place", "password-split-at-an-at-sign", "keyword-repeated-after-the-password"],
+)
+def test_no_refusal_repeats_text_from_the_admin_url(
+    admin_url: str, refusal: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_dir = tmp_path / "bench"
+    with pytest.raises(SystemExit) as caught:
+        _ = bench_seed.main(["--admin-url", admin_url, "--out-dir", str(out_dir)])
+    printed = capsys.readouterr()
+    assert caught.value.code == 2
+    assert refusal in printed.err
+    assert SECRET not in printed.err
+    assert SECRET not in printed.out
+
+
+@pytest.mark.parametrize(
+    ("admin_url", "read_as_host"),
+    [
+        (f"postgresql://dure_migrator:p@{SECRET}@127.0.0.1:1/dure", f"{SECRET}@127.0.0.1"),
+        (f"host=127.0.0.1 port=1 password=abc host={SECRET}", SECRET),
+    ],
+    ids=["password-split-at-an-at-sign", "keyword-repeated-after-the-password"],
+)
+def test_libpq_reads_part_of_such_a_password_as_the_host(admin_url: str, read_as_host: str) -> None:
+    assert conninfo.conninfo_to_dict(admin_url)["host"] == read_as_host
 
 
 @pytest.mark.parametrize(
@@ -131,7 +159,7 @@ def test_seed_refuses_an_admin_url_it_cannot_read_without_repeating_it(admin_url
         _ = seed(admin_url, 1)
     assert SECRET not in str(caught.value)
     assert caught.value.__cause__ is None
-    assert caught.value.__suppress_context__ is True
+    assert caught.value.__context__ is None
 
 
 def test_the_command_exits_2_on_a_refused_admin_url_and_writes_nothing(
@@ -142,7 +170,7 @@ def test_the_command_exits_2_on_a_refused_admin_url_and_writes_nothing(
     with pytest.raises(SystemExit) as caught:
         _ = bench_seed.main([*argv, "--out-dir", str(out_dir)])
     assert caught.value.code == 2
-    assert "'db.invalid'" in capsys.readouterr().err
+    assert "names a host or hostaddr that is not a loopback address" in capsys.readouterr().err
     assert not out_dir.exists()
 
 
@@ -154,17 +182,17 @@ def test_each_run_gets_a_password_of_its_own() -> None:
 
 def test_seed_runs_nothing_on_a_connection_that_reached_another_server(connections: Connections) -> None:
     connections.peers = [ELSEWHERE]
-    with pytest.raises(AdminUrlRefusedError) as caught:
+    with pytest.raises(AdminUrlRefusedError, match="reached a server that is not on a loopback address") as caught:
         _ = seed(LOCAL_URL, 1)
-    assert "'192.0.2.10'" in str(caught.value)
+    assert "192.0.2.10" not in str(caught.value)
     assert connections.opened[0].statements == []
 
 
 def test_seed_checks_its_second_connection_too_and_sets_no_password_elsewhere(connections: Connections) -> None:
     connections.peers = [LOCAL, ELSEWHERE]
-    with pytest.raises(AdminUrlRefusedError) as caught:
+    with pytest.raises(AdminUrlRefusedError, match="reached a server that is not on a loopback address") as caught:
         _ = seed(LOCAL_URL, 1)
-    assert "'192.0.2.10'" in str(caught.value)
+    assert "192.0.2.10" not in str(caught.value)
     assert len(connections.opened) == 2
     assert connections.opened[1].statements == []
 

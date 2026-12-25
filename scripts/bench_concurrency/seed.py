@@ -20,9 +20,9 @@ from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
-import psycopg
 from psycopg import conninfo, sql
 
+from dure_mem.config import DbUrl
 from dure_mem.domain.principals import OrgSeed, PrincipalRecord
 from dure_mem.infra.postgres.connection import connect
 from dure_mem.infra.postgres.connection_type import Connection
@@ -79,29 +79,32 @@ def names_local_host(host: str) -> bool:
 
 def named_hosts(admin_url: str) -> tuple[str, ...]:
     """Every entry of host and hostaddr, since libpq may connect to any of them. An empty entry is kept: libpq
-    fills it from its defaults."""
-    try:
-        params = conninfo.conninfo_to_dict(admin_url)
-    except (psycopg.ProgrammingError, UnicodeDecodeError):
-        # libpq quotes the string it could not parse, and that can include the password.
-        raise AdminUrlRefusedError("cannot read --admin-url") from None
+    fills it from its defaults. Raises AdminUrlRefusedError for a URL libpq cannot parse, or may have split inside
+    the password."""
+    if not DbUrl(admin_url).is_unambiguous:
+        raise AdminUrlRefusedError(
+            "cannot read --admin-url as written; percent-encode any @, / or ? in the password, and check the host"
+            " and the port"
+        )
+    params = conninfo.conninfo_to_dict(admin_url)
     named = ",".join(str(params[key]) for key in ("host", "hostaddr") if key in params)
     return tuple(entry.strip() for entry in named.split(",")) if named else ()
 
 
 def require_local_server(admin_url: str) -> None:
     """Raises AdminUrlRefusedError unless the URL names its hosts and all of them are local. A URL without a host
-    is refused too: PGHOST or a service file would choose the server then."""
+    is refused too: PGHOST or a service file would choose the server then.
+
+    No message repeats what libpq read from the URL. A password libpq split can end up in the host, and in a
+    key=value string a keyword repeated after the password does that with no sign of it in the text."""
     hosts = named_hosts(admin_url)
     if not hosts:
         raise AdminUrlRefusedError("--admin-url names no host; name a loopback address or a socket directory")
-    for host in hosts:
-        if not names_local_host(host):
-            raise AdminUrlRefusedError(
-                f"--admin-url names the host {host!r}, which is not a loopback address, localhost or a socket"
-                " directory; the seed sets the dure_app password for the whole server, so it runs only against a"
-                " local one"
-            )
+    if not all(names_local_host(host) for host in hosts):
+        raise AdminUrlRefusedError(
+            "--admin-url names a host or hostaddr that is not a loopback address, localhost or a socket directory;"
+            " the seed sets the dure_app password for the whole server, so it runs only against a local one"
+        )
 
 
 def reached_local_server(host: str, hostaddr: str) -> bool:
@@ -114,10 +117,9 @@ def local_connection(url: str) -> Generator[Connection]:
     """An autocommit connection, given only once the server it reached is local. Raises AdminUrlRefusedError
     otherwise, with nothing run on it."""
     with connect(url, autocommit=True) as conn:
-        host, hostaddr = conn.info.host, conn.info.hostaddr
-        if not reached_local_server(host, hostaddr):
+        if not reached_local_server(conn.info.host, conn.info.hostaddr):
             raise AdminUrlRefusedError(
-                f"--admin-url connected to {hostaddr or host!r}, which is not a loopback address or a socket;"
+                "the connection for --admin-url reached a server that is not on a loopback address or a socket;"
                 " PGHOSTADDR or a service file may have chosen it"
             )
         yield conn
