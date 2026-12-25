@@ -20,7 +20,8 @@ from dure_mem.infra.postgres.connection import connect_bounded
 from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.migrate import apply_migrations
 from dure_mem.infra.postgres.role_check import verify_db_role
-from tests.db import SQL_DIR, DbUnderTest, api_token_insert, principal_insert, temporary_database, with_db
+from tests.db import SQL_DIR, DbUnderTest, api_token_insert, principal_insert, temporary_database
+from tests.db_url import AdminServer
 
 # The ledgers dure_app may insert into but never change or remove rows from.
 APPEND_ONLY_TABLES = ("releases", "decision_records", "decision_audit_log", "deletion_receipts")
@@ -62,16 +63,16 @@ def test_migrations_apply_twice_to_an_empty_database(empty_db: DbUnderTest) -> N
     assert second == first
 
 
-def test_a_failed_migration_leaves_no_database_behind(admin_url: str, tmp_path: Path) -> None:
+def test_a_failed_migration_leaves_no_database_behind(admin_server: AdminServer, tmp_path: Path) -> None:
     (tmp_path / "001_broken.sql").write_text("CREATE TABLE t (); SELECT * FROM no_such_table;", encoding="utf-8")
     name = f"dure_f_{uuid.uuid4().hex[:12]}"
     with (
         pytest.raises(errors.UndefinedTable),
-        temporary_database(admin_url, name),
-        psycopg.connect(with_db(admin_url, name)) as conn,
+        temporary_database(admin_server, name),
+        admin_server.connection(name) as conn,
     ):
         apply_migrations(conn, tmp_path)
-    with psycopg.connect(admin_url) as conn:
+    with admin_server.connection() as conn:
         assert conn.execute("SELECT count(*) FROM pg_database WHERE datname = %s", (name,)).fetchone() == (0,)
 
 

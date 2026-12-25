@@ -8,11 +8,16 @@ so switching to another method changes this file alone.
 DURE_TEST_DB_URL points at any database on the test server, connected as the migration role (a superuser
 in compose.yaml and CI). Without it the database tests are skipped, except in CI where they fail.
 
-The server has to be on this machine: the URL names every host by a loopback address, `localhost` or a socket
-directory, and a connection made with it reached a loopback address or a socket. Otherwise the database tests
-fail, because building the template sets the password of dure_app, a cluster-wide role, to APP_PASSWORD.
-DURE_TEST_DB_ALLOW_REMOTE=1 turns the check off for a throwaway server reached by another address. A tunnel or a
-forwarded port on a loopback address passes the check.
+The server has to be on this machine, because building the template sets the password of dure_app, a
+cluster-wide role, to APP_PASSWORD. The URL names every host by a loopback address, `localhost` or a socket
+directory and names no service, and each connection the fixtures open with it (to create and drop databases, and
+to build the template) is checked to have reached a loopback address or a socket before anything runs on it.
+Otherwise the database tests fail. A test's own connections are not checked: they name a database that exists
+only where a checked connection created it.
+
+DURE_TEST_DB_ALLOW_REMOTE=1 turns the checks off for a throwaway server reached by another address; that server
+then gets APP_PASSWORD, which anyone can read here, as its dure_app password. A tunnel or a forwarded port on a
+loopback address passes the checks, with the same result.
 """
 
 import fcntl
@@ -21,16 +26,13 @@ import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from functools import partial
 
-import psycopg
 import pytest
-from psycopg import sql
 
-from dure_mem.infra.postgres.migrate import apply_migrations
 from dure_mem.infra.postgres.uow import PgStore
 from tests.async_barrier import Barrier
 from tests.auth_world import World
-from tests.db import SQL_DIR, DbUnderTest, temporary_database, with_db
-from tests.db_url import admin_url_from, connected_peer
+from tests.db import DbUnderTest, build_template, temporary_database, with_db
+from tests.db_url import AdminServer
 from tests.recall_db import RecallSeed, open_seed
 from tests.store_db import Seeded, open_store, seed
 
@@ -38,50 +40,48 @@ APP_PASSWORD = "dure-app-test-password"
 
 
 @pytest.fixture(scope="session")
-def admin_url() -> str:
-    """DURE_TEST_DB_URL, checked once per session to be on this machine. Unset or empty skips the database
-    tests, or fails them in CI; a server that is not local fails them, unless DURE_TEST_DB_ALLOW_REMOTE=1."""
-    return admin_url_from(os.environ, connected_peer)
+def admin_server() -> AdminServer:
+    """The server DURE_TEST_DB_URL names. Unset or empty skips the database tests, or fails them in CI; a URL
+    that is not local fails them, unless DURE_TEST_DB_ALLOW_REMOTE=1."""
+    return AdminServer.from_environ(os.environ)
 
 
-def _db_under_test(admin_url: str, name: str) -> DbUnderTest:
+def _db_under_test(server: AdminServer, name: str) -> DbUnderTest:
     return DbUnderTest(
         name=name,
-        migrator_url=with_db(admin_url, name),
-        app_url=with_db(admin_url, name, user="dure_app", password=APP_PASSWORD),
+        migrator_url=with_db(server.url, name),
+        app_url=with_db(server.url, name, user="dure_app", password=APP_PASSWORD),
     )
 
 
 @pytest.fixture(scope="session")
-def template_db(admin_url: str, tmp_path_factory: pytest.TempPathFactory, worker_id: str) -> Iterator[str]:
+def template_db(admin_server: AdminServer, tmp_path_factory: pytest.TempPathFactory, worker_id: str) -> Iterator[str]:
     """One migrated template per xdist worker. dure_app is a cluster-wide role, so creating it and setting
     its password are serialised across workers with a file lock. Building the template sets dure_app's
     password to APP_PASSWORD on the whole server, so a development database on the same server loses the
-    password it had. admin_url has checked that the server is local, or that the opt-in is set."""
+    password it had. The connection that does it is one admin_server has checked, unless the opt-in is set."""
     lock_path = tmp_path_factory.getbasetemp().parent / "dure_template.lock"
-    with temporary_database(admin_url, f"dure_tpl_{worker_id}_{uuid.uuid4().hex[:8]}") as name:
+    with temporary_database(admin_server, f"dure_tpl_{worker_id}_{uuid.uuid4().hex[:8]}") as name:
         # Closing the file releases the lock.
         with lock_path.open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            with psycopg.connect(with_db(admin_url, name)) as conn:
-                apply_migrations(conn, SQL_DIR)
-                _ = conn.execute(sql.SQL("ALTER ROLE dure_app PASSWORD {}").format(sql.Literal(APP_PASSWORD)))
+            build_template(admin_server, name, APP_PASSWORD)
         yield name
 
 
 @pytest.fixture
-def fresh_db(admin_url: str, template_db: str) -> Iterator[DbUnderTest]:
+def fresh_db(admin_server: AdminServer, template_db: str) -> Iterator[DbUnderTest]:
     """A migrated database for this test only, dropped afterwards."""
-    with temporary_database(admin_url, f"dure_t_{uuid.uuid4().hex[:12]}", template=template_db) as name:
-        yield _db_under_test(admin_url, name)
+    with temporary_database(admin_server, f"dure_t_{uuid.uuid4().hex[:12]}", template=template_db) as name:
+        yield _db_under_test(admin_server, name)
 
 
 @pytest.fixture
-def empty_db(admin_url: str, template_db: str) -> Iterator[DbUnderTest]:
+def empty_db(admin_server: AdminServer, template_db: str) -> Iterator[DbUnderTest]:
     """An empty database (no migrations) for this test only. It waits for template_db so that dure_app
     already exists: a test applying 001 here must not race another worker creating the role."""
-    with temporary_database(admin_url, f"dure_e_{uuid.uuid4().hex[:12]}") as name:
-        yield _db_under_test(admin_url, name)
+    with temporary_database(admin_server, f"dure_e_{uuid.uuid4().hex[:12]}") as name:
+        yield _db_under_test(admin_server, name)
 
 
 @pytest.fixture

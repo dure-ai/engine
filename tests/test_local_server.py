@@ -1,13 +1,11 @@
-"""The rules that say a database URL, and the connection made with it, stay on this machine. Nothing here connects
-to a database: where a connection would be opened, the test gives the peer it would report."""
+"""The rules that say a database URL, and a connection made with it, stay on this machine. Nothing here connects to
+a database: the test gives the peer a connection would report."""
 
 import pytest
 
-from tests.local_server import NotLocalServerError, Peer, require_local_server
-from tests.peer_probe import Probe
+from tests.local_server import NotLocalServerError, Peer, require_local_hosts, require_local_peer
 
 SECRET = "s3cr3t-migrator-password"
-LOCAL_URL = "postgresql://dure_migrator:pw@localhost:55530/dure"
 
 @pytest.mark.parametrize(
     "url",
@@ -37,7 +35,7 @@ LOCAL_URL = "postgresql://dure_migrator:pw@localhost:55530/dure"
     ],
 )
 def test_a_url_naming_only_local_addresses_is_accepted(url: str) -> None:
-    require_local_server(url, Probe())
+    require_local_hosts(url)
 
 
 @pytest.mark.parametrize(
@@ -65,7 +63,7 @@ def test_a_url_naming_only_local_addresses_is_accepted(url: str) -> None:
 )
 def test_a_url_naming_a_host_that_is_not_local_is_refused_without_repeating_it(url: str, refused: str) -> None:
     with pytest.raises(NotLocalServerError, match="names a host or hostaddr that is not a loopback address") as caught:
-        require_local_server(url, Probe())
+        require_local_hosts(url)
     assert refused not in str(caught.value)
 
 
@@ -80,7 +78,7 @@ def test_a_url_naming_a_host_that_is_not_local_is_refused_without_repeating_it(u
 )
 def test_a_url_that_leaves_a_host_to_libpqs_defaults_is_refused(url: str, refusal: str) -> None:
     with pytest.raises(NotLocalServerError, match=refusal):
-        require_local_server(url, Probe())
+        require_local_hosts(url)
 
 
 @pytest.mark.parametrize(
@@ -100,27 +98,32 @@ def test_a_url_that_leaves_a_host_to_libpqs_defaults_is_refused(url: str, refusa
 )
 def test_no_refusal_repeats_text_from_the_url(url: str, refusal: str) -> None:
     with pytest.raises(NotLocalServerError, match=refusal) as caught:
-        require_local_server(url, Probe())
+        require_local_hosts(url)
     assert SECRET not in str(caught.value)
 
 
-def test_no_connection_is_opened_for_a_url_that_is_refused() -> None:
-    probe = Probe()
-    with pytest.raises(NotLocalServerError):
-        require_local_server("postgresql://dure_migrator:pw@db.invalid:5432/dure", probe)
-    assert probe.asked == []
+def test_a_url_naming_a_service_is_refused() -> None:
+    with pytest.raises(NotLocalServerError, match="names a service"):
+        require_local_hosts("postgresql://dure_migrator:pw@127.0.0.1:55530/dure?service=elsewhere")
 
 
-def test_the_connection_is_opened_with_the_url_as_given() -> None:
-    probe = Probe()
-    require_local_server(LOCAL_URL, probe)
-    assert probe.asked == ["postgresql://dure_migrator:pw@localhost:55530/dure"]
+@pytest.mark.parametrize(
+    "url",
+    ["host=127.0.0.1 hostaddr='' dbname=dure", "postgresql://dure_migrator:pw@127.0.0.1:55530/dure?hostaddr="],
+    ids=["keywords", "url"],
+)
+def test_a_url_with_an_empty_hostaddr_is_refused(url: str) -> None:
+    with pytest.raises(NotLocalServerError, match="leaves one of several empty"):
+        require_local_hosts(url)
 
 
-def test_a_local_url_whose_connection_reached_another_server_is_refused_without_naming_it() -> None:
-    elsewhere = Probe(Peer(host="localhost", hostaddr="192.0.2.10"))
+def test_a_peer_at_a_loopback_address_is_accepted() -> None:
+    require_local_peer(Peer(host="localhost", hostaddr="127.0.0.1"))
+
+
+def test_a_peer_at_another_address_is_refused_without_naming_it() -> None:
     with pytest.raises(NotLocalServerError, match="reached a server that is not on a loopback address") as caught:
-        require_local_server(LOCAL_URL, elsewhere)
+        require_local_peer(Peer(host="localhost", hostaddr="192.0.2.10"))
     assert "192.0.2.10" not in str(caught.value)
 
 

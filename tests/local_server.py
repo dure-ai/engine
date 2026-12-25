@@ -1,12 +1,14 @@
-"""Whether a database URL, and the connection made with it, stay on this machine. For setup that changes a whole
+"""Whether a database URL, and a connection made with it, stay on this machine. For setup that changes a whole
 server, such as setting the password of a cluster-wide role.
 
-Two facts are checked, because the URL does not show the second: every host the URL names is local, and the
+Two facts are checked, because the URL does not show the second: every host the URL names is local, and a
 connection made with it reached a local address. PGHOSTADDR or a service file can send a URL that names a local
-host to another server. Neither check sees through a tunnel or a forwarded port on a loopback address."""
+host to another server, and with several hosts or addresses to choose from, two connections can reach different
+ones; so the second fact is one to check on each connection. Neither check sees through a tunnel or a forwarded
+port on a loopback address."""
 
 import ipaddress
-from collections.abc import Callable
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from psycopg import conninfo
@@ -37,29 +39,29 @@ class Peer:
         return _is_loopback(self.hostaddr) if self.hostaddr else _is_socket_directory(self.host)
 
 
-# Opens a connection with the URL and says where it went.
-type ReachedPeer = Callable[[str], Peer]
-
-
-def require_local_server(url: str, reached_peer: ReachedPeer) -> None:
-    """Raises NotLocalServerError unless the URL names only local hosts and the connection made with it reached
-    one. A URL refused for the hosts it names is never connected with, so its password is sent nowhere. A refusal
-    for where the connection went comes after that server was given the password."""
-    _require_local_hosts(url)
-    if not reached_peer(url).is_local:
+def require_local_peer(peer: Peer) -> None:
+    """Raises NotLocalServerError for a connection that did not reach this machine. That server has been given
+    the password by then, so check before running anything, and check the URL first."""
+    if not peer.is_local:
         raise NotLocalServerError(
             "reached a server that is not on a loopback address or a socket; PGHOSTADDR or a service file may have"
             " chosen it"
         )
 
 
-def _require_local_hosts(url: str) -> None:
+def require_local_hosts(url: str) -> None:
+    """Raises NotLocalServerError unless the URL can be read, names no service, and names every host by a local
+    address. Nothing is connected to, so a refused URL's password is sent nowhere."""
     if not DbUrl(url).is_unambiguous:
         raise NotLocalServerError(
             "cannot be read as written; percent-encode any @, / or ? in the password, and check the host and the"
             " port"
         )
-    hosts = _named_hosts(url)
+    params = conninfo.conninfo_to_dict(url)
+    # A service file can give a hostaddr that the URL does not show, and libpq connects to it.
+    if "service" in params:
+        raise NotLocalServerError("names a service; name the host by a loopback address, localhost or a socket directory")
+    hosts = _named_hosts(params)
     # PGHOST or a service file would choose the server for a host the URL leaves out.
     if not hosts or "" in hosts:
         raise NotLocalServerError(
@@ -72,10 +74,9 @@ def _require_local_hosts(url: str) -> None:
         )
 
 
-def _named_hosts(url: str) -> tuple[str, ...]:
+def _named_hosts(params: Mapping[str, object]) -> tuple[str, ...]:
     # Every entry of host and hostaddr, since libpq may connect to any of them. An empty entry is kept: libpq
-    # fills it from its defaults. The caller has checked that libpq parses the URL.
-    params = conninfo.conninfo_to_dict(url)
+    # fills it from its defaults.
     named = ",".join(str(params[key]) for key in ("host", "hostaddr") if key in params)
     return tuple(named.split(",")) if named else ()
 
