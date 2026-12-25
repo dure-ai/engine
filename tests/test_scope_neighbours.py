@@ -109,8 +109,7 @@ async def test_no_queries_give_no_lists(store: PgStore, seeded: Seeded) -> None:
 async def test_held_and_retracted_revisions_are_left_out(store: PgStore, seeded: Seeded, change: LiteralString) -> None:
     kept = add_knowledge(seeded.db, BOB, LUNCH)
     gone = add_knowledge(seeded.db, BOB, FREEZE)
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        _ = conn.execute(change, (gone,))
+    seeded.db.execute(change, gone)
 
     assert ids(await neighbours(store, BOB, [vector_of(FREEZE)])) == [[kept]]
 

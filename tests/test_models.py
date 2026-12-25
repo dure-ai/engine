@@ -91,16 +91,27 @@ def test_caller_principal_refuses_an_id_by_its_name_rule(field: str, value: str,
 @pytest.mark.parametrize(
     ("field", "value", "problem"),
     [
+        ("team_id", None, "team id must be a string, got NoneType"),
         ("role", "owner", "role 'owner' is not one of ('member', 'reviewer', 'admin')"),
         ("token_kind", "robot", "token_kind 'robot' is not one of ('agent', 'human')"),
         ("scopes", ["memory:read"], "scopes must be a frozenset of known scopes"),
+        ("scopes", {"memory:read"}, "scopes must be a frozenset of known scopes"),
         ("scopes", frozenset({1}), "scopes must be a frozenset of known scopes"),
         ("scopes", frozenset({"memory:everything"}), "scopes must be a frozenset of known scopes"),
         ("scopes", frozenset({""}), "scopes must be a frozenset of known scopes"),
         ("scopes", frozenset({"memory:read", "  "}), "scopes must be a frozenset of known scopes"),
     ],
-    ids=["unknown-role", "unknown-kind", "mutable-scopes", "non-string-scope", "unknown-scope", "empty-scope",
-         "blank-scope-next-to-a-valid-one"],
+    ids=[
+        "non-string-id",
+        "unknown-role",
+        "unknown-kind",
+        "list-scopes",
+        "set-scopes",
+        "non-string-scope",
+        "unknown-scope",
+        "empty-scope",
+        "blank-scope-next-to-a-valid-one",
+    ],
 )
 def test_caller_principal_refuses_an_invalid_field(field: str, value: object, problem: str) -> None:
     with pytest.raises(ValueError) as caught:
