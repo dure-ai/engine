@@ -5,7 +5,8 @@ import math
 import psycopg
 from psycopg.conninfo import make_conninfo
 
-from dure_mem.config import DbUrl, PoolSettings
+from dure_mem.config import PoolSettings
+from dure_mem.db_url import DbUrl
 from dure_mem.errors import DbConnectError
 from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.server_limits import SET_SERVER_LIMITS, TCP_KEEPALIVES, server_limit_params

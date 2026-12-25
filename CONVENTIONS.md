@@ -27,10 +27,11 @@ Allowed imports inside `dure_mem`:
 | `domain/` | `errors` |
 | `ports/` | `domain/`, `errors` |
 | `app/` | `domain/`, `ports/`, `errors`, and `anyio` |
-| `infra/` | `domain/`, `ports/`, `errors`, `config` |
+| `infra/` | `domain/`, `ports/`, `errors`, `config`, `db_url` |
 | `adapters/` | `app/`, `ports/`, `domain/`, `errors` |
-| Entry points (`adapters/mcp/server.py`, `adapters/cli.py`) | every layer, `config`; they wire `infra/` into the rest |
-| `config.py` | `domain/`, `errors` |
+| Entry points (`adapters/mcp/server.py`, `adapters/cli.py`) | every layer, `config`, `db_url`; they wire `infra/` into the rest |
+| `config.py` | `domain/`, `errors`, `db_url` |
+| `db_url.py` | nothing; it parses a database connection string with the driver's parser and runs no SQL, so the settings can hold one without importing the driver |
 | `errors.py` | nothing; it uses only the standard library, so every layer may import it |
 
 `domain/`, `ports/`, `app/` and `errors.py` use no third-party packages, with one exception: `app/` may import `anyio`. It is the async runtime the whole stack already runs on, and a use case needs it to shield a step from cancellation and to hand a blocking call off the event loop. The layer test enforces this table as written; when a rule gets in the way, change the table and the test together in their own PR.

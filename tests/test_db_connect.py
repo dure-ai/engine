@@ -4,7 +4,8 @@ import psycopg
 import pytest
 from psycopg import conninfo
 
-from dure_mem.config import DbSettings, DbUrl
+from dure_mem.config import DbSettings
+from dure_mem.db_url import DbUrl
 from dure_mem.errors import DbConnectError
 from dure_mem.infra.postgres.connection import connect
 from tests.db import DbUnderTest

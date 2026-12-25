@@ -30,6 +30,31 @@ def test_registry_row_names_existing_tests(entry: Entry) -> None:
     assert [t for t in entry.tests if not (REPO / t).is_file()] == []
 
 
+def test_the_settings_module_is_not_a_registered_module() -> None:
+    assert [entry.path for entry in REGISTRY if entry.path == "config.py"] == []
+
+
+@pytest.mark.parametrize("reader", ["adapters/mcp/server.py", "infra/upstage/llm_client.py", "app/new_service.py"])
+def test_reading_a_setting_needs_no_registry_row(tmp_path: Path, reader: str) -> None:
+    root = _plant(tmp_path, {reader: "from dure_mem.config import ServerSettings\n"})
+
+    assert sql_violations(root, REGISTRY) == []
+
+
+def test_the_database_url_module_may_be_imported_only_by_its_listed_callers(tmp_path: Path) -> None:
+    root = _plant(tmp_path, {"infra/upstage/llm_client.py": "from dure_mem.db_url import DbUrl\n"})
+
+    assert sql_violations(root, REGISTRY) == [
+        "infra/upstage/llm_client.py:1 imports the registered module db_url.py, which does not list it as a caller"
+    ]
+
+
+def test_the_settings_module_may_import_the_database_url_module(tmp_path: Path) -> None:
+    root = _plant(tmp_path, {"config.py": "from dure_mem.db_url import DbUrl\n"})
+
+    assert sql_violations(root, REGISTRY) == []
+
+
 def _plant(tmp_path: Path, files: dict[str, str]) -> Path:
     root = tmp_path / "dure_mem"
     for rel, text in files.items():

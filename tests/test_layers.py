@@ -21,9 +21,10 @@ ALLOWED: Mapping[str, frozenset[str]] = {
     "domain": frozenset({"domain", "errors"}),
     "ports": frozenset({"ports", "domain", "errors"}),
     "app": frozenset({"app", "domain", "ports", "errors"}),
-    "infra": frozenset({"infra", "domain", "ports", "errors", "config"}),
+    "infra": frozenset({"infra", "domain", "ports", "errors", "config", "db_url"}),
     "adapters": frozenset({"adapters", "app", "ports", "domain", "errors"}),
-    "config": frozenset({"config", "domain", "errors"}),
+    "config": frozenset({"config", "domain", "errors", "db_url"}),
+    "db_url": frozenset({"db_url"}),
     "errors": frozenset({"errors"}),
 }
 # The entry points wire infra into the rest, so they may import every layer.
@@ -94,7 +95,7 @@ def test_source_tree_follows_the_layer_rules() -> None:
 
 def _plant(tmp_path: Path, files: Mapping[str, str]) -> Path:
     root = tmp_path / PACKAGE
-    base = {"__init__.py": "", "errors.py": "", "config.py": "", "infra/postgres/__init__.py": ""}
+    base = {"__init__.py": "", "errors.py": "", "config.py": "", "db_url.py": "", "infra/postgres/__init__.py": ""}
     for rel, text in {**base, **files}.items():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -106,7 +107,9 @@ ALLOWED_IMPORTS = {
     "domain/ok.py": "from __future__ import annotations\nimport dataclasses\nfrom . import other\nfrom dure_mem import errors\n",
     "ports/ok.py": "from dure_mem.domain import d\nfrom dure_mem.errors import E\n",
     "app/ok.py": "import anyio\nfrom anyio import to_thread\nfrom dure_mem.ports import y\nfrom dure_mem.domain import z\n",
-    "infra/ok.py": "import psycopg\nfrom dure_mem.config import redact_url\nfrom dure_mem.ports import p\n",
+    "infra/ok.py": "import psycopg\nfrom dure_mem.config import PoolSettings\nfrom dure_mem.db_url import DbUrl\nfrom dure_mem.ports import p\n",
+    "config.py": "from dure_mem.db_url import DbUrl\nfrom dure_mem.domain import d\n",
+    "db_url.py": "from psycopg import conninfo\n",
     "adapters/ok.py": "import starlette\nfrom dure_mem.app import a\n",
     "adapters/cli.py": "from dure_mem.infra.postgres import connection\nfrom dure_mem import config\n",
     "adapters/mcp/server.py": "from dure_mem.infra import postgres\n",
@@ -168,6 +171,26 @@ def test_allowed_imports_and_entry_points_pass(tmp_path: Path) -> None:
             "dure_mem/config.py:1 imports dure_mem.infra.postgres: config may not import infra",
         ),
         (
+            "db_url.py",
+            "from dure_mem import config\n",
+            "dure_mem/db_url.py:1 imports dure_mem.config: db_url may not import config",
+        ),
+        (
+            "db_url.py",
+            "from dure_mem.errors import DbConnectError\n",
+            "dure_mem/db_url.py:1 imports dure_mem.errors: db_url may not import errors",
+        ),
+        (
+            "adapters/x.py",
+            "from dure_mem.db_url import DbUrl\n",
+            "dure_mem/adapters/x.py:1 imports dure_mem.db_url: adapters may not import db_url",
+        ),
+        (
+            "app/x.py",
+            "from dure_mem.db_url import DbUrl\n",
+            "dure_mem/app/x.py:1 imports dure_mem.db_url: app may not import db_url",
+        ),
+        (
             "errors.py",
             "from dure_mem.domain import models\n",
             "dure_mem/errors.py:1 imports dure_mem.domain: errors may not import domain",
@@ -190,6 +213,10 @@ def test_allowed_imports_and_entry_points_pass(tmp_path: Path) -> None:
         "adapters-infra",
         "adapters-config",
         "config-infra",
+        "db-url-config",
+        "db-url-errors",
+        "adapters-db-url",
+        "app-db-url",
         "errors-domain",
         "errors-third-party",
     ],

@@ -14,31 +14,22 @@ from tests.sql_check import Entry
 
 REGISTRY: tuple[Entry, ...] = (
     Entry(
-        path="config.py",
+        path="db_url.py",
         allows=frozenset({"raw_sql"}),
         reason=(
             "Imports psycopg only to parse a conninfo string, so DbUrl can check its shape and name the host and"
-            " database without the password. It opens no connection and runs no query."
+            " database without the password. It opens no connection and runs no query. The settings module holds"
+            " a DbUrl, and the connection code reads one to refuse or to name a server."
         ),
         allowed_callers=frozenset(
             {
+                "config.py",
                 "infra/postgres/connection.py",
                 "infra/postgres/pool.py",
                 "infra/postgres/role_check.py",
-                "infra/postgres/session.py",
-                "infra/postgres/server_limits.py",
-                "infra/postgres/entry_audit.py",
-                "infra/postgres/usage_ledger.py",
-                "adapters/cli.py",
-                "adapters/mcp/server.py",
-                "infra/upstage/embedder.py",
-                "infra/upstage/llm_client.py",
-                "infra/upstage/paid_call.py",
-                "infra/upstage/transport.py",
-                "infra/upstage/budget.py",
             }
         ),
-        tests=("tests/test_config.py", "tests/test_db_connect.py"),
+        tests=("tests/test_db_url.py", "tests/test_config.py", "tests/test_db_connect.py"),
     ),
     Entry(
         path="adapters/mcp/auth.py",

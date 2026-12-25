@@ -13,7 +13,8 @@ from types import MappingProxyType
 import psycopg
 from psycopg.rows import dict_row
 
-from dure_mem.config import DbUrl, PoolSettings
+from dure_mem.config import PoolSettings
+from dure_mem.db_url import DbUrl
 from dure_mem.errors import DbConnectError, DbRoleError
 from dure_mem.infra.postgres.connection import connect_bounded
 from dure_mem.infra.postgres.connection_type import Connection
