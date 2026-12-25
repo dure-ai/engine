@@ -32,7 +32,7 @@ import logging
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from functools import partial
 from typing import Protocol, Self, assert_never
 
@@ -41,7 +41,7 @@ import anyio
 from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import LlmFailureReason, LlmUnavailableError, NoTimeForCallError, StoreError
-from dure_mem.infra.upstage.budget import BudgetGuard, Reservation
+from dure_mem.infra.upstage.budget import BudgetGuard, Reservation, utc_now
 from dure_mem.infra.upstage.pricing import PriceBand, cost_usd, estimated_usage, price_at
 from dure_mem.infra.upstage.slots import CallSlots
 from dure_mem.infra.upstage.transport import (
@@ -153,10 +153,6 @@ class Paid[A]:
     row: LedgerRow
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
 class PaidCalls:
     """Runs every paid call on one API key: the order of a call's steps, and the billing and cancellation rules.
 
@@ -174,7 +170,7 @@ class PaidCalls:
         slots: CallSlots,
         ledger: LedgerSink,
         transport: Transport,
-        clock: Callable[[], datetime] = _utc_now,
+        clock: Callable[[], datetime] = utc_now,
         sleep: Sleep = anyio.sleep,
     ) -> None:
         """api_key is one that config.UpstageEndpoint has checked, so it can go in a header."""
@@ -196,7 +192,7 @@ class PaidCalls:
         budget_store: BudgetStore,
         ledger: LedgerSink,
         transport: Transport,
-        clock: Callable[[], datetime] = _utc_now,
+        clock: Callable[[], datetime] = utc_now,
     ) -> Self:
         """The PaidCalls of settings' API key, with its cost cap and its concurrency limits: the one place that reads
         them. budget_store keeps what counts against the cap."""

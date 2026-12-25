@@ -16,7 +16,7 @@ import anyio
 
 from dure_mem.config import LLM_BUDGET_ENV
 from dure_mem.errors import LlmUnavailableError, StoreError
-from dure_mem.ports.budget import BudgetHold, BudgetStore, OverCap
+from dure_mem.ports.budget import BudgetHold, BudgetStore, OverCap, checked_usd
 
 log = logging.getLogger(__name__)
 
@@ -89,21 +89,24 @@ class BudgetGuard:
             await self._store.settle(hold, spent_usd)
         except StoreError as e:
             log.error("LLM budget not settled: %.6f USD may be uncounted (%s: %s)", spent_usd, type(e).__name__, e)
+        except Exception as e:  # noqa: BLE001 - as for the ledger row: a bug here must not drop a paid answer
+            log.error("LLM budget not settled: %.6f USD may be uncounted (%s)", spent_usd, type(e).__name__)
         except anyio.get_cancelled_exc_class():
             log.error("LLM budget settling cut off before it was confirmed: %.6f USD may be uncounted", spent_usd)
             raise
 
 
-def _utc_now() -> datetime:
+def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
 class MemoryBudgetStore:
     """A BudgetStore in this process's memory, for a run that has no database, such as a one-off script: the cap covers
     that run alone. No method waits on anything, so each is atomic on the event loop, and a hold needs no expiry: it
-    goes with the process."""
+    goes with the process. It adds floats where Postgres adds decimals, so a sum that lands exactly on the cap can be
+    refused here, as 0.1 + 0.2 is against 0.3."""
 
-    def __init__(self, clock: Callable[[], datetime] = _utc_now) -> None:
+    def __init__(self, clock: Callable[[], datetime] = utc_now) -> None:
         self._clock = clock
         self._spent: dict[tuple[bytes, date], float] = {}
         self._held: dict[UUID, tuple[BudgetHold, float]] = {}
@@ -119,6 +122,7 @@ class MemoryBudgetStore:
         return sum(estimate for _, estimate in self._held.values())
 
     async def hold(self, key_digest: bytes, estimate_usd: float, cap_usd: float | None) -> BudgetHold | OverCap:
+        estimate_usd = checked_usd("estimate_usd", estimate_usd)
         hold = BudgetHold(uuid4(), key_digest, self._clock().astimezone(UTC).date())
         day = (key_digest, hold.utc_day)
         in_flight = sum(usd for other, usd in self._held.values() if (other.key_digest, other.utc_day) == day)
@@ -129,6 +133,7 @@ class MemoryBudgetStore:
         return hold
 
     async def settle(self, hold: BudgetHold, spent_usd: float) -> None:
+        spent_usd = checked_usd("spent_usd", spent_usd)
         del self._held[hold.hold_id]
         day = (hold.key_digest, hold.utc_day)
         self._spent[day] = self._spent.get(day, 0.0) + spent_usd

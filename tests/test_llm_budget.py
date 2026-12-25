@@ -7,8 +7,8 @@ objects.
 """
 
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Generator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import LiteralString
@@ -19,7 +19,8 @@ import pytest
 from psycopg import sql
 
 from dure_mem.config import PoolSettings
-from dure_mem.errors import LlmUnavailableError, LockTimeoutError, StoreError, StoreUnavailableError
+from dure_mem.errors import LlmUnavailableError, LockTimeoutError, StoreUnavailableError
+from dure_mem.infra.postgres import llm_budget
 from dure_mem.infra.postgres.llm_budget import PgBudgetStore
 from dure_mem.infra.postgres.migrate import apply_migrations
 from dure_mem.infra.postgres.pool import close_pool
@@ -27,10 +28,12 @@ from dure_mem.infra.upstage.budget import BudgetGuard, MemoryBudgetStore
 from dure_mem.ports.budget import BudgetHold, BudgetStore, OverCap
 from tests.db import SQL_DIR, DbUnderTest, with_db
 from tests.store_db import (
+    ONE_CONNECTION,
     TEST_SETTINGS,
     app_backends_waiting_on_a_lock,
     default_to_repeatable_read,
     open_test_pool,
+    short_write_bound,
     slow_inserts,
     table_locked,
     terminate_app_connections,
@@ -98,6 +101,16 @@ def change(db: DbUnderTest, statement: LiteralString) -> None:
     assert changed == 1
 
 
+@contextmanager
+def key_locked(db: DbUnderTest, key: bytes) -> Generator[None]:
+    """Hold the lock that a hold of key takes first, from another session, as a hold still being written does."""
+    with psycopg.connect(db.migrator_url) as conn:
+        name = "llm_budget:" + key.hex()
+        _ = conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (name,))
+        yield
+        conn.rollback()
+
+
 # The contract every store keeps
 
 
@@ -144,6 +157,21 @@ async def test_each_key_has_a_cap_of_its_own(any_store: BudgetStore) -> None:
     assert isinstance(await any_store.hold(OTHER_KEY, 1.0, 1.0), BudgetHold)
 
 
+@pytest.mark.parametrize("usd", [float("nan"), float("inf"), -1.0], ids=["nan", "inf", "negative"])
+async def test_an_estimate_that_is_not_an_amount_is_refused_and_not_counted(any_store: BudgetStore, usd: float) -> None:
+    with pytest.raises(ValueError, match="estimate_usd must be a finite number >= 0"):
+        _ = await any_store.hold(KEY, usd, None)
+    assert await any_store.hold(KEY, 2.0, 1.0) == OverCap(0.0)
+
+
+@pytest.mark.parametrize("usd", [float("nan"), float("inf"), -1.0], ids=["nan", "inf", "negative"])
+async def test_a_cost_that_is_not_an_amount_is_refused_and_keeps_the_hold(any_store: BudgetStore, usd: float) -> None:
+    hold = held(await any_store.hold(KEY, 1.0, 1.0))
+    with pytest.raises(ValueError, match="spent_usd must be a finite number >= 0"):
+        await any_store.settle(hold, usd)
+    assert await any_store.hold(KEY, 1.0, 1.0) == OverCap(1.0)
+
+
 async def test_the_day_is_the_utc_day(any_store: BudgetStore) -> None:
     before = datetime.now(UTC).date()
     hold = held(await any_store.hold(KEY, 1.0, 1.0))
@@ -183,6 +211,16 @@ async def test_a_call_that_ends_after_midnight_counts_on_the_day_it_was_held(
     await pg.settle(after_midnight, 0.5)
 
     assert spent(fresh_db) == {yesterday.utc_day: 0.75, today.utc_day: 0.5}
+
+
+@pytest.mark.parametrize("zone", ["Etc/GMT-14", "Etc/GMT+12"])  # at any time, one of the two is on another date
+async def test_the_day_is_the_utc_day_whatever_the_databases_time_zone(fresh_db: DbUnderTest, zone: str) -> None:
+    alter = sql.SQL("ALTER DATABASE {} SET timezone TO {}")
+    fresh_db.execute(alter.format(sql.Identifier(fresh_db.name), sql.Literal(zone)))
+    async with process(fresh_db) as store:
+        before = datetime.now(UTC).date()
+        hold = held(await store.hold(KEY, 1.0, 1.0))
+        assert hold.utc_day in {before, datetime.now(UTC).date()}
 
 
 # Several processes, and a restart
@@ -301,10 +339,28 @@ async def test_a_call_that_outlived_its_hold_still_counts_its_cost(pg: PgBudgetS
     assert list(spent(fresh_db).values()) == [0.75]
 
 
+async def test_the_migration_gives_the_app_role_its_access_again_when_it_was_lost(fresh_db: DbUnderTest) -> None:
+    """The default privileges of 001 cover only the tables of the role that ran it."""
+    fresh_db.execute("REVOKE ALL ON llm_budget_spent, llm_budget_holds FROM dure_app")
+    fresh_db.execute((SQL_DIR / "004_llm_budget.sql").read_text())
+    async with process(fresh_db) as store:
+        await store.settle(held(await store.hold(KEY, 1.0, 1.0)), 0.5)
+        await store.settle(held(await store.hold(KEY, 0.5, 1.0)), 0.25)  # adds to the row that is there
+    assert list(spent(fresh_db).values()) == [0.75]
+
+
 # A cancel
 
 
 async def test_a_cancel_while_waiting_for_the_key_holds_nothing(fresh_db: DbUnderTest) -> None:
+    async with process(fresh_db) as store:
+        with key_locked(fresh_db, KEY), anyio.move_on_after(0.3) as limit:
+            _ = await store.hold(KEY, 1.0, 1.0)
+        assert limit.cancelled_caught is True
+        assert isinstance(await store.hold(KEY, 1.0, 1.0), BudgetHold)
+
+
+async def test_a_cancel_while_the_hold_is_written_holds_nothing(fresh_db: DbUnderTest) -> None:
     async with process(fresh_db) as store:
         with table_locked(fresh_db, "llm_budget_holds"), anyio.move_on_after(0.3) as limit:
             _ = await store.hold(KEY, 1.0, 1.0)
@@ -312,26 +368,30 @@ async def test_a_cancel_while_waiting_for_the_key_holds_nothing(fresh_db: DbUnde
         assert isinstance(await store.hold(KEY, 1.0, 1.0), BudgetHold)
 
 
+def slow_hold_commits(db: DbUnderTest) -> None:
+    """Make the COMMIT of a hold take 0.6 s, through a deferred trigger that runs at COMMIT."""
+    db.execute(
+        "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS"
+        " $$ BEGIN PERFORM pg_sleep(0.6); RETURN NULL; END $$"
+    )
+    db.execute(
+        "CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON llm_budget_holds"
+        " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow_commit()"
+    )
+
+
 async def test_a_cancel_during_the_commit_releases_the_hold(fresh_db: DbUnderTest) -> None:
     """The COMMIT goes through although the caller has gone, and nobody would settle the hold."""
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        _ = conn.execute(
-            "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS"
-            " $$ BEGIN PERFORM pg_sleep(0.6); RETURN NULL; END $$"
-        )
-        _ = conn.execute(
-            "CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON llm_budget_holds"
-            " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow_commit()"
-        )
-        _ = conn.execute("CREATE TABLE released (estimate_usd numeric)")
-        _ = conn.execute("GRANT INSERT ON released TO dure_app")
-        _ = conn.execute(
-            "CREATE FUNCTION note_release() RETURNS trigger LANGUAGE plpgsql AS"
-            " $$ BEGIN INSERT INTO released VALUES (OLD.estimate_usd); RETURN NULL; END $$"
-        )
-        _ = conn.execute(
-            "CREATE TRIGGER note_release AFTER DELETE ON llm_budget_holds FOR EACH ROW EXECUTE FUNCTION note_release()"
-        )
+    slow_hold_commits(fresh_db)
+    fresh_db.execute("CREATE TABLE released (estimate_usd numeric)")
+    fresh_db.execute("GRANT INSERT ON released TO dure_app")
+    fresh_db.execute(
+        "CREATE FUNCTION note_release() RETURNS trigger LANGUAGE plpgsql AS"
+        " $$ BEGIN INSERT INTO released VALUES (OLD.estimate_usd); RETURN NULL; END $$"
+    )
+    fresh_db.execute(
+        "CREATE TRIGGER note_release AFTER DELETE ON llm_budget_holds FOR EACH ROW EXECUTE FUNCTION note_release()"
+    )
     async with process(fresh_db) as store:
         with anyio.move_on_after(0.3) as limit:
             _ = await store.hold(KEY, 1.0, 1.0)
@@ -340,6 +400,26 @@ async def test_a_cancel_during_the_commit_releases_the_hold(fresh_db: DbUnderTes
     # The hold was committed, so the case is exercised, and then released.
     assert fresh_db.query("SELECT estimate_usd::float8 FROM released") == [(1.0,)]
     assert holds(fresh_db) == []
+
+
+async def test_a_release_that_fails_after_a_cancel_is_logged_and_the_cancel_goes_on(
+    fresh_db: DbUnderTest, caplog: pytest.LogCaptureFixture
+) -> None:
+    slow_hold_commits(fresh_db)
+    fresh_db.execute(
+        "CREATE FUNCTION refuse_release() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE 'refused'; END $$"
+    )
+    fresh_db.execute(
+        "CREATE TRIGGER refuse_release BEFORE DELETE ON llm_budget_holds"
+        " FOR EACH ROW EXECUTE FUNCTION refuse_release()"
+    )
+    async with process(fresh_db) as store:
+        with caplog.at_level(logging.WARNING, logger="dure_mem"), anyio.move_on_after(0.3) as limit:
+            _ = await store.hold(KEY, 1.0, 1.0)
+
+    assert limit.cancelled_caught is True
+    assert holds(fresh_db) == [1.0]  # until it expires
+    assert "a cancelled call's hold was not released (StoreError); it expires instead" in caplog.messages
 
 
 async def test_a_settle_finishes_although_the_call_is_cancelled_meanwhile(fresh_db: DbUnderTest) -> None:
@@ -360,11 +440,34 @@ async def test_a_settle_finishes_although_the_call_is_cancelled_meanwhile(fresh_
 # A database that fails
 
 
-async def test_a_lock_wait_that_times_out_holds_nothing_and_is_a_store_error(fresh_db: DbUnderTest) -> None:
+async def test_a_wait_for_the_key_that_times_out_holds_nothing_and_is_a_store_error(fresh_db: DbUnderTest) -> None:
+    async with process(fresh_db, TEST_SETTINGS) as store:
+        with key_locked(fresh_db, KEY), pytest.raises(LockTimeoutError):
+            _ = await store.hold(KEY, 1.0, 1.0)
+    assert holds(fresh_db) == []
+
+
+async def test_a_wait_for_the_table_that_times_out_holds_nothing_and_is_a_store_error(fresh_db: DbUnderTest) -> None:
     async with process(fresh_db, TEST_SETTINGS) as store:
         with table_locked(fresh_db, "llm_budget_holds"), pytest.raises(LockTimeoutError):
             _ = await store.hold(KEY, 1.0, 1.0)
     assert holds(fresh_db) == []
+
+
+async def test_a_settle_that_runs_past_its_bound_fails_and_gives_its_connection_back(
+    fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A call holds its slots until it has settled, so a stalled database must not hold a settle for long."""
+    monkeypatch.setattr(llm_budget, "write_bound_s", short_write_bound)
+    async with process(fresh_db, replace(ONE_CONNECTION, lock_timeout_s=5.0)) as store:
+        hold = held(await store.hold(KEY, 1.0, 1.0))
+        with table_locked(fresh_db, "llm_budget_spent"), pytest.raises(StoreUnavailableError) as e:
+            await store.settle(hold, 0.5)
+        assert isinstance(await store.hold(KEY, 0.0, 1.0), BudgetHold)  # the one connection is back in the pool
+
+    assert e.value.retryable is False
+    assert str(e.value) == "the budget's count did not finish within 0.3 s"
+    assert spent(fresh_db) == {}
 
 
 async def test_a_database_that_is_gone_refuses_the_call(fresh_db: DbUnderTest, caplog: pytest.LogCaptureFixture) -> None:
@@ -385,14 +488,17 @@ async def test_a_database_that_is_gone_refuses_the_call(fresh_db: DbUnderTest, c
     assert len([r for r in caplog.records if r.getMessage().startswith("LLM call not sent: ")]) == 1
 
 
-@pytest.mark.parametrize("usd", [float("nan"), float("inf"), -1.0], ids=["nan", "inf", "negative"])
-async def test_a_cost_that_is_not_an_amount_is_refused_and_keeps_the_hold(
-    pg: PgBudgetStore, fresh_db: DbUnderTest, usd: float
-) -> None:
-    """NaN in the day's count would make every later comparison with the cap meaningless."""
-    hold = held(await pg.hold(KEY, 1.0, 1.0))
-    with pytest.raises(StoreError) as e:
-        await pg.settle(hold, usd)
-    assert e.value.sqlstate == "23514"  # check_violation
-    assert spent(fresh_db) == {}
-    assert holds(fresh_db) == [1.0]
+@pytest.mark.parametrize("usd", ["NaN", "Infinity", "-1"])
+@pytest.mark.parametrize(
+    "insert",
+    [
+        "INSERT INTO llm_budget_spent VALUES (sha256('k'), current_date, %s)",
+        "INSERT INTO llm_budget_holds VALUES (gen_random_uuid(), sha256('k'), current_date, %s, now())",
+    ],
+    ids=["spent", "holds"],
+)
+async def test_the_tables_refuse_what_is_not_an_amount(fresh_db: DbUnderTest, insert: str, usd: str) -> None:
+    """For a writer that is not the store: NaN in a count would make every later comparison with the cap
+    meaningless."""
+    with pytest.raises(psycopg.errors.CheckViolation):
+        fresh_db.execute(insert, usd)

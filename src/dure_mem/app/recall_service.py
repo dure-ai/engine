@@ -44,9 +44,10 @@ CANDIDATE_DEPTH = MAX_K
 
 # Whether a caller may send a recall again after its query embedding failed for this reason. A rate limit may pass on
 # a later try. llm_error is every other provider status, so it covers a 5xx, which may pass, and a 4xx such as a
-# revoked key, which will not; the embedder does not tell the two apart yet. The cost cap counts what this process has
-# spent since it started, so a refused call is refused again until a restart, except for the part of the cap held by
-# calls still running. An unusable answer to the same text is likely to come again.
+# revoked key, which will not; the embedder does not tell the two apart yet. It is also a call that was not sent because
+# the cost cap's store could not be reached, which may pass. The cost cap counts what the calls of one UTC day have
+# cost, so a refused call is refused again until the next day, except for the part of the cap held by calls still
+# running. An unusable answer to the same text is likely to come again.
 _EMBEDDING_RETRYABLE: Mapping[LlmFailureReason, bool] = MappingProxyType(
     {"llm_rate_limited": True, "llm_error": True, "budget_exceeded": False, "invalid_response": False}
 )

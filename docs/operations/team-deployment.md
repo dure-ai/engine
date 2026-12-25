@@ -149,7 +149,7 @@ identity comes from the token, and the proxy does not send them.
 
 `DURE_LLM_BUDGET_USD` caps what model calls, embeddings included, may cost in one **UTC day**. It stops a runaway
 caller; it is not billing. The cost is the engine's own estimate from its price table. Unset, there is no cap, and the
-engine logs a warning at startup.
+engine logs a warning when it sets up its model client.
 
 - **What counts.** The cost of every call made that day, and an estimate for each call still in flight. A call whose
   estimate would pass the cap is not sent. A call that costs more than its estimate can end above the cap; the next one
@@ -157,6 +157,8 @@ engine logs a warning at startup.
 - **It is kept in the database**, in `llm_budget_spent` and `llm_budget_holds`, so a restart does not reset it, and all
   processes that use one API key on one database share one cap. Give them the same value: each compares the shared
   count with its own. The key itself is not stored, only its SHA-256, so a new API key starts the day from zero.
+  `sql/004_llm_budget.sql` creates the tables: apply it before the new version of the engine starts, because without
+  them every model call is refused.
 - **When it is reached**, model calls start again at 00:00 UTC. To go on sooner, raise `DURE_LLM_BUDGET_USD` and restart
   the engine.
 - **When the database cannot be reached, no model call is sent**, with or without a cap: a call that cannot be counted

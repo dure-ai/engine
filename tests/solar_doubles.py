@@ -8,6 +8,7 @@ import json
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from typing import override
 
 import anyio
 
@@ -17,6 +18,7 @@ from dure_mem.infra.upstage.budget import BudgetGuard, MemoryBudgetStore
 from dure_mem.infra.upstage.paid_call import PaidCalls
 from dure_mem.infra.upstage.slots import CallSlots
 from dure_mem.infra.upstage.transport import HttpResponse, Sleep, Transport
+from dure_mem.ports.budget import BudgetHold, OverCap
 from dure_mem.ports.ledger import LedgerRow, LedgerSink
 from tests.blocking import Blocker
 
@@ -139,6 +141,51 @@ class BlockingLedger:
         self.rows.append(row)
         if len(self.rows) == 1:
             await self.blocker.hold()
+
+
+class FailingHold(MemoryBudgetStore):
+    """A budget store that raises error for every hold."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self._error = error
+
+    @override
+    async def hold(self, key_digest: bytes, estimate_usd: float, cap_usd: float | None) -> BudgetHold | OverCap:
+        raise self._error
+
+
+class FailingSettle(MemoryBudgetStore):
+    """A budget store that holds, and raises error for every settle."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self._error = error
+
+    @override
+    async def settle(self, hold: BudgetHold, spent_usd: float) -> None:
+        raise self._error
+
+
+class StalledSettle(MemoryBudgetStore):
+    """A budget store whose settle waits until it is cancelled, as one does that ran out of its bound under a cancel."""
+
+    @override
+    async def settle(self, hold: BudgetHold, spent_usd: float) -> None:
+        await anyio.sleep_forever()
+
+
+class DigestKeeping(MemoryBudgetStore):
+    """A budget store that keeps the key digests it was asked to hold for."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.digests: list[bytes] = []
+
+    @override
+    async def hold(self, key_digest: bytes, estimate_usd: float, cap_usd: float | None) -> BudgetHold | OverCap:
+        self.digests.append(key_digest)
+        return await super().hold(key_digest, estimate_usd, cap_usd)
 
 
 @dataclass(frozen=True)

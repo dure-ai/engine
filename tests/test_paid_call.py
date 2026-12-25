@@ -10,6 +10,7 @@ before a slot, what a cancel at each point of a call charges and writes, and tha
 | the body written whole, waiting for the response  | yes   | charged     | written    |
 """
 
+import hashlib
 import inspect
 import logging
 import re
@@ -50,10 +51,14 @@ from tests.solar_doubles import (
     PROMPT_HMAC,
     SCOPE,
     BlockingLedger,
+    DigestKeeping,
+    FailingHold,
+    FailingSettle,
     Gate,
     Hang,
     Rig,
     Script,
+    StalledSettle,
     Unsent,
     cancel_when_blocked,
     rig,
@@ -190,14 +195,14 @@ async def test_from_settings_takes_the_key_the_cap_and_the_limits_from_the_setti
 
     endpoint = UpstageEndpoint("settings-key")
     settings = LlmSettings(endpoint, budget_usd=0.0, max_concurrent_per_org=1, max_concurrent_per_key=1)
-    calls = PaidCalls.from_settings(
-        settings, budget_store=MemoryBudgetStore(), ledger=keep, transport=script, clock=lambda: NOW
-    )
+    store = DigestKeeping()
+    calls = PaidCalls.from_settings(settings, budget_store=store, ledger=keep, transport=script, clock=lambda: NOW)
 
     with pytest.raises(LlmUnavailableError) as e:
         await calls.run(request(), read)
 
     assert e.value.reason == "budget_exceeded"  # the cap of 0.0 came from the settings
+    assert store.digests == [hashlib.sha256(b"settings-key").digest()]  # the budget counts for the settings' key
     calls.check_key("settings-key")
 
 
@@ -468,13 +473,9 @@ async def test_a_ledger_write_that_a_cancel_cuts_off_is_logged_and_the_cancel_go
 
 
 async def test_a_call_whose_budget_cannot_be_read_is_not_sent():
-    class Gone(MemoryBudgetStore):
-        @override
-        async def hold(self, key_digest: bytes, estimate_usd: float, cap_usd: float | None) -> BudgetHold | OverCap:
-            raise StoreUnavailableError("no database connection became free in time", retryable=True)
-
     script = Script(ANSWER)
-    r = rig(script, now=NOW, budget=Gone())
+    gone = StoreUnavailableError("no database connection became free in time", retryable=True)
+    r = rig(script, now=NOW, budget=FailingHold(gone))
 
     with pytest.raises(LlmUnavailableError) as e:
         await r.calls.run(request(), read)
@@ -485,12 +486,8 @@ async def test_a_call_whose_budget_cannot_be_read_is_not_sent():
 
 
 async def test_an_answer_whose_cost_cannot_be_counted_is_kept_with_its_row():
-    class Lost(MemoryBudgetStore):
-        @override
-        async def settle(self, hold: BudgetHold, spent_usd: float) -> None:
-            raise StoreUnavailableError("the database connection was lost", retryable=False)
-
-    r = rig(Script(ANSWER), now=NOW, budget=Lost())
+    lost = StoreUnavailableError("the database connection was lost", retryable=False)
+    r = rig(Script(ANSWER), now=NOW, budget=FailingSettle(lost))
 
     paid = await r.calls.run(request(), read)
 
@@ -500,13 +497,7 @@ async def test_an_answer_whose_cost_cannot_be_counted_is_kept_with_its_row():
 
 async def test_a_call_whose_settle_is_cut_off_by_a_cancel_still_writes_its_row():
     """PgBudgetStore lets a pending cancel win once its bound runs out, as the ledger sink does."""
-
-    class Stalled(MemoryBudgetStore):
-        @override
-        async def settle(self, hold: BudgetHold, spent_usd: float) -> None:
-            await anyio.sleep_forever()
-
-    r = rig(Hang(written=True), now=NOW, budget=Stalled())
+    r = rig(Hang(written=True), now=NOW, budget=StalledSettle())
 
     await cancel_when_blocked(lambda: r.calls.run(request(), read))
 

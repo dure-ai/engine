@@ -8,7 +8,7 @@ One clock decides for every process: the day and the expiry of a hold are read f
 
 import logging
 import time
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date
@@ -22,7 +22,7 @@ from dure_mem.config import PoolSettings
 from dure_mem.errors import StoreError
 from dure_mem.infra.postgres.pool import AsyncPool
 from dure_mem.infra.postgres.session import Session, begin, finish_shielded, pooled, write_bound_s
-from dure_mem.ports.budget import BudgetHold, OverCap
+from dure_mem.ports.budget import BudgetHold, OverCap, checked_usd
 
 logger = logging.getLogger(__name__)
 
@@ -91,23 +91,23 @@ class PgBudgetStore:
 
     async def hold(self, key_digest: bytes, estimate_usd: float, cap_usd: float | None) -> BudgetHold | OverCap:
         hold_id = uuid4()
+        params = {
+            "hold_id": hold_id,
+            "key": key_digest,
+            "estimate": checked_usd("estimate_usd", estimate_usd),
+            "cap": cap_usd,
+        }
         held: BudgetHold | None = None
-        committed = False
-
-        def note_commit() -> None:
-            nonlocal committed
-            committed = True
-
         try:
-            async with self._transaction(note_commit) as session:
+            async with self._transaction() as session:
                 _ = await session.run(_LOCK_KEY, {"key": key_digest})
-                params = {"hold_id": hold_id, "key": key_digest, "estimate": estimate_usd, "cap": cap_usd}
                 [counted] = await session.rows(_HOLD, params, _Counted)
                 if counted.utc_day is not None:
                     held = BudgetHold(hold_id, key_digest, counted.utc_day)
         except anyio.get_cancelled_exc_class():
-            # The cancel arrived during the COMMIT, which then went through: the call will not be made.
-            if committed and held is not None:
+            # The hold was written and the cancel arrived during its COMMIT, so it may be there for a call that will
+            # not be made. Where the COMMIT did not go through, there is nothing to release and this changes nothing.
+            if held is not None:
                 await self._release(held)
             raise
         return OverCap(counted.committed_usd) if held is None else held
@@ -116,12 +116,11 @@ class PgBudgetStore:
         """Shielded (session.finish_shielded), so a call cancelled after its request went out is still counted. Not
         retried: a connection lost during the COMMIT may have committed it, and a second one would count the cost
         twice."""
-        await finish_shielded(
-            partial(self._write_settled, hold, spent_usd), bound_s=self._settle_bound_s, what="the budget's count"
-        )
+        write = partial(self._write_settled, hold, checked_usd("spent_usd", spent_usd))
+        await finish_shielded(write, bound_s=self._settle_bound_s, what="the budget's count")
 
     async def _write_settled(self, hold: BudgetHold, spent_usd: float) -> None:
-        async with self._transaction(_nothing_to_report) as session:
+        async with self._transaction() as session:
             params = {"hold_id": hold.hold_id, "key": hold.key_digest, "utc_day": hold.utc_day, "spent": spent_usd}
             _ = await session.run(_SETTLE, params)
 
@@ -133,9 +132,9 @@ class PgBudgetStore:
             logger.warning("a cancelled call's hold was not released (%s); it expires instead", type(e).__name__)
 
     @asynccontextmanager
-    async def _transaction(self, committed: Callable[[], None]) -> AsyncGenerator[Session]:
-        """One write transaction, in READ COMMITTED whatever the server's default. It commits when the block ends,
-        calling committed once the COMMIT has succeeded, and rolls back when the block raises or is cancelled."""
+    async def _transaction(self) -> AsyncGenerator[Session]:
+        """One write transaction, in READ COMMITTED whatever the server's default. It commits when the block ends and
+        rolls back when the block raises or is cancelled."""
         async with pooled(self._pool, "write") as conn:
             await begin(conn, "write")
             deadline = time.monotonic() + self._transaction_timeout_s
@@ -145,8 +144,8 @@ class PgBudgetStore:
             except BaseException:
                 session.abort()
                 raise
-            await session.commit(committed)
+            await session.commit(_nothing_to_report)
 
 
 def _nothing_to_report() -> None:
-    """A settled hold is nobody's write to resend."""
+    """Neither a hold nor its settle is a write that a caller could send twice."""

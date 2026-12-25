@@ -4,6 +4,7 @@ The cap covers one UTC day of one key. Against it count what the day's calls hav
 flight, the estimate held for it. The counts are an internal measurement that stops a runaway caller, not billing.
 """
 
+import math
 from dataclasses import dataclass
 from datetime import date
 from typing import Protocol
@@ -27,14 +28,23 @@ class OverCap:
     committed_usd: float
 
 
+def checked_usd(name: str, usd: float) -> float:
+    """usd, or a ValueError when it is not an amount: a finite number >= 0. NaN compares false with everything, so one
+    in the counts would switch the cap off."""
+    if not (math.isfinite(usd) and usd >= 0):
+        raise ValueError(f"{name} must be a finite number >= 0, got {usd!r}")
+    return usd
+
+
 class BudgetStore(Protocol):
-    """Every implementation keeps the counts of each key_digest apart. A database failure leaves as a StoreError."""
+    """Every implementation keeps the counts of each key_digest apart. A database failure leaves as a StoreError. An
+    estimate or a cost that is not an amount (checked_usd) is a ValueError, and changes nothing."""
 
     async def hold(self, key_digest: bytes, estimate_usd: float, cap_usd: float | None) -> BudgetHold | OverCap:
         """Count estimate_usd against today's cap, unless that would pass cap_usd; None never refuses. Checking and
         counting are one step for every process on the store, so two calls cannot both take the last of the cap. When
-        this raises, a cancel included, nothing is held; only a connection lost during the write can leave a hold
-        behind, and a hold nobody settles stops counting after a bound."""
+        this raises, a cancel included, nothing is held, unless the outcome of its write is unknown or the hold could
+        not be released again; a hold nobody settles stops counting after a bound."""
         ...
 
     async def settle(self, hold: BudgetHold, spent_usd: float) -> None:
