@@ -1,7 +1,5 @@
 """The database password never reaches an exception, a traceback or a log line."""
 
-import traceback
-
 import psycopg
 import pytest
 from psycopg import conninfo
@@ -10,12 +8,7 @@ from dure_mem.config import DbSettings, DbUrl
 from dure_mem.errors import DbConnectError
 from dure_mem.infra.postgres.connection import connect
 from tests.db import DbUnderTest
-
-SECRET = "s3cret-Pa55word-xyz"
-
-
-def _assert_hidden(text: str) -> None:
-    assert SECRET not in text
+from tests.redaction import SECRET, assert_hidden, error_texts
 
 
 def test_wrong_password_does_not_leak(fresh_db: DbUnderTest) -> None:
@@ -25,9 +18,7 @@ def test_wrong_password_does_not_leak(fresh_db: DbUnderTest) -> None:
     err = caught.value
     assert "password authentication failed" in str(err)
     assert err.__suppress_context__
-    _assert_hidden(str(err))
-    _assert_hidden(repr(err))
-    _assert_hidden("".join(traceback.format_exception(err)))
+    assert_hidden(*error_texts(err))
 
 
 def test_a_password_that_matches_a_word_does_not_garble_the_message(fresh_db: DbUnderTest) -> None:
@@ -58,8 +49,7 @@ def test_url_the_driver_echoes_does_not_leak() -> None:
         psycopg.connect(url)
     with pytest.raises(DbConnectError) as caught:
         connect(url)
-    _assert_hidden(str(caught.value))
-    _assert_hidden("".join(traceback.format_exception(caught.value)))
+    assert_hidden(*error_texts(caught.value))
 
 
 def test_connect_marks_a_server_that_does_not_answer_as_retryable() -> None:
@@ -91,8 +81,7 @@ def test_connect_marks_a_url_that_cannot_be_used_as_not_retryable(url: str) -> N
 def test_settings_repr_and_redacted_url_hide_the_password() -> None:
     url = DbUrl(f"postgresql://dure_app:{SECRET}@db.internal:5432/dure")
     settings = DbSettings(app=url)
-    _assert_hidden(repr(settings))
-    _assert_hidden(str(settings))
+    assert_hidden(repr(settings), str(settings))
     assert url.redacted() == "dure_app@db.internal:5432/dure"
 
 

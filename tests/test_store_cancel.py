@@ -21,7 +21,6 @@ from tests.store_db import (
     Seeded,
     app_backends_waiting_on_a_lock,
     caller,
-    migrator_rows,
     open_store,
     pointer_locked,
     wait_for,
@@ -48,7 +47,7 @@ async def test_a_cancel_between_statements_rolls_back_the_write(seeded: Seeded) 
                 await anyio.sleep_forever()
 
     assert limit.cancelled_caught is True
-    assert migrator_rows(seeded.db, "SELECT record_id FROM raw_records") == []
+    assert seeded.db.query("SELECT record_id FROM raw_records") == []
 
 
 async def test_a_cancel_between_statements_returns_the_connection_to_the_pool(seeded: Seeded) -> None:
@@ -164,7 +163,7 @@ async def test_a_cancel_during_commit_waits_for_the_commit_to_finish(slow_commit
         waited = time.monotonic() - started
 
     assert waited >= 0.5
-    assert len(migrator_rows(slow_commit.db, "SELECT record_id FROM raw_records")) == 1
+    assert len(slow_commit.db.query("SELECT record_id FROM raw_records")) == 1
     assert reported == [None]
     assert limit.cancelled_caught is True
 
@@ -203,7 +202,7 @@ async def test_a_commit_nobody_cancels_is_not_cut_short_by_the_bound(
         _ = await uow.records.add(RECORD)
 
     assert reported == [None]
-    assert len(migrator_rows(slow_commit.db, "SELECT record_id FROM raw_records")) == 1
+    assert len(slow_commit.db.query("SELECT record_id FROM raw_records")) == 1
 
 
 # A rollback that does not finish
@@ -232,7 +231,7 @@ async def test_a_rollback_that_does_not_finish_in_time_closes_the_connection(
 
     assert release > 0
     assert stats.get("returns_bad", 0) == 1
-    assert migrator_rows(seeded.db, "SELECT record_id FROM raw_records") == []
+    assert seeded.db.query("SELECT record_id FROM raw_records") == []
 
 
 # Cleanup that fails or stalls
@@ -285,7 +284,7 @@ async def test_a_rollback_that_raises_does_not_replace_the_error_of_the_block(
             release = await uow.releases.current_id()
 
     assert release > 0
-    assert migrator_rows(seeded.db, "SELECT record_id FROM raw_records") == []
+    assert seeded.db.query("SELECT record_id FROM raw_records") == []
 
 
 # Locks
@@ -308,8 +307,7 @@ async def test_no_advisory_lock_is_held_once_a_transaction_ends(seeded: Seeded) 
         async with store.write_tx(caller()) as uow:
             await uow.records.lock_content(SCOPE, DIGEST)
 
-        held = migrator_rows(
-            seeded.db,
+        held = seeded.db.query(
             "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'"
             " AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
         )

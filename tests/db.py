@@ -10,12 +10,36 @@ from psycopg import conninfo, sql
 
 SQL_DIR = Path(__file__).resolve().parents[1] / "sql"
 
+# A statement a test runs: text it wrote or built, or one composed with psycopg.sql.
+type Statement = str | sql.SQL | sql.Composed
+
 
 @dataclass(frozen=True)
 class DbUnderTest:
+    """One test's database, with the URL of each role, and the one-statement queries a test checks or arranges it
+    with."""
+
     name: str
     migrator_url: str
     app_url: str
+
+    def query(self, statement: Statement, *params: object) -> list[tuple[object, ...]]:
+        """The rows of one statement, run as the migration role in a session of its own and committed."""
+        with self._migrator_session() as conn:
+            return conn.execute(self._query_text(statement), params).fetchall()
+
+    def execute(self, statement: Statement, *params: object) -> None:
+        """query, for a statement that returns no rows."""
+        with self._migrator_session() as conn:
+            _ = conn.execute(self._query_text(statement), params)
+
+    def _migrator_session(self) -> psycopg.Connection:
+        return psycopg.connect(self.migrator_url, autocommit=True)
+
+    @staticmethod
+    def _query_text(statement: Statement) -> bytes | sql.SQL | sql.Composed:
+        # psycopg types query text as LiteralString; a statement a test builds is any str, so it goes as bytes.
+        return statement.encode() if isinstance(statement, str) else statement
 
 
 def with_db(url: str, dbname: str, **override: str) -> str:

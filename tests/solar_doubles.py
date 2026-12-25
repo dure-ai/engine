@@ -18,6 +18,7 @@ from dure_mem.infra.upstage.paid_call import PaidCalls
 from dure_mem.infra.upstage.slots import CallSlots
 from dure_mem.infra.upstage.transport import HttpResponse, Sleep, Transport
 from dure_mem.ports.ledger import LedgerRow, LedgerSink
+from tests.blocking import Blocker
 
 SCOPE = ScopeRef("org-1", "team", "team-a")
 PROMPT_HMAC = hmac_sha256(b"test-hmac-key")
@@ -72,11 +73,11 @@ class Script:
 
 
 class Gate:
-    """A Transport that holds every call, once its body is sent, until release is set, and counts the calls in flight
-    per org. org_of reads the org from the request; answer makes the response."""
+    """A Transport that holds every call, once its body is sent, until blocker is released, and counts the calls in
+    flight per org. org_of reads the org from the request; answer makes the response."""
 
     def __init__(self, org_of: Callable[[Request], str], answer: Callable[[Request], HttpResponse]) -> None:
-        self.release = anyio.Event()
+        self.blocker = Blocker()
         self._org_of = org_of
         self._answer = answer
         self.in_flight: dict[str, int] = {}
@@ -95,7 +96,7 @@ class Gate:
         self.total += 1
         self.peak_total = max(self.peak_total, self.total)
         try:
-            await self.release.wait()
+            await self.blocker.hold()
         finally:
             self.in_flight[org] -= 1
             self.total -= 1
@@ -128,16 +129,16 @@ async def cancel_when_blocked(run: Callable[[], Coroutine[object, object, object
 
 
 class BlockingLedger:
-    """A ledger that keeps its rows and holds the first row's write until release is set."""
+    """A ledger that keeps its rows and holds the first row's write until blocker is released."""
 
     def __init__(self) -> None:
         self.rows: list[LedgerRow] = []
-        self.release = anyio.Event()
+        self.blocker = Blocker()
 
     async def __call__(self, row: LedgerRow) -> None:
         self.rows.append(row)
         if len(self.rows) == 1:
-            await self.release.wait()
+            await self.blocker.hold()
 
 
 @dataclass(frozen=True)

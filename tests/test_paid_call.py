@@ -147,7 +147,7 @@ async def test_an_answer_is_charged_its_usage_and_its_row_written_once_the_slots
         tg.start_soon(call)
         await wait_all_tasks_blocked()  # the first call waits in its ledger write
         assert await answered(r, within_s=2.0)
-        ledger.release.set()
+        ledger.blocker.release()
 
     assert [result.row for result in results] == [row_of(FIVE_EACH, FIVE_EACH_USD)]
     assert ledger.rows == [row_of(FIVE_EACH, FIVE_EACH_USD)] * 2
@@ -587,7 +587,7 @@ async def test_a_call_with_too_little_time_left_does_not_wait_for_a_slot():
         tg.start_soon(r.calls.run, request(), read)
         await wait_all_tasks_blocked()
         await short()
-        gate.release.set()
+        gate.blocker.release()
 
     assert [type(e) for e in failed] == [NoTimeForCallError]
 
@@ -632,7 +632,7 @@ async def test_a_call_that_runs_short_while_waiting_for_its_slot_does_not_send()
                 inner.start_soon(second)
                 await wait_all_tasks_blocked()  # the second call waits for the key slot
                 limit.deadline = anyio.current_time() + 2  # under the 5 s it needs
-                gate.release.set()
+                gate.blocker.release()
 
     assert [type(e) for e in refused] == [NoTimeForCallError]
     assert gate.peak_total == 1

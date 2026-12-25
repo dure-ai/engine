@@ -30,7 +30,6 @@ from tests.store_db import (
     TEST_SETTINGS,
     app_backends_waiting_on_a_lock,
     default_to_repeatable_read,
-    migrator_rows,
     open_test_pool,
     slow_inserts,
     table_locked,
@@ -80,7 +79,7 @@ def held(result: BudgetHold | OverCap) -> BudgetHold:
 
 def spent(db: DbUnderTest) -> dict[date, float]:
     """The cost counted per UTC day, over all keys."""
-    rows = migrator_rows(db, "SELECT utc_day, sum(spent_usd)::float8 FROM llm_budget_spent GROUP BY utc_day")
+    rows = db.query("SELECT utc_day, sum(spent_usd)::float8 FROM llm_budget_spent GROUP BY utc_day")
     return {day: usd for day, usd in rows if isinstance(day, date) and isinstance(usd, float)}
 
 
@@ -88,7 +87,7 @@ def holds(db: DbUnderTest) -> list[float]:
     """The estimates held, expired ones that nobody has removed included."""
     return [
         usd
-        for (usd,) in migrator_rows(db, "SELECT estimate_usd::float8 FROM llm_budget_holds")
+        for (usd,) in db.query("SELECT estimate_usd::float8 FROM llm_budget_holds")
         if isinstance(usd, float)
     ]
 
@@ -273,7 +272,7 @@ EXPIRE = "UPDATE llm_budget_holds SET expires_at = now() - interval '1 second'"
 
 async def test_a_hold_is_kept_for_fifteen_minutes(pg: PgBudgetStore, fresh_db: DbUnderTest) -> None:
     _ = held(await pg.hold(KEY, 1.0, 1.0))
-    [(seconds,)] = migrator_rows(fresh_db, "SELECT extract(epoch FROM expires_at - now())::float8 FROM llm_budget_holds")
+    [(seconds,)] = fresh_db.query("SELECT extract(epoch FROM expires_at - now())::float8 FROM llm_budget_holds")
     assert isinstance(seconds, float)
     assert 15 * 60 - 30 < seconds <= 15 * 60
 
@@ -339,7 +338,7 @@ async def test_a_cancel_during_the_commit_releases_the_hold(fresh_db: DbUnderTes
 
     assert limit.cancelled_caught is True
     # The hold was committed, so the case is exercised, and then released.
-    assert migrator_rows(fresh_db, "SELECT estimate_usd::float8 FROM released") == [(1.0,)]
+    assert fresh_db.query("SELECT estimate_usd::float8 FROM released") == [(1.0,)]
     assert holds(fresh_db) == []
 
 

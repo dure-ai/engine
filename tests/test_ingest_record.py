@@ -32,6 +32,7 @@ from dure_mem.ports.llm import ExtractedClaimDraft, Extraction, LlmPort
 from dure_mem.ports.store import Lease, LiveRecord, NewRecord, RecordWriter
 from tests.async_barrier import Barrier
 from tests.auth_world import MemoryAudit
+from tests.blocking import Blocker
 from tests.db import DbUnderTest
 from tests.solar_doubles import API_KEY, PROMPT_HMAC, Script, rig
 from tests.store_db import Seeded, caller, default_to_repeatable_read, open_store, slow_commits_of
@@ -59,13 +60,8 @@ def service(store: PgStore, llm: LlmPort | None = None, audit: MemoryAudit | Non
     return IngestService(store, llm or FakeLlm(claims=[claim()]), HashEmbedder(), audit or MemoryAudit(), KEY)
 
 
-def rows(seeded: Seeded, query: str, params: Sequence[object] = ()) -> list[tuple[object, ...]]:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        return conn.execute(query, params).fetchall()  # pyright: ignore[reportArgumentType]
-
-
 def record_count(seeded: Seeded) -> int:
-    return len(rows(seeded, "SELECT record_id FROM raw_records"))
+    return len(seeded.db.query("SELECT record_id FROM raw_records"))
 
 
 def admitted(result: RecordOutcome | Admitted) -> Admitted:
@@ -91,13 +87,13 @@ def test_an_admitted_record_has_a_candidate_left_to_judge() -> None:
 async def test_the_text_is_stored_in_record_blobs(seeded: Seeded, store: PgStore) -> None:
     record_id = admitted(await service(store).record(writer(), TEXT)).record_id
 
-    assert rows(seeded, "SELECT raw_text FROM record_blobs WHERE record_id = %s", [record_id]) == [(TEXT,)]
+    assert seeded.db.query("SELECT raw_text FROM record_blobs WHERE record_id = %s", record_id) == [(TEXT,)]
 
 
 async def test_raw_records_holds_the_content_hmac_and_no_text(seeded: Seeded, store: PgStore) -> None:
     record_id = admitted(await service(store).record(writer(), TEXT)).record_id
 
-    stored = rows(seeded, "SELECT to_jsonb(r)::text, content_hmac FROM raw_records r WHERE record_id = %s", [record_id])
+    stored = seeded.db.query("SELECT to_jsonb(r)::text, content_hmac FROM raw_records r WHERE record_id = %s", record_id)
     assert len(stored) == 1
     row_json, digest = stored[0]
     assert bytes(digest) == content_hmac(KEY.secret, TEXT)  # pyright: ignore[reportArgumentType]
@@ -107,11 +103,10 @@ async def test_raw_records_holds_the_content_hmac_and_no_text(seeded: Seeded, st
 async def test_the_record_names_the_caller_as_author_in_the_callers_team_scope(seeded: Seeded, store: PgStore) -> None:
     record_id = admitted(await service(store).record(writer("bob"), TEXT)).record_id
 
-    found = rows(
-        seeded,
+    found = seeded.db.query(
         "SELECT org_id, scope_type, owner_id, author_principal_id, source_kind, hmac_key_id, ingest_status"
         " FROM raw_records WHERE record_id = %s",
-        [record_id],
+        record_id,
     )
     assert found == [("acme-org", "team", "team-a", "bob", "mcp_record", "test-key-1", "collected")]
 
@@ -125,7 +120,7 @@ async def test_a_personal_record_goes_to_the_callers_own_personal_scope(store: P
 async def test_the_external_doc_id_is_kept_with_the_record(seeded: Seeded, store: PgStore) -> None:
     record_id = admitted(await service(store).record(writer(), TEXT, external_doc_id="doc-7")).record_id
 
-    assert rows(seeded, "SELECT external_doc_id FROM raw_records WHERE record_id = %s", [record_id]) == [("doc-7",)]
+    assert seeded.db.query("SELECT external_doc_id FROM raw_records WHERE record_id = %s", record_id) == [("doc-7",)]
 
 
 async def test_decomposed_hangul_is_stored_in_nfc(seeded: Seeded, store: PgStore) -> None:
@@ -134,7 +129,7 @@ async def test_decomposed_hangul_is_stored_in_nfc(seeded: Seeded, store: PgStore
 
     record_id = admitted(await service(store, llm).record(writer(), unicodedata.normalize("NFD", text))).record_id
 
-    assert rows(seeded, "SELECT raw_text FROM record_blobs WHERE record_id = %s", [record_id]) == [(text,)]
+    assert seeded.db.query("SELECT raw_text FROM record_blobs WHERE record_id = %s", record_id) == [(text,)]
 
 
 async def test_a_composed_quote_is_found_in_decomposed_hangul_input(store: PgStore) -> None:
@@ -213,16 +208,14 @@ async def test_a_submission_that_waited_for_another_of_the_same_text_returns_its
                 tasks.start_soon(waiter)
                 await wait_until_blocked_or_done(fresh_db, lambda: bool(second))
 
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        stored = conn.execute("SELECT record_id FROM raw_records").fetchall()
+    stored = fresh_db.query("SELECT record_id FROM raw_records")
     assert (second, stored) == ([first], [(first,)])
 
 
 async def test_a_discarded_text_sent_again_is_a_new_record(seeded: Seeded, store: PgStore) -> None:
     ingest = service(store)
     first = admitted(await ingest.record(writer(), TEXT)).record_id
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        _ = conn.execute("UPDATE raw_records SET ingest_status = 'discarded' WHERE record_id = %s", [first])
+    seeded.db.execute("UPDATE raw_records SET ingest_status = 'discarded' WHERE record_id = %s", first)
 
     again = admitted(await ingest.record(writer(), TEXT))
 
@@ -233,13 +226,16 @@ async def test_a_discarded_text_sent_again_is_a_new_record(seeded: Seeded, store
 
 
 def tombstone(seeded: Seeded, scope: ScopeRef, text: str) -> None:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        _ = conn.execute(
-            "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, content_hmac, hmac_key_id,"
-            " ingest_status, tombstoned_at, tombstoned_by, tombstone_reason)"
-            " VALUES (%s, %s, %s, 'mcp_record', %s, %s, 'tombstoned', now(), 'alice', 'pii_request')",
-            [scope.org_id, scope.scope_type, scope.owner_id, content_hmac(KEY.secret, text), KEY.key_id],
-        )
+    seeded.db.execute(
+        "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, content_hmac, hmac_key_id,"
+        " ingest_status, tombstoned_at, tombstoned_by, tombstone_reason)"
+        " VALUES (%s, %s, %s, 'mcp_record', %s, %s, 'tombstoned', now(), 'alice', 'pii_request')",
+        scope.org_id,
+        scope.scope_type,
+        scope.owner_id,
+        content_hmac(KEY.secret, text),
+        KEY.key_id,
+    )
 
 
 async def test_a_deleted_text_is_refused_as_suppressed_content(seeded: Seeded, store: PgStore) -> None:
@@ -257,7 +253,7 @@ async def test_a_refused_deleted_text_stores_nothing(seeded: Seeded, store: PgSt
     with pytest.raises(DureError):
         _ = await service(store).record(writer(), TEXT)
 
-    assert rows(seeded, "SELECT count(*) FROM record_blobs") == [(0,)]
+    assert seeded.db.query("SELECT count(*) FROM record_blobs") == [(0,)]
 
 
 async def test_a_deleted_text_does_not_block_another_text_in_the_same_scope(seeded: Seeded, store: PgStore) -> None:
@@ -371,7 +367,7 @@ async def test_a_record_with_every_candidate_dropped_is_judged(seeded: Seeded, s
 
     record_id = (await service(store, llm).record(writer(), TEXT)).record_id
 
-    assert rows(seeded, "SELECT ingest_status FROM raw_records WHERE record_id = %s", [record_id]) == [("judged",)]
+    assert seeded.db.query("SELECT ingest_status FROM raw_records WHERE record_id = %s", record_id) == [("judged",)]
 
 
 async def test_a_dropped_candidate_is_never_judged(store: PgStore) -> None:
@@ -391,12 +387,12 @@ async def test_a_quote_that_differs_only_in_spacing_is_not_found(store: PgStore)
 
 
 async def test_a_suppressed_quote_is_dropped(seeded: Seeded, store: PgStore) -> None:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        _ = conn.execute(
-            "INSERT INTO suppressed_hmacs (org_id, scope_type, owner_id, quote_norm_hmac, hmac_key_id, reason)"
-            " VALUES ('acme-org', 'team', 'team-a', %s, %s, 'retracted')",
-            [quote_norm_hmac(KEY.secret, QUOTE), KEY.key_id],
-        )
+    seeded.db.execute(
+        "INSERT INTO suppressed_hmacs (org_id, scope_type, owner_id, quote_norm_hmac, hmac_key_id, reason)"
+        " VALUES ('acme-org', 'team', 'team-a', %s, %s, 'retracted')",
+        quote_norm_hmac(KEY.secret, QUOTE),
+        KEY.key_id,
+    )
 
     result = outcome(await service(store).record(writer(), TEXT))
 
@@ -404,12 +400,12 @@ async def test_a_suppressed_quote_is_dropped(seeded: Seeded, store: PgStore) -> 
 
 
 async def test_a_quote_suppressed_in_another_scope_is_kept(seeded: Seeded, store: PgStore) -> None:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        _ = conn.execute(
-            "INSERT INTO suppressed_hmacs (org_id, scope_type, owner_id, quote_norm_hmac, hmac_key_id, reason)"
-            " VALUES ('acme-org', 'team', 'team-b', %s, %s, 'retracted')",
-            [quote_norm_hmac(KEY.secret, QUOTE), KEY.key_id],
-        )
+    seeded.db.execute(
+        "INSERT INTO suppressed_hmacs (org_id, scope_type, owner_id, quote_norm_hmac, hmac_key_id, reason)"
+        " VALUES ('acme-org', 'team', 'team-b', %s, %s, 'retracted')",
+        quote_norm_hmac(KEY.secret, QUOTE),
+        KEY.key_id,
+    )
 
     result = admitted(await service(store).record(writer(), TEXT))
 
@@ -512,10 +508,9 @@ async def test_an_llm_failure_queues_the_record_with_its_reason(
 async def test_an_llm_failure_leaves_the_record_judging_pending(seeded: Seeded, store: PgStore) -> None:
     record_id = (await service(store, FakeLlm(fail_with="llm_rate_limited")).record(writer(), TEXT)).record_id
 
-    found = rows(
-        seeded,
+    found = seeded.db.query(
         "SELECT ingest_status, last_error_code, next_retry_at IS NOT NULL FROM raw_records WHERE record_id = %s",
-        [record_id],
+        record_id,
     )
     assert found == [("judging_pending", "llm_rate_limited", True)]
 
@@ -523,13 +518,13 @@ async def test_an_llm_failure_leaves_the_record_judging_pending(seeded: Seeded, 
 async def test_an_invalid_response_is_not_scheduled_for_a_timed_retry(seeded: Seeded, store: PgStore) -> None:
     record_id = (await service(store, FakeLlm(fail_with="invalid_response")).record(writer(), TEXT)).record_id
 
-    assert rows(seeded, "SELECT next_retry_at FROM raw_records WHERE record_id = %s", [record_id]) == [(None,)]
+    assert seeded.db.query("SELECT next_retry_at FROM raw_records WHERE record_id = %s", record_id) == [(None,)]
 
 
 async def test_an_llm_failure_keeps_the_text(seeded: Seeded, store: PgStore) -> None:
     record_id = (await service(store, FakeLlm(fail_with="llm_error")).record(writer(), TEXT)).record_id
 
-    assert rows(seeded, "SELECT raw_text FROM record_blobs WHERE record_id = %s", [record_id]) == [(TEXT,)]
+    assert seeded.db.query("SELECT raw_text FROM record_blobs WHERE record_id = %s", record_id) == [(TEXT,)]
 
 
 async def test_an_llm_failure_never_proceeds_to_judging(store: PgStore) -> None:
@@ -587,7 +582,7 @@ async def test_too_little_time_for_the_extraction_ends_the_lease_and_tells_the_c
         "and the same call may be sent again"
     )
     assert script.sent == []
-    assert rows(seeded, "SELECT ingest_status, last_error_code, next_retry_at <= now() FROM raw_records") == [
+    assert seeded.db.query("SELECT ingest_status, last_error_code, next_retry_at <= now() FROM raw_records") == [
         ("collected", None, True)
     ]
 
@@ -642,7 +637,7 @@ async def test_a_resend_with_enough_time_takes_the_record_over_and_extracts(seed
     short = Script()
     with pytest.raises(DureError):
         await record_with_seconds_left(store, solar_on(short), 4)
-    (first,) = rows(seeded, "SELECT record_id FROM raw_records")
+    (first,) = seeded.db.query("SELECT record_id FROM raw_records")
 
     enough = Script(extracted(QUOTE))
     again = admitted(await record_with_seconds_left(store, solar_on(enough), 60))
@@ -724,7 +719,7 @@ async def test_another_teams_record_cannot_be_marked(seeded: Seeded, store: PgSt
     async with store.write_tx(writer("bob")) as uow:
         held = await uow.records.mark_judged(lease)
 
-    assert (held, rows(seeded, "SELECT ingest_status FROM raw_records")) == (False, [("collected",)])
+    assert (held, seeded.db.query("SELECT ingest_status FROM raw_records")) == (False, [("collected",)])
 
 
 # Under a REPEATABLE READ server default
@@ -786,9 +781,8 @@ async def test_concurrent_submissions_store_one_record_under_repeatable_read(
             for _ in range(2):
                 tasks.start_soon(submit)
 
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        stored = conn.execute("SELECT count(*) FROM raw_records").fetchone()
-    assert (stored, len(set(ids))) == ((1,), 1)
+    stored = fresh_db.query("SELECT count(*) FROM raw_records")
+    assert (stored, len(set(ids))) == ([(1,)], 1)
 
 
 # A request that stops after its record committed
@@ -817,14 +811,13 @@ async def crash_once(ingest: IngestService) -> None:
 
 
 def expire_leases(seeded: Seeded) -> None:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        _ = conn.execute("UPDATE raw_records SET next_retry_at = now() - interval '1 second'")
+    seeded.db.execute("UPDATE raw_records SET next_retry_at = now() - interval '1 second'")
 
 
 async def test_a_record_left_by_a_stopped_request_keeps_its_lease(seeded: Seeded, store: PgStore) -> None:
     await crash_once(service(store, Crashing()))
 
-    found = rows(seeded, "SELECT ingest_status, next_retry_at > now() FROM raw_records")
+    found = seeded.db.query("SELECT ingest_status, next_retry_at > now() FROM raw_records")
     assert found == [("collected", True)]
 
 
@@ -854,7 +847,7 @@ async def test_the_same_text_after_it_was_attached_is_answered_as_attached(seede
 async def test_the_same_text_after_the_lease_ran_out_takes_the_record_over(seeded: Seeded, store: PgStore) -> None:
     ingest = service(store, Crashing())
     await crash_once(ingest)
-    first = rows(seeded, "SELECT record_id FROM raw_records")
+    first = seeded.db.query("SELECT record_id FROM raw_records")
     expire_leases(seeded)
 
     again = outcome(await ingest.record(writer(), TEXT))
@@ -869,7 +862,7 @@ async def test_a_taken_over_record_finishes_judging(seeded: Seeded, store: PgSto
 
     _ = await ingest.record(writer(), TEXT)
 
-    assert rows(seeded, "SELECT ingest_status, next_retry_at FROM raw_records") == [("judged", None)]
+    assert seeded.db.query("SELECT ingest_status, next_retry_at FROM raw_records") == [("judged", None)]
 
 
 async def test_a_record_whose_lease_is_held_cannot_be_taken_over(store: PgStore) -> None:
@@ -916,7 +909,7 @@ async def test_a_failure_after_the_record_committed_is_logged_with_its_record_id
     with pytest.raises(StoreError):
         _ = await service(store, LosingUpdates(seeded)).record(writer(), TEXT)
 
-    [(record_id,)] = rows(seeded, "SELECT record_id FROM raw_records")
+    [(record_id,)] = seeded.db.query("SELECT record_id FROM raw_records")
     assert error_lines(caplog) == [f"memory_record failed on stored record {record_id}: StoreError"]
 
 
@@ -931,12 +924,12 @@ async def test_the_log_of_a_failure_does_not_repeat_the_text(store: PgStore, cap
 
 
 async def test_the_same_text_again_gets_the_first_answers_drop_reasons(seeded: Seeded, store: PgStore) -> None:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        _ = conn.execute(
-            "INSERT INTO suppressed_hmacs (org_id, scope_type, owner_id, quote_norm_hmac, hmac_key_id, reason)"
-            " VALUES ('acme-org', 'team', 'team-a', %s, %s, 'retracted')",
-            [quote_norm_hmac(KEY.secret, QUOTE), KEY.key_id],
-        )
+    seeded.db.execute(
+        "INSERT INTO suppressed_hmacs (org_id, scope_type, owner_id, quote_norm_hmac, hmac_key_id, reason)"
+        " VALUES ('acme-org', 'team', 'team-a', %s, %s, 'retracted')",
+        quote_norm_hmac(KEY.secret, QUOTE),
+        KEY.key_id,
+    )
     ingest = service(store, FakeLlm(claims=[claim(quote="Deploys stop on Fridays."), claim()]))
     first = outcome(await ingest.record(writer(), TEXT))
 
@@ -991,21 +984,18 @@ def overtaken(seeded: Seeded, store: PgStore) -> Overtaken:
 
 
 class Gate(FakeLlm):
-    """An extraction that signals when it starts, waits until released, then answers as FakeLlm(**answer) would."""
+    """An extraction that waits at blocker until released, then answers as answer would."""
 
     def __init__(self, answer: FakeLlm) -> None:
         super().__init__()
         self._answer: FakeLlm = answer
-        self.started: anyio.Event = anyio.Event()
-        self.release: anyio.Event = anyio.Event()
+        self.blocker: Blocker = Blocker()
 
     @override
     async def extract_claims(
         self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
     ) -> Extraction:
-        self.started.set()
-        with anyio.fail_after(10):
-            await self.release.wait()
+        await self.blocker.hold()
         return await self._answer.extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
 
 
@@ -1025,13 +1015,13 @@ async def late_first_request(
     with anyio.fail_after(10):
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(run, "first", a, first_done)
-            await a.started.wait()
+            await a.blocker.entered()
             expire_leases(seeded)
             tasks.start_soon(run, "second", b, anyio.Event())
-            await b.started.wait()
-            a.release.set()
+            await b.blocker.entered()
+            a.blocker.release()
             await first_done.wait()
-            b.release.set()
+            b.blocker.release()
     return results["first"], results["second"]
 
 
@@ -1041,7 +1031,7 @@ async def test_a_late_llm_failure_does_not_overwrite_the_request_that_took_over(
     )
 
     assert (outcome(late).reason, outcome(second).outcome) == (None, "no_change")
-    assert rows(seeded, "SELECT ingest_status, last_error_code FROM raw_records") == [("judged", None)]
+    assert seeded.db.query("SELECT ingest_status, last_error_code FROM raw_records") == [("judged", None)]
 
 
 async def test_a_late_no_change_does_not_overwrite_the_request_that_took_over(seeded: Seeded, store: PgStore) -> None:
@@ -1050,7 +1040,7 @@ async def test_a_late_no_change_does_not_overwrite_the_request_that_took_over(se
     )
 
     assert (outcome(late).outcome, outcome(second).reason) == ("queued_for_judging", "llm_rate_limited")
-    assert rows(seeded, "SELECT ingest_status, last_error_code FROM raw_records") == [
+    assert seeded.db.query("SELECT ingest_status, last_error_code FROM raw_records") == [
         ("judging_pending", "llm_rate_limited")
     ]
 
@@ -1096,10 +1086,9 @@ async def test_a_lease_that_was_renewed_is_no_longer_held(store: PgStore) -> Non
 async def test_an_expired_lease_nobody_took_over_still_finishes(seeded: Seeded, store: PgStore) -> None:
     lease = admitted(await service(store).record(writer(), TEXT)).lease
     expire_leases(seeded)
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        row = conn.execute("SELECT next_retry_at FROM raw_records").fetchone()
-    assert row is not None
-    expired = replace(lease, until=row[0])
+    [(until,)] = seeded.db.query("SELECT next_retry_at FROM raw_records")
+    assert isinstance(until, datetime)
+    expired = replace(lease, until=until)
 
     async with store.write_tx(writer()) as uow:
         held = await uow.records.mark_judged(expired)
@@ -1128,14 +1117,13 @@ async def finish_renew(records: RecordWriter, lease: Lease) -> bool:
 
 def expire(db: DbUnderTest, lease: Lease) -> Lease:
     """The holder's lease, run out but not yet taken over."""
-    with psycopg.connect(db.migrator_url) as conn:
-        row = conn.execute(
-            "UPDATE raw_records SET next_retry_at = now() - interval '1 second' WHERE record_id = %s"
-            " RETURNING next_retry_at",
-            [lease.record_id],
-        ).fetchone()
-    assert row is not None
-    return replace(lease, until=row[0])
+    [(until,)] = db.query(
+        "UPDATE raw_records SET next_retry_at = now() - interval '1 second' WHERE record_id = %s"
+        " RETURNING next_retry_at",
+        lease.record_id,
+    )
+    assert isinstance(until, datetime)
+    return replace(lease, until=until)
 
 
 async def wait_until_blocked_or_done(db: DbUnderTest, done: Callable[[], bool]) -> None:
@@ -1222,18 +1210,18 @@ async def cancel_during_extraction(
         try:
             _ = await service(store, gate).record(writer(), TEXT)
         except anyio.get_cancelled_exc_class():
-            seen.append("cancelled after the extraction" if gate.release.is_set() else "cancelled")
+            seen.append("cancelled after the extraction" if gate.blocker.released else "cancelled")
             raise
 
     try:
         with anyio.fail_after(10):
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(send)
-                await gate.started.wait()
+                await gate.blocker.entered()
                 between()
                 tasks.cancel_scope.cancel()
     finally:
-        gate.release.set()
+        gate.blocker.release()
     return seen
 
 
@@ -1246,12 +1234,12 @@ async def test_a_cancel_during_extraction_leaves_the_record_collected_with_its_l
 ) -> None:
     _ = await cancel_during_extraction(store, Gate(FakeLlm(claims=[claim()])))
 
-    assert rows(seeded, _LEASE_STATE) == [("collected", None, True)]
+    assert seeded.db.query(_LEASE_STATE) == [("collected", None, True)]
 
 
 async def test_a_resend_after_a_cancel_takes_the_record_over_and_extracts(seeded: Seeded, store: PgStore) -> None:
     _ = await cancel_during_extraction(store, Gate(FakeLlm(claims=[claim()])))
-    [(cancelled_record,)] = rows(seeded, "SELECT record_id FROM raw_records")
+    [(cancelled_record,)] = seeded.db.query("SELECT record_id FROM raw_records")
     llm = FakeLlm(claims=[claim()])
 
     again = admitted(await service(store, llm).record(writer(), TEXT))
@@ -1279,12 +1267,11 @@ async def test_the_llm_call_is_not_waited_for_after_a_cancel(store: PgStore) -> 
 async def test_a_cancel_after_another_request_took_the_record_over_changes_nothing(seeded: Seeded, store: PgStore) -> None:
     # While the cancelled request extracts, its lease is replaced, as a takeover would replace it.
     def take_over() -> None:
-        with psycopg.connect(seeded.db.migrator_url) as conn:
-            _ = conn.execute("UPDATE raw_records SET next_retry_at = now() + interval '1 hour'")
+        seeded.db.execute("UPDATE raw_records SET next_retry_at = now() + interval '1 hour'")
 
     _ = await cancel_during_extraction(store, Gate(FakeLlm(claims=[claim()])), between=take_over)
 
-    assert rows(seeded, "SELECT ingest_status, last_error_code FROM raw_records") == [("collected", None)]
+    assert seeded.db.query("SELECT ingest_status, last_error_code FROM raw_records") == [("collected", None)]
 
 
 async def test_a_release_that_cannot_finish_in_time_lets_the_cancel_through(
@@ -1309,8 +1296,7 @@ async def test_a_release_that_cannot_finish_in_time_lets_the_cancel_through(
     assert seen == ["cancelled"]
     assert waited < LONG_LOCKS.lock_timeout_s
     assert "ran out of time releasing stopped record" in caplog.text
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        assert conn.execute(_LEASE_STATE).fetchall() == [("collected", None, False)]
+    assert fresh_db.query(_LEASE_STATE) == [("collected", None, False)]
 
 
 async def test_a_cancel_right_after_the_claim_commits_still_ends_the_lease(
@@ -1332,7 +1318,7 @@ async def test_a_cancel_right_after_the_claim_commits_still_ends_the_lease(
         scopes.append(scope)
         _ = await service(store).record(writer(), TEXT)
 
-    assert rows(seeded, _LEASE_STATE) == [("collected", None, True)]
+    assert seeded.db.query(_LEASE_STATE) == [("collected", None, True)]
 
 
 # A cancel that arrives during the COMMIT of a write that sets the lease (the claim's, the renewal's): the reviewer's
@@ -1381,7 +1367,7 @@ async def test_a_cancel_during_a_lease_setting_commit_that_goes_through_still_en
     seen = await cancel_during_the_commit_after(store, monkeypatch, method)
 
     assert seen == ["cancelled"]
-    assert rows(seeded, _LEASE_STATE) == [("collected", None, True)]
+    assert seeded.db.query(_LEASE_STATE) == [("collected", None, True)]
 
 
 @pytest.mark.parametrize(("event", "method"), [("INSERT", "add"), ("UPDATE", "renew")], ids=["claim", "renew"])
@@ -1390,7 +1376,7 @@ async def test_a_resend_after_a_cancel_during_a_lease_setting_commit_is_admitted
 ) -> None:
     slow_commits_of(seeded, event)
     _ = await cancel_during_the_commit_after(store, monkeypatch, method)
-    [(cancelled_record,)] = rows(seeded, "SELECT record_id FROM raw_records")
+    [(cancelled_record,)] = seeded.db.query("SELECT record_id FROM raw_records")
     llm = FakeLlm(claims=[claim()])
 
     again = admitted(await service(store, llm).record(writer(), TEXT))
@@ -1418,7 +1404,7 @@ async def test_a_cancel_during_a_renew_commit_that_fails_ends_the_lease_it_held_
     seen = await cancel_during_the_commit_after(store, monkeypatch, "renew")
 
     assert seen == ["cancelled"]
-    assert rows(seeded, _LEASE_STATE) == [("collected", None, True)]
+    assert seeded.db.query(_LEASE_STATE) == [("collected", None, True)]
 
 
 async def test_a_release_that_raises_still_lets_the_cancel_through(

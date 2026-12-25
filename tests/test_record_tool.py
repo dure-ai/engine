@@ -168,8 +168,7 @@ async def test_a_record_that_only_repeats_a_revision_is_answered_without_a_propo
     async with serving(create_app(world.verifier, mcp)) as c:
         result = answer(await call(c, world.issue(scopes=WRITER), {"text": TEXT}))
 
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        sources = conn.execute("SELECT source_record_ids FROM knowledge_revisions").fetchall()
+    sources = fresh_db.query("SELECT source_record_ids FROM knowledge_revisions")
     assert {k: v for k, v in result.items() if k != "record_id"} == {
         "outcome": "dedup_attached",
         "reason": None,
@@ -204,8 +203,7 @@ async def test_a_proposing_step_that_fails_is_logged_with_the_record_id_and_not_
     async with serving(create_app(world.verifier, mcp)) as c:
         result = await call(c, world.issue(scopes=WRITER), {"text": TEXT})
 
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        stored = conn.execute("SELECT record_id FROM raw_records").fetchall()
+    stored = fresh_db.query("SELECT record_id FROM raw_records")
     # The MCP SDK logs the traceback on its own logger; only the engine's own lines are checked here.
     lines = [
         (r.getMessage(), r.exc_info)
@@ -315,8 +313,7 @@ async def test_an_argument_that_names_an_owner_is_refused_and_stores_nothing(
     # The owner of a record's scope comes from the token. No argument names one, so a forged one is not read.
     result = await call(client, world.issue(scopes=WRITER), {"text": TEXT, "owner_id": "team-b"})
 
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        stored = conn.execute("SELECT record_id FROM raw_records").fetchall()
+    stored = fresh_db.query("SELECT record_id FROM raw_records")
     assert (error_code(result), stored) == ("INVALID_ARGUMENT", [])
 
 
@@ -333,12 +330,12 @@ async def test_an_empty_text_is_an_invalid_argument(client: AsyncClient, world: 
 
 
 async def test_a_deleted_text_gets_suppressed_content(client: AsyncClient, world: World, fresh_db: DbUnderTest) -> None:
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        _ = conn.execute(
-            "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, content_hmac, hmac_key_id,"
-            " ingest_status) VALUES ('org-1', 'team', 'team-a', 'mcp_record', %s, %s, 'tombstoned')",
-            [content_hmac(KEY.secret, TEXT), KEY.key_id],
-        )
+    fresh_db.execute(
+        "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, content_hmac, hmac_key_id,"
+        " ingest_status) VALUES ('org-1', 'team', 'team-a', 'mcp_record', %s, %s, 'tombstoned')",
+        content_hmac(KEY.secret, TEXT),
+        KEY.key_id,
+    )
 
     result = await call(client, world.issue(scopes=WRITER), {"text": TEXT})
 
@@ -394,5 +391,4 @@ async def test_a_request_that_hits_the_time_limit_while_proposing_ends_the_lease
 
 def record_state(db: DbUnderTest) -> list[tuple[object, ...]]:
     """(status, whether the lease has ended) of each record."""
-    with psycopg.connect(db.migrator_url) as conn:
-        return conn.execute("SELECT ingest_status, next_retry_at <= now() FROM raw_records").fetchall()
+    return db.query("SELECT ingest_status, next_retry_at <= now() FROM raw_records")
