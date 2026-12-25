@@ -76,9 +76,11 @@ def waiting(  # noqa: PLR0913 - one argument for each column a test may need to 
     age: str = "0 days",
     target: int | None = None,
     status: str = "pending",
+    more_reasons: Sequence[str] = (),
 ) -> int:
     """A change set of a record of its own in scope, written by the migration role and made age ago, with one item
-    that carries the verdict and names target. Returns its id."""
+    that carries the verdict and names target. It waits for reason, which it is listed under, and for more_reasons.
+    Returns its id."""
     [(release,)] = migrator_rows(
         seeded.db, "SELECT current_release_id FROM release_pointers WHERE org_id = %s", scope.org_id
     )
@@ -120,7 +122,7 @@ def waiting(  # noqa: PLR0913 - one argument for each column a test may need to 
         judge_version,
         DIFF_HMAC,
         reason,
-        [reason],
+        [reason, *more_reasons],
         status,
         age,
     )
@@ -139,6 +141,16 @@ def hold(seeded: Seeded, revision_id: int, reason: str = "quote_lost") -> None:
         reason,
         reason,
         reason,
+        revision_id,
+    )
+
+
+def requote(seeded: Seeded, revision_id: int, quote: str) -> None:
+    """Give a seeded revision, whose claim and quote are one text, a quote of its own."""
+    _ = migrator_rows(
+        seeded.db,
+        "UPDATE knowledge_revisions SET quote_text = %s WHERE revision_id = %s RETURNING revision_id",
+        quote,
         revision_id,
     )
 

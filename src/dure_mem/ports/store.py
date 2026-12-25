@@ -420,6 +420,7 @@ class Proposal:
     reason: PendingReason
     reasons: tuple[PendingReason, ...]
     diff_hmac: bytes
+    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -484,20 +485,12 @@ class HeldRevision:
 
 
 @dataclass(frozen=True)
-class Queued:
-    """A proposal in the review queue, as an answer shows it, and when it was made."""
-
-    waiting: Waiting
-    created_at: datetime
-
-
-@dataclass(frozen=True)
 class ReviewQueue:
     """The start of the review queue, in the order a reviewer takes it. read_at is the database's time of the
     read, by which the days a proposal has waited are counted."""
 
     held: tuple[HeldRevision, ...]
-    proposals: tuple[Queued, ...]
+    proposals: tuple[Waiting, ...]
     read_at: datetime
 
 
@@ -506,10 +499,14 @@ class ReviewReader(Protocol):
 
     async def queue(self, scope_types: Collection[ScopeType], limit: int) -> ReviewQueue:
         """What waits in the scopes of scope_types that the transaction may see, which admin review widens to the
-        caller's whole org. Held revisions come first, oldest first. Then the proposals a retract or a delete made,
-        then the others by the verdict each is listed under, in the order of domain.proposals.REVIEW_ORDER, the
-        oldest first within each. At most limit entries in all, counted from the top. Raises ValueError for a limit
-        below 1."""
+        caller's whole org. Held revisions come first, in the order they were made: the store keeps no time of a
+        hold. Then the proposals a retract or a delete made, then the others by the verdict each is listed under, in
+        the order of domain.proposals.REVIEW_ORDER, the oldest first within each. At most limit entries in all,
+        counted from the top, so held revisions alone can fill it.
+
+        Every pending change set, a reconfirm proposal included, must hold its items in the shape a judged one
+        does: one that does not fails the whole read with a StoreError, for every caller whose queue it is in.
+        Raises ValueError for a limit below 1."""
         ...
 
 

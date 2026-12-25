@@ -66,7 +66,6 @@ from dure_mem.ports.store import (
     Opened,
     Proposal,
     ProposalItem,
-    Queued,
     RecalledRevision,
     ReviewQueue,
     Waiting,
@@ -227,11 +226,24 @@ class PgKnowledge:
                     return None
 
 
+_AUDIT_COLUMNS = sql.SQL("(org_id, actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code)")
+
 _AUDIT_INSERT = sql.SQL(
-    """INSERT INTO decision_audit_log
-         (org_id, actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code)
-       VALUES (%(org)s, %(principal)s, %(role)s, %(tool)s, %(target_kind)s, %(target_id)s, %(result)s, %(error_code)s)"""
-)
+    "INSERT INTO decision_audit_log {columns}"
+    " VALUES (%(org)s, %(principal)s, %(role)s, %(tool)s, %(target_kind)s, %(target_id)s, %(result)s, %(error_code)s)"
+).format(columns=_AUDIT_COLUMNS)
+
+# One row for each thing opened, in the order given.
+_ADMIN_REVIEW_INSERT = sql.SQL(
+    "INSERT INTO decision_audit_log {columns}"
+    " SELECT %(org)s, %(principal)s, %(role)s, %(tool)s, kind, target_id, %(result)s, %(error_code)s"
+    " FROM unnest(%(kinds)s::text[], %(ids)s::text[]) WITH ORDINALITY AS opened (kind, target_id, place)"
+    " ORDER BY place"
+).format(columns=_AUDIT_COLUMNS)
+
+_ADMIN_REVIEW_RESULT = "admin_review_used"
+# No error goes with a call that succeeded, and the column takes no NULL.
+_NO_ERROR_CODE = "NONE"
 
 
 @dataclass(frozen=True)
@@ -263,14 +275,6 @@ class PgAuditLog:
             if not opened:
                 return
             caller = self._admission.caller
-            # No error went with a call that succeeded, and the column takes no NULL.
-            query = sql.SQL(
-                "INSERT INTO decision_audit_log"
-                " (org_id, actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code)"
-                " SELECT %(org)s, %(principal)s, %(role)s, %(tool)s, kind, target_id, 'admin_review_used', 'NONE'"
-                " FROM unnest(%(kinds)s::text[], %(ids)s::text[]) WITH ORDINALITY AS opened (kind, target_id, place)"
-                " ORDER BY place"
-            )
             params = {
                 "org": caller.org_id,
                 "principal": caller.principal_id,
@@ -278,8 +282,10 @@ class PgAuditLog:
                 "tool": tool,
                 "kinds": [one.kind for one in opened],
                 "ids": [str(one.target_id) for one in opened],
+                "result": _ADMIN_REVIEW_RESULT,
+                "error_code": _NO_ERROR_CODE,
             }
-            await self._session.run(query, params)
+            await self._session.run(_ADMIN_REVIEW_INSERT, params)
 
 
 # The length of an HMAC-SHA256, the only digest embed_cache keys on.
@@ -897,6 +903,7 @@ class _ProposalRow:
     pending_reason: PendingReason
     reasons: list[object]  # the words of the reasons column
     diff_hmac: bytes
+    created_at: datetime
 
     def to_proposal(self) -> Proposal:
         return Proposal(
@@ -911,14 +918,19 @@ class _ProposalRow:
             reason=self.pending_reason,
             reasons=_reasons(self.pending_reason, self.reasons),
             diff_hmac=self.diff_hmac,
+            created_at=self.created_at,
         )
 
 
 # The columns of a change set that _ProposalRow reads.
 _PROPOSAL_COLUMNS = sql.SQL(
     "change_set_id, record_id, org_id, scope_type, owner_id, base_release_id, previous_change_set_id, items,"
-    " primary_verdict, effective_confidence, pending_reason, reasons, diff_hmac"
+    " primary_verdict, effective_confidence, pending_reason, reasons, diff_hmac, created_at"
 )
+
+# A revision whose quote an answer may show as the target of a proposal: one written twice could let a retracted
+# quote out on one path.
+_SHOWS_QUOTE = sql.SQL("status <> 'retracted' AND quote_text IS NOT NULL")
 
 # The change sets made by judging a record. A reconfirm proposal carries its own judge_version and is none of them.
 _JUDGED = sql.SQL("judge_version <> 'reconfirm-v0'")
@@ -1051,9 +1063,8 @@ class PgProposals:
             return {}
         query = sql.SQL(
             "SELECT revision_id, quote_text FROM knowledge_revisions"
-            " WHERE revision_id = ANY (%(revision_ids)s::bigint[]) AND {scope}"
-            " AND status <> 'retracted' AND quote_text IS NOT NULL"
-        ).format(scope=SAME_SCOPE)
+            " WHERE revision_id = ANY (%(revision_ids)s::bigint[]) AND {scope} AND {shown}"
+        ).format(scope=SAME_SCOPE, shown=_SHOWS_QUOTE)
         params = {**scope_params(scope), "revision_ids": list(revision_ids)}
         return {row.revision_id: row.quote_text for row in await self._session.rows(query, params, _TargetQuote)}
 
@@ -1070,15 +1081,14 @@ class _HeldRow:
     quote_text: str | None
 
     def to_held(self) -> HeldRevision:
-        scope = ScopeRef(self.org_id, self.scope_type, self.owner_id)
         return HeldRevision(
-            self.revision_id, self.knowledge_id, scope, self.hold_reason, self.claim_text, self.quote_text
+            revision_id=self.revision_id,
+            knowledge_id=self.knowledge_id,
+            scope=ScopeRef(self.org_id, self.scope_type, self.owner_id),
+            hold_reason=self.hold_reason,
+            claim_text=self.claim_text,
+            quote_text=self.quote_text,
         )
-
-
-@dataclass(frozen=True)
-class _QueuedRow(_ProposalRow):
-    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -1119,30 +1129,28 @@ class PgReview:
                 _HeldRow,
             )
             left = limit - len(held)
-            rows = await self._proposals(scope, params, left) if left else []
-            proposals = [row.to_proposal() for row in rows]
+            proposals = await self._proposals(scope, params, left) if left else []
             quotes = await self._quotes(scope, scope_params, proposals)
-            queued = [
-                Queued(Waiting(proposal, quotes.get(proposal.change_set_id, {})), row.created_at)
-                for row, proposal in zip(rows, proposals, strict=True)
-            ]
-            return ReviewQueue(tuple(row.to_held() for row in held), tuple(queued), clock.read_at)
+            waiting = tuple(Waiting(proposal, quotes.get(proposal.change_set_id, {})) for proposal in proposals)
+            return ReviewQueue(tuple(row.to_held() for row in held), waiting, clock.read_at)
 
-    async def _proposals(self, scope: sql.SQL, params: Mapping[str, object], limit: int) -> list[_QueuedRow]:
+    async def _proposals(self, scope: sql.SQL, params: Mapping[str, object], limit: int) -> list[Proposal]:
         # The proposals a retract or a delete made come before the judged ones, then the verdict decides.
         query = sql.SQL(
-            "SELECT {columns}, created_at FROM change_sets"
+            "SELECT {columns} FROM change_sets"
             " WHERE {scope} AND scope_type = ANY (%(kinds)s::text[]) AND status = 'pending'"
             " ORDER BY (pending_reason = 'reconfirm_superseded') DESC,"
             " array_position(%(order)s::text[], primary_verdict), created_at, change_set_id LIMIT %(limit)s"
         ).format(columns=_PROPOSAL_COLUMNS, scope=scope)
-        return await self._session.rows(query, {**params, "order": list(REVIEW_ORDER), "limit": limit}, _QueuedRow)
+        rows = await self._session.rows(query, {**params, "order": list(REVIEW_ORDER), "limit": limit}, _ProposalRow)
+        return [row.to_proposal() for row in rows]
 
     async def _quotes(
         self, scope: sql.SQL, scope_params: Mapping[str, object], proposals: Sequence[Proposal]
     ) -> Mapping[int, Mapping[int, str]]:
-        """For each proposal, by its change set id, the quotes of its targets that PgProposals.target_quotes would
-        give: read for all of them at once, and each kept only for a proposal of the scope its revision is in."""
+        """For each proposal, by its change set id, the quotes of its targets in the proposal's own scope, among the
+        scopes the transaction may see: read for all of them at once, and each kept only for a proposal of the scope
+        its revision is in."""
         wanted = {
             item.target_revision_id
             for proposal in proposals
@@ -1153,9 +1161,8 @@ class PgReview:
             return {}
         query = sql.SQL(
             "SELECT revision_id, org_id, scope_type, owner_id, quote_text FROM knowledge_revisions"
-            " WHERE revision_id = ANY (%(revision_ids)s::bigint[]) AND {scope}"
-            " AND status <> 'retracted' AND quote_text IS NOT NULL"
-        ).format(scope=scope)
+            " WHERE revision_id = ANY (%(revision_ids)s::bigint[]) AND {scope} AND {shown}"
+        ).format(scope=scope, shown=_SHOWS_QUOTE)
         rows = await self._session.rows(query, {**scope_params, "revision_ids": sorted(wanted)}, _ScopedQuote)
         found = {row.revision_id: (ScopeRef(row.org_id, row.scope_type, row.owner_id), row.quote_text) for row in rows}
         return {

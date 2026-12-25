@@ -1,23 +1,37 @@
 """memory_pending's use case: who may read the review queue, which scopes each role reads, what an entry shows and the
 rows admin review leaves. On the database."""
 
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
+from dataclasses import replace
+from datetime import UTC, datetime
+from typing import cast
+
 import pytest
 
 from dure_mem.app.candidates import CandidateView
 from dure_mem.app.decision_service import DecisionService, HeldView, PendingQueue, PendingView
 from dure_mem.domain.access import can_see_scope
-from dure_mem.domain.models import CallerPrincipal, ScopeRef
-from dure_mem.domain.text_norm import diff_hash_text
-from dure_mem.errors import DureError
-from dure_mem.infra.postgres.uow import PgStore
+from dure_mem.domain.models import CallerPrincipal, InternalCapability, ScopeRef
+from dure_mem.errors import DureError, StoreError
+from dure_mem.infra.postgres.uow import PgStore, PgUnitOfWork
+from dure_mem.ports.store import HeldRevision, Proposal, ReviewQueue, StorePort, UnitOfWork, Waiting
 from tests.auth_world import MemoryAudit
-from tests.proposal_db import DIFF_HMAC, TEAM_A, TEAM_B, hold, waiting
+from tests.proposal_db import TEAM_A, TEAM_B, hold, requote, waiting
 from tests.store_db import Seeded, buckets, caller, callers, migrator_rows
+from tests.untyped import json_list, json_object
 
 pytestmark = pytest.mark.anyio
 
 ORG = ScopeRef("acme-org", "org", "*")
 PERSONAL = {name: ScopeRef("acme-org", "personal", name) for name in ("alice", "bob", "carol", "dave")}
+
+GLOBEX_TEAM_A = ScopeRef("globex-org", "team", "team-a")
+
+# The diff_hash of proposal_db.DIFF_HMAC, written out.
+DIFF_HASH = "hmac-sha256:202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+
+MONDAY = datetime(2026, 12, 21, 9, 0, tzinfo=UTC)
 
 ALICE = caller(principal="alice")  # admin, team-a
 BOB = caller(principal="bob")  # member, team-a
@@ -25,7 +39,7 @@ CAROL = caller(principal="carol")  # reviewer, team-b
 
 
 async def pending(
-    store: PgStore, by: CallerPrincipal, *, scope: str | None = None, limit: int = 20, audit: MemoryAudit | None = None
+    store: StorePort, by: CallerPrincipal, *, scope: str | None = None, limit: int = 20, audit: MemoryAudit | None = None
 ) -> PendingQueue:
     return await DecisionService(store, audit or MemoryAudit()).pending(by, scope_type=scope, limit=limit)
 
@@ -40,6 +54,14 @@ def review_rows(seeded: Seeded) -> list[tuple[object, ...]]:
         "SELECT actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code"
         " FROM decision_audit_log ORDER BY target_kind, target_id::bigint",
     )
+
+
+def knowledge_id_of(seeded: Seeded, revision_id: int) -> int:
+    [(knowledge_id,)] = migrator_rows(
+        seeded.db, "SELECT knowledge_id FROM knowledge_revisions WHERE revision_id = %s", revision_id
+    )
+    assert isinstance(knowledge_id, int)
+    return knowledge_id
 
 
 def everywhere(seeded: Seeded) -> dict[ScopeRef, tuple[int, int]]:
@@ -74,7 +96,7 @@ async def test_a_members_refusal_is_audited_as_one_of_the_role(store: PgStore) -
     ]
 
 
-async def test_a_member_is_refused_whatever_else_is_wrong_with_the_call(store: PgStore) -> None:
+async def test_the_use_case_refuses_a_member_before_it_checks_the_arguments(store: PgStore) -> None:
     with pytest.raises(DureError) as refused:
         _ = await pending(store, BOB, scope="everything", limit=0)
 
@@ -113,6 +135,31 @@ async def test_a_reviewer_may_not_ask_for_another_kind_of_scope(store: PgStore, 
 
     assert refused.value.error_code == "PERMISSION_DENIED"
     assert [(row.actor_principal_id, row.result) for row in audit.rows] == [("carol", "rejected_role")]
+
+
+@pytest.mark.parametrize(("limit", "field"), [(0, "limit"), (101, "limit")])
+async def test_a_reviewers_arguments_are_checked_before_the_kind_of_scope_they_ask_for(
+    store: PgStore, limit: int, field: str
+) -> None:
+    audit = MemoryAudit()
+
+    with pytest.raises(DureError) as refused:
+        _ = await pending(store, CAROL, scope="org", limit=limit, audit=audit)
+
+    assert (refused.value.error_code, refused.value.field, audit.rows) == ("INVALID_ARGUMENT", field, [])
+
+
+async def test_a_role_with_no_row_in_the_table_of_roles_reads_no_queue(store: PgStore, seeded: Seeded) -> None:
+    _ = waiting(seeded, TEAM_B)
+    auditor = cast(CallerPrincipal, cast(object, _Auditor()))
+
+    with pytest.raises(DureError) as refused:
+        _ = await pending(store, auditor)
+
+    assert (refused.value.error_code, refused.value.message) == (
+        "PERMISSION_DENIED",
+        "the auditor role reads no review queue",
+    )
 
 
 async def test_an_admin_reads_what_waits_anywhere_in_the_org(store: PgStore, seeded: Seeded) -> None:
@@ -174,8 +221,8 @@ async def test_a_scope_that_is_no_kind_of_scope_is_refused(store: PgStore) -> No
     assert (refused.value.error_code, refused.value.field) == ("INVALID_ARGUMENT", "scope")
 
 
-@pytest.mark.parametrize("limit", [0, 101, -5])
-async def test_a_limit_outside_one_to_a_hundred_is_refused(store: PgStore, limit: int) -> None:
+@pytest.mark.parametrize("limit", [0, 101, -5, True])
+async def test_a_limit_that_is_no_count_from_one_to_a_hundred_is_refused(store: PgStore, limit: int) -> None:
     with pytest.raises(DureError) as refused:
         _ = await pending(store, ALICE, limit=limit)
 
@@ -194,11 +241,12 @@ async def test_the_queue_holds_at_most_the_limit(store: PgStore, seeded: Seeded)
 
 async def test_a_waiting_proposal_is_shown_with_what_a_decision_needs(store: PgStore, seeded: Seeded) -> None:
     target = seeded.revisions[TEAM_B]
-    change_set_id = waiting(seeded, TEAM_B, "update", reason="gate_failed", target=target, age="7 days")
+    change_set_id = waiting(seeded, TEAM_B, "update", reason="gate_failed", target=target)
 
-    queue = await pending(store, CAROL)
+    [one] = (await pending(store, CAROL)).pending_change_sets
 
-    assert queue.pending_change_sets == (
+    # The days are counted from fixed times further down: a row made just now is read on the next day at midnight.
+    assert (replace(one, pending_business_days=0),) == (
         PendingView(
             change_set_id=change_set_id,
             scope_type="team",
@@ -206,91 +254,264 @@ async def test_a_waiting_proposal_is_shown_with_what_a_decision_needs(store: PgS
             reason="gate_failed",
             primary_verdict="update",
             effective_confidence=0.5,
-            canon_ahead=False,
-            quote_lost_count=0,
-            pending_business_days=5,
-            diff_hash=diff_hash_text(DIFF_HMAC),
+            pending_business_days=0,
+            diff_hash=DIFF_HASH,
             candidates=(
                 CandidateView(
-                    1, "claim of team-b", "quote of team-b", (), "update", 0.5, None, target, "acme-org/team/team-b"
+                    claim_id=1,
+                    claim_text="claim of team-b",
+                    quote_text="quote of team-b",
+                    conditions=(),
+                    verdict="update",
+                    confidence=0.5,
+                    inconsistency=None,
+                    target_revision_id=target,
+                    target_quote_text="acme-org/team/team-b",
                 ),
             ),
         ),
     )
 
 
-async def test_a_proposal_made_today_has_waited_no_business_day(store: PgStore, seeded: Seeded) -> None:
-    _ = waiting(seeded, TEAM_B)
+async def test_a_proposal_that_waits_for_two_reasons_is_shown_under_the_one_it_is_listed_under(
+    store: PgStore, seeded: Seeded
+) -> None:
+    _ = waiting(seeded, TEAM_B, reason="gate_failed", more_reasons=["auto_mode_off"])
 
     [one] = (await pending(store, CAROL)).pending_change_sets
 
-    assert one.pending_business_days == 0
+    assert one.reason == "gate_failed"
 
 
 async def test_a_held_revision_is_shown_with_its_reason_and_text(store: PgStore, seeded: Seeded) -> None:
     revision = seeded.revisions[TEAM_B]
+    requote(seeded, revision, "the quote that was lost")
     hold(seeded, revision, "quote_lost")
-    [(knowledge_id,)] = migrator_rows(
-        seeded.db, "SELECT knowledge_id FROM knowledge_revisions WHERE revision_id = %s", revision
-    )
-    assert isinstance(knowledge_id, int)
 
     queue = await pending(store, CAROL)
 
     assert queue.held_revisions == (
         HeldView(
-            revision, knowledge_id, "team", "team-b", "quote_lost", "acme-org/team/team-b", "acme-org/team/team-b", None
+            revision_id=revision,
+            knowledge_id=knowledge_id_of(seeded, revision),
+            scope_type="team",
+            owner_id="team-b",
+            hold_reason="quote_lost",
+            claim_text="acme-org/team/team-b",
+            quote_text="the quote that was lost",
         ),
     )
 
 
-async def test_the_answer_has_the_keys_of_the_tools_schema(store: PgStore, seeded: Seeded) -> None:
-    hold(seeded, seeded.revisions[TEAM_B], "source_deleted")
-    change_set_id = waiting(seeded, TEAM_B)
+# The answer of a store that returns a queue of a test's own making
 
-    answer = (await pending(store, CAROL)).to_json()
+
+def proposal_in(scope: ScopeRef, change_set_id: int = 41, *, made: datetime = MONDAY) -> Waiting:
+    return Waiting(
+        Proposal(
+            change_set_id=change_set_id,
+            record_id=7,
+            scope=scope,
+            base_release_id=3,
+            previous_change_set_id=None,
+            items=(),
+            primary_verdict="contradict",
+            effective_confidence=0.5,
+            reason="contradict",
+            reasons=("contradict", "auto_mode_off"),
+            diff_hmac=bytes(range(32, 64)),
+            created_at=made,
+        ),
+        {},
+    )
+
+
+def held_in(scope: ScopeRef, revision_id: int = 9) -> HeldRevision:
+    return HeldRevision(
+        revision_id=revision_id,
+        knowledge_id=5,
+        scope=scope,
+        hold_reason="quote_lost",
+        claim_text="a claim no caller outside its scope may read",
+        quote_text="its quote",
+    )
+
+
+class _Auditor:
+    """A caller with a role the table of roles has no row for, which CallerPrincipal itself refuses to hold."""
+
+    org_id: str = "acme-org"
+    team_id: str = "team-b"
+    principal_id: str = "erin"
+    role: str = "auditor"
+    is_admin: bool = False
+
+
+class _Review:
+    def __init__(self, queue: ReviewQueue) -> None:
+        self._queue: ReviewQueue = queue
+
+    async def queue(self, scope_types: object, limit: int) -> ReviewQueue:
+        return self._queue
+
+
+class _Uow:
+    def __init__(self, queue: ReviewQueue) -> None:
+        self.review: _Review = _Review(queue)
+
+
+class Returning:
+    """The store, with a review queue that holds whatever a test gives it: what a scope filter that went wrong
+    would let through. Writes go to the real store, unless they are made to fail."""
+
+    def __init__(self, store: PgStore, queue: ReviewQueue, *, writes_fail: bool = False) -> None:
+        self._store: PgStore = store
+        self._queue: ReviewQueue = queue
+        self._writes_fail: bool = writes_fail
+
+    async def read[T](
+        self, caller: CallerPrincipal, block: Callable[[UnitOfWork], Awaitable[T]], *, admin_review: bool = False
+    ) -> T:
+        return await block(cast(UnitOfWork, cast(object, _Uow(self._queue))))
+
+    def write_tx(
+        self,
+        caller: CallerPrincipal,
+        *,
+        admin_review: bool = False,
+        internal_capability: InternalCapability | None = None,
+    ) -> AbstractAsyncContextManager[PgUnitOfWork]:
+        if self._writes_fail:
+            raise StoreError("the audit row could not be written")
+        return self._store.write_tx(caller, admin_review=admin_review, internal_capability=internal_capability)
+
+
+def of(*, held: tuple[HeldRevision, ...] = (), proposals: tuple[Waiting, ...] = ()) -> ReviewQueue:
+    return ReviewQueue(held, proposals, read_at=MONDAY)
+
+
+@pytest.mark.parametrize(
+    ("by", "scope", "queue"),
+    [
+        (ALICE, None, of(proposals=(proposal_in(GLOBEX_TEAM_A),))),
+        (ALICE, None, of(held=(held_in(GLOBEX_TEAM_A),))),
+        (CAROL, None, of(proposals=(proposal_in(ORG),))),
+        (CAROL, None, of(held=(held_in(PERSONAL["carol"]),))),
+        (CAROL, None, of(proposals=(proposal_in(TEAM_A),))),
+        (ALICE, "team", of(proposals=(proposal_in(PERSONAL["bob"]),))),
+        (ALICE, "team", of(held=(held_in(ORG),))),
+        (ALICE, None, of(proposals=(proposal_in(TEAM_B), proposal_in(GLOBEX_TEAM_A, 42)))),
+    ],
+    ids=[
+        "an-admin-a-proposal-of-another-org",
+        "an-admin-a-held-revision-of-another-org",
+        "a-reviewer-an-org-proposal",
+        "a-reviewer-their-own-personal-held-revision",
+        "a-reviewer-a-proposal-of-another-team",
+        "an-admin-who-named-team-a-personal-proposal",
+        "an-admin-who-named-team-an-org-held-revision",
+        "an-admin-one-entry-of-their-org-and-one-of-another",
+    ],
+)
+async def test_an_entry_the_store_returns_outside_what_the_caller_reviews_fails_the_call_and_leaves_no_row(
+    store: PgStore, seeded: Seeded, by: CallerPrincipal, scope: str | None, queue: ReviewQueue
+) -> None:
+    with pytest.raises(StoreError, match="outside what the caller reviews"):
+        _ = await pending(Returning(store, queue), by, scope=scope)
+
+    assert review_rows(seeded) == []
+
+
+async def test_no_answer_goes_out_when_its_rows_cannot_be_written(store: PgStore) -> None:
+    queue = of(proposals=(proposal_in(TEAM_B),))
+
+    with pytest.raises(StoreError, match="the audit row could not be written"):
+        _ = await pending(Returning(store, queue, writes_fail=True), ALICE)
+
+
+async def test_an_admin_shown_only_their_own_scopes_is_answered_without_a_write(store: PgStore) -> None:
+    queue = of(proposals=(proposal_in(TEAM_A),))
+
+    answer = await pending(Returning(store, queue, writes_fail=True), ALICE)
+
+    assert ids(answer) == [41]
+
+
+@pytest.mark.parametrize(
+    ("made", "expected"),
+    [
+        (MONDAY, 0),
+        (datetime(2026, 12, 20, 23, 0, tzinfo=UTC), 1),
+        (datetime(2026, 12, 18, 9, 0, tzinfo=UTC), 1),
+        (datetime(2026, 12, 14, 9, 0, tzinfo=UTC), 5),
+    ],
+    ids=["the-same-day", "late-on-sunday-utc", "the-friday-before", "a-week-before"],
+)
+async def test_a_proposal_shows_the_business_days_between_the_day_it_was_made_and_the_read(
+    store: PgStore, made: datetime, expected: int
+) -> None:
+    queue = of(proposals=(proposal_in(TEAM_B, made=made),))
+
+    [one] = (await pending(Returning(store, queue), CAROL)).pending_change_sets
+
+    assert one.pending_business_days == expected
+
+
+async def test_the_answer_has_the_keys_of_the_tools_schema(store: PgStore) -> None:
+    queue = of(held=(held_in(TEAM_B),), proposals=(proposal_in(TEAM_B, made=datetime(2026, 12, 18, 9, 0, tzinfo=UTC)),))
+
+    answer = (await pending(Returning(store, queue), CAROL)).to_json()
 
     assert answer == {
         "held_revisions": [
             {
-                "revision_id": seeded.revisions[TEAM_B],
-                "knowledge_id": answer["held_revisions"][0]["knowledge_id"],  # pyright: ignore[reportIndexIssue]
+                "revision_id": 9,
+                "knowledge_id": 5,
                 "scope_type": "team",
                 "owner_id": "team-b",
-                "hold_reason": "source_deleted",
-                "claim_text": None,
-                "quote_text": None,
+                "hold_reason": "quote_lost",
+                "claim_text": "a claim no caller outside its scope may read",
+                "quote_text": "its quote",
                 "linked_change_set_id": None,
             }
         ],
         "pending_change_sets": [
             {
-                "change_set_id": change_set_id,
+                "change_set_id": 41,
                 "scope_type": "team",
                 "owner_id": "team-b",
-                "reason": "auto_mode_off",
-                "primary_verdict": "new",
+                "reason": "contradict",
+                "primary_verdict": "contradict",
                 "effective_confidence": 0.5,
                 "canon_ahead": False,
                 "quote_lost_count": 0,
-                "pending_business_days": 0,
-                "diff_hash": diff_hash_text(DIFF_HMAC),
-                "candidates": [
-                    {
-                        "claim_id": 1,
-                        "claim_text": "claim of team-b",
-                        "quote_text": "quote of team-b",
-                        "conditions": [],
-                        "verdict": "new",
-                        "confidence": 0.5,
-                        "inconsistency": None,
-                        "target_revision_id": None,
-                        "target_quote_text": None,
-                    }
-                ],
+                "pending_business_days": 1,
+                "diff_hash": DIFF_HASH,
+                "candidates": [],
             }
         ],
     }
+
+
+async def test_a_candidate_is_answered_with_the_keys_of_the_tools_schema(store: PgStore, seeded: Seeded) -> None:
+    target = seeded.revisions[TEAM_B]
+    _ = waiting(seeded, TEAM_B, "update", target=target)
+
+    [one] = json_list((await pending(store, CAROL)).to_json()["pending_change_sets"])
+
+    assert json_object(one)["candidates"] == [
+        {
+            "claim_id": 1,
+            "claim_text": "claim of team-b",
+            "quote_text": "quote of team-b",
+            "conditions": [],
+            "verdict": "update",
+            "confidence": 0.5,
+            "inconsistency": None,
+            "target_revision_id": target,
+            "target_quote_text": "acme-org/team/team-b",
+        }
+    ]
 
 
 # The rows admin review leaves

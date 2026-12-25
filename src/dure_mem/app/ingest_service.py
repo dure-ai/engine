@@ -24,6 +24,7 @@ from typing import Literal, TypeIs, get_args
 import anyio
 
 from dure_mem.app.candidates import CandidateView, candidate_json, candidate_view
+from dure_mem.app.scope_arg import scope_type_arg
 from dure_mem.domain.access import WRITE_SCOPE, may_write, own_scope
 from dure_mem.domain.gates import (
     conditions_quoted,
@@ -571,9 +572,7 @@ class IngestService:
         return RecordOutcome("no_change", record_id, reasons=reasons)
 
     async def _target(self, caller: CallerPrincipal, scope_type: str) -> ScopeRef:
-        if not _is_scope_type(scope_type):
-            raise DureError("INVALID_ARGUMENT", f"scope must be one of {get_args(ScopeType)}", field="scope")
-        kind = scope_type
+        kind = scope_type_arg(scope_type)
         refusal = _write_refusal(caller, kind)
         if refusal is not None:
             await self._audit(caller, TOOL, refusal)
@@ -714,10 +713,6 @@ def _not_enough_time(purpose: str) -> str:
         f"the request had too little time left for the {call} call, so that call was not made; the text is stored, "
         "and the same call may be sent again"
     )
-
-
-def _is_scope_type(value: str) -> TypeIs[ScopeType]:
-    return value in get_args(ScopeType)
 
 
 def _checked_text(text: str, external_doc_id: str | None) -> str:

@@ -11,7 +11,7 @@ from dure_mem.domain.models import CallerPrincipal, ScopeRef, ScopeType
 from dure_mem.errors import StoreAccessError
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.store import HeldRevision, Opened, ReviewQueue
-from tests.proposal_db import DIFF_HMAC, TEAM_A, TEAM_B, hold, waiting
+from tests.proposal_db import DIFF_HMAC, TEAM_A, TEAM_B, hold, requote, waiting
 from tests.store_db import Seeded, add_revision, buckets, caller, callers, current_release, migrator_rows
 
 pytestmark = pytest.mark.anyio
@@ -35,7 +35,7 @@ async def queue(
 
 
 def ids(found: ReviewQueue) -> list[int]:
-    return [one.waiting.proposal.change_set_id for one in found.proposals]
+    return [one.proposal.change_set_id for one in found.proposals]
 
 
 def new_revision(seeded: Seeded, scope: ScopeRef, status: str = "active", *, closed: bool = False) -> int:
@@ -52,7 +52,7 @@ async def test_a_waiting_change_set_of_the_callers_scope_is_in_the_queue(store: 
 
     [one] = (await queue(store)).proposals
 
-    proposal = one.waiting.proposal
+    proposal = one.proposal
     assert (proposal.change_set_id, proposal.scope, proposal.primary_verdict, proposal.reason, proposal.diff_hmac) == (
         change_set_id,
         TEAM_A,
@@ -76,7 +76,7 @@ async def test_a_proposal_comes_with_the_quote_of_its_target(store: PgStore, see
 
     [one] = (await queue(store)).proposals
 
-    assert one.waiting.target_quotes == {target: "acme-org/team/team-a"}
+    assert one.target_quotes == {target: "acme-org/team/team-a"}
 
 
 async def test_a_retracted_target_shows_no_quote_in_the_queue(store: PgStore, seeded: Seeded) -> None:
@@ -84,7 +84,7 @@ async def test_a_retracted_target_shows_no_quote_in_the_queue(store: PgStore, se
 
     [one] = (await queue(store)).proposals
 
-    assert one.waiting.target_quotes == {}
+    assert one.target_quotes == {}
 
 
 async def test_a_target_in_another_scope_than_its_proposal_shows_no_quote(store: PgStore, seeded: Seeded) -> None:
@@ -92,7 +92,7 @@ async def test_a_target_in_another_scope_than_its_proposal_shows_no_quote(store:
 
     [one] = (await queue(store)).proposals
 
-    assert one.waiting.target_quotes == {}
+    assert one.target_quotes == {}
 
 
 async def test_a_proposal_says_when_it_was_made_and_the_queue_when_it_was_read(store: PgStore, seeded: Seeded) -> None:
@@ -101,7 +101,7 @@ async def test_a_proposal_says_when_it_was_made_and_the_queue_when_it_was_read(s
     found = await queue(store)
 
     [one] = found.proposals
-    waited = found.read_at - one.created_at
+    waited = found.read_at - one.proposal.created_at
     assert found.read_at.tzinfo is not None
     assert abs(datetime.now(UTC) - found.read_at) < timedelta(minutes=1)
     assert timedelta(days=3) <= waited < timedelta(days=3, minutes=1)
@@ -112,6 +112,7 @@ async def test_a_proposal_says_when_it_was_made_and_the_queue_when_it_was_read(s
 
 async def test_a_held_revision_is_in_the_queue_with_its_text(store: PgStore, seeded: Seeded) -> None:
     revision = seeded.revisions[TEAM_A]
+    requote(seeded, revision, "the quote that was lost")
     hold(seeded, revision, "quote_lost")
     [(knowledge_id,)] = migrator_rows(
         seeded.db, "SELECT knowledge_id FROM knowledge_revisions WHERE revision_id = %s", revision
@@ -121,7 +122,14 @@ async def test_a_held_revision_is_in_the_queue_with_its_text(store: PgStore, see
     found = await queue(store)
 
     assert found.held == (
-        HeldRevision(revision, knowledge_id, TEAM_A, "quote_lost", "acme-org/team/team-a", "acme-org/team/team-a"),
+        HeldRevision(
+            revision_id=revision,
+            knowledge_id=knowledge_id,
+            scope=TEAM_A,
+            hold_reason="quote_lost",
+            claim_text="acme-org/team/team-a",
+            quote_text="the quote that was lost",
+        ),
     )
 
 
@@ -133,12 +141,19 @@ async def test_a_revision_held_for_a_deleted_source_has_no_text(store: PgStore, 
     assert (held.hold_reason, held.claim_text, held.quote_text) == ("source_deleted", None, None)
 
 
-async def test_held_revisions_come_oldest_first(store: PgStore, seeded: Seeded) -> None:
-    older, newer = seeded.revisions[TEAM_A], new_revision(seeded, TEAM_A)
-    hold(seeded, newer)
-    hold(seeded, older)
+async def test_held_revisions_come_in_the_order_they_were_made(store: PgStore, seeded: Seeded) -> None:
+    # The revision with the lower id is made the later one, and held first: neither its id nor its hold orders it.
+    lower_id, higher_id = seeded.revisions[TEAM_A], new_revision(seeded, TEAM_A)
+    _ = migrator_rows(
+        seeded.db,
+        "UPDATE knowledge_revisions SET created_at = now() + interval '1 hour' WHERE revision_id = %s"
+        " RETURNING revision_id",
+        lower_id,
+    )
+    hold(seeded, lower_id)
+    hold(seeded, higher_id)
 
-    assert [held.revision_id for held in (await queue(store)).held] == [older, newer]
+    assert [held.revision_id for held in (await queue(store)).held] == [higher_id, lower_id]
 
 
 async def test_a_held_revision_that_a_release_closed_is_not_in_the_queue(store: PgStore, seeded: Seeded) -> None:
@@ -276,7 +291,7 @@ async def test_admin_review_reads_the_quote_of_a_target_in_another_teams_scope(s
 
     [one] = (await queue(store, ALICE, scope_types=("team",), admin_review=True)).proposals
 
-    assert one.waiting.target_quotes == {target: "acme-org/team/team-b"}
+    assert one.target_quotes == {target: "acme-org/team/team-b"}
 
 
 # The rows admin review leaves

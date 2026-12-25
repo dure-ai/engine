@@ -166,8 +166,17 @@ async def test_a_token_without_the_read_scope_is_refused(client: AsyncClient, wo
 
 @pytest.mark.parametrize(
     "arguments",
-    [{"limit": 0}, {"limit": 101}, {"scope": "everything"}, {"owner_id": "team-b"}, {"admin_review": True}],
-    ids=["limit-0", "limit-101", "unknown-scope", "an-owner", "a-review-flag"],
+    [
+        {"limit": 0},
+        {"limit": 101},
+        {"limit": True},
+        {"limit": "5"},
+        {"limit": 5.0},
+        {"scope": "everything"},
+        {"owner_id": "team-b"},
+        {"admin_review": True},
+    ],
+    ids=["limit-0", "limit-101", "limit-true", "limit-text", "limit-float", "unknown-scope", "an-owner", "a-review-flag"],
 )
 async def test_an_argument_the_schema_does_not_allow_is_refused(
     client: AsyncClient, world: World, arguments: dict[str, object]
