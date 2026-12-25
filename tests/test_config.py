@@ -6,7 +6,6 @@ number. ServerSettings reads the deployment host, origin and request limits, kee
 value that could never match or would turn a limit off. Each settings object names every problem in one error."""
 
 import math
-import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
@@ -23,6 +22,7 @@ from dure_mem.config import (
     ServerSettings,
     UpstageEndpoint,
 )
+from tests.redaction import SECRET, assert_hidden, error_texts
 
 # The settings called the way untyped input reaches them, so a test can pass a value of the wrong type.
 untyped_endpoint = cast(Callable[..., UpstageEndpoint], UpstageEndpoint)
@@ -34,7 +34,6 @@ SPLIT = "postgresql://app:pa@ss@db.internal:5432/dure"
 
 
 AMBIGUOUS = "<ambiguous database url: percent-encode @, / and ? anywhere in the url>"
-SECRET = "s3cret-Pa55word-xyz"
 
 
 def _db_settings(url: DbUrl) -> DbSettings:
@@ -138,7 +137,7 @@ def test_database_settings_refuse_a_password_that_is_not_utf8_without_echoing_it
         kind.build(url)
 
     assert str(caught.value) == f"{kind.env} is not a usable database url: <unparseable database url>"
-    assert SECRET not in "".join(traceback.format_exception(caught.value))
+    assert_hidden(*error_texts(caught.value))
     assert repr(url) == "DbUrl('<unparseable database url>')"
 
 

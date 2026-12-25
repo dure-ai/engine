@@ -4,7 +4,6 @@ The store's filter is SQL and can_see_scope is Python, written separately, so a 
 here as a mismatch. Each caller is one test case, and a failure lists the buckets that disagree.
 """
 
-import psycopg
 import pytest
 
 from dure_mem.app.recall_service import RecallService
@@ -42,12 +41,9 @@ async def test_a_member_sees_exactly_their_personal_their_team_and_the_org(store
 
 
 async def test_seed_has_fourteen_buckets(seeded: Seeded) -> None:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        row = conn.execute(
-            "SELECT count(DISTINCT (org_id, scope_type, owner_id)) FROM knowledge_revisions"
-        ).fetchone()
+    rows = seeded.db.query("SELECT count(DISTINCT (org_id, scope_type, owner_id)) FROM knowledge_revisions")
 
-    assert row == (14,)
+    assert rows == [(14,)]
 
 
 @pytest.mark.parametrize(("caller", "admin_review", "count"), CASES, ids=IDS)

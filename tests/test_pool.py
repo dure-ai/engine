@@ -4,7 +4,6 @@ import asyncio
 import logging
 import math
 import time
-import traceback
 from collections.abc import Callable
 from dataclasses import replace
 from typing import cast
@@ -21,9 +20,9 @@ from dure_mem.errors import DbConnectError, LockTimeoutError, StoreUnavailableEr
 from dure_mem.infra.postgres import pool as pool_module
 from dure_mem.infra.postgres.pool import close_pool, open_pool
 from tests.db import DbUnderTest
+from tests.redaction import SECRET, assert_hidden, error_texts
 from tests.store_db import Seeded, caller, open_store, open_test_pool, pointer_locked
 
-SECRET = "s3cret-Pa55word-xyz"
 # Nothing listens on port 1, so every connection attempt is refused and the open waits until it gives up.
 UNREACHABLE = "postgresql://dure_app:pw@127.0.0.1:1/dure"
 
@@ -199,8 +198,7 @@ async def test_a_password_that_is_not_utf8_is_refused_without_echoing_it() -> No
     with pytest.raises(DbConnectError) as caught:
         _ = await open_pool(url, PoolSettings())
 
-    shown = [str(caught.value), repr(caught.value), "".join(traceback.format_exception(caught.value))]
-    assert [text for text in shown if SECRET in text] == []
+    assert_hidden(*error_texts(caught.value))
 
 
 @pytest.mark.anyio
@@ -263,8 +261,7 @@ async def test_pool_connect_failure_hides_the_password(
     with caplog.at_level(logging.DEBUG), pytest.raises(DbConnectError) as caught:
         _ = await open_pool(url, PoolSettings(checkout_timeout_s=0.5))
 
-    shown = [str(caught.value), repr(caught.value), "".join(traceback.format_exception(caught.value)), caplog.text]
-    assert [text for text in shown if SECRET in text] == []
+    assert_hidden(*error_texts(caught.value), caplog.text)
 
 
 @pytest.mark.anyio
@@ -274,7 +271,7 @@ async def test_open_pool_refuses_an_unparseable_url_without_echoing_it() -> None
     with pytest.raises(DbConnectError) as caught:
         _ = await open_pool(url, PoolSettings())
 
-    assert SECRET not in str(caught.value)
+    assert_hidden(*error_texts(caught.value))
 
 
 @pytest.mark.anyio
@@ -291,8 +288,7 @@ async def test_a_password_with_an_unescaped_separator_is_hidden(
     with caplog.at_level(logging.DEBUG), pytest.raises(DbConnectError) as caught:
         _ = await open_pool(url, PoolSettings(checkout_timeout_s=0.5))
 
-    shown = [str(caught.value), repr(caught.value), "".join(traceback.format_exception(caught.value)), caplog.text]
-    assert [text for text in shown if SECRET in text] == []
+    assert_hidden(*error_texts(caught.value), caplog.text)
 
 
 @pytest.mark.anyio

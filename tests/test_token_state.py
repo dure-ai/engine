@@ -68,12 +68,9 @@ def test_the_sql_active_condition_agrees_with_state_at(
     """ACTIVE reads the database's now(); the case's times are built from that same now() in one statement, so
     the two judge the same instant."""
     query = sql.SQL(
-        "SELECT now(), ({active}) FROM (SELECT now() + %(expires)s AS expires_at, now() + %(revoked)s AS revoked_at) t"
+        "SELECT now(), ({active}) FROM (SELECT now() + %s AS expires_at, now() + %s AS revoked_at) t"
     ).format(active=ACTIVE)
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        row = conn.execute(query, {"expires": expires, "revoked": revoked}).fetchone()
-    assert row is not None
-    now, active = row
+    [(now, active)] = fresh_db.query(query, expires, revoked)
     assert isinstance(now, datetime)
     assert active == (record(expires_at=at(now, expires), revoked_at=at(now, revoked)).state_at(now) == "active")
     assert active == (state == "active")

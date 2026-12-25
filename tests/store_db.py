@@ -194,12 +194,11 @@ async def open_store(
 
 def default_to_repeatable_read(db: DbUnderTest) -> None:
     """Make REPEATABLE READ the default isolation of db's new sessions, as a server may be configured."""
-    with psycopg.connect(db.migrator_url, autocommit=True) as conn:
-        _ = conn.execute(
-            sql.SQL("ALTER DATABASE {} SET default_transaction_isolation TO 'repeatable read'").format(
-                sql.Identifier(db.name)
-            )
+    db.execute(
+        sql.SQL("ALTER DATABASE {} SET default_transaction_isolation TO 'repeatable read'").format(
+            sql.Identifier(db.name)
         )
+    )
 
 
 def terminate_backend(migrator_url: str, pid: int) -> None:
@@ -263,16 +262,9 @@ def pointer_locked(migrator_url: str, org: str) -> Generator[None]:
         conn.rollback()
 
 
-def migrator_rows(db: DbUnderTest, query: sql.SQL | str, *params: object) -> list[tuple[object, ...]]:
-    """The rows of query, run as the migration role in a session of its own."""
-    with psycopg.connect(db.migrator_url, autocommit=True) as conn:
-        return conn.execute(query, params).fetchall()  # pyright: ignore[reportArgumentType]
-
-
 def app_backends_waiting_on_a_lock(db: DbUnderTest) -> int:
     """How many dure_app sessions on db are waiting for a lock right now."""
-    [(count,)] = migrator_rows(
-        db,
+    [(count,)] = db.query(
         "SELECT count(*) FROM pg_stat_activity WHERE usename = 'dure_app' AND datname = current_database()"
         " AND wait_event_type = 'Lock'",
     )

@@ -125,7 +125,7 @@ def test_a_tools_call_queued_until_too_close_to_the_request_limit_is_not_sent(wo
             tg.start_soon(one, "second", "org-2")
             await anyio.wait_all_tasks_blocked()  # the second call waits for the key slot
             await anyio.sleep(1)
-            gate.release.set()
+            gate.blocker.release()
         return outcomes
 
     assert tool_result(world, mcp, limit_s=8.0) == {"first": "answered", "second": "no time"}

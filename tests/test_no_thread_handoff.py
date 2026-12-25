@@ -11,7 +11,6 @@ import asyncio
 
 import anyio
 import anyio.to_thread
-import psycopg
 import pytest
 from starlette.concurrency import run_in_threadpool
 
@@ -54,15 +53,13 @@ async def test_healthz_and_the_event_stream_refusal_run_on_the_loop(
 
 
 def ledger_rows(db: DbUnderTest) -> int:
-    with psycopg.connect(db.migrator_url) as conn:
-        row = conn.execute("SELECT count(*) FROM llm_usage_ledger").fetchone()
-    assert row is not None
-    return int(row[0])
+    [(count,)] = db.query("SELECT count(*) FROM llm_usage_ledger")
+    assert isinstance(count, int)
+    return count
 
 
 def audit_rows(db: DbUnderTest) -> list[tuple[str, str]]:
-    with psycopg.connect(db.migrator_url) as conn:
-        return [(str(r[0]), str(r[1])) for r in conn.execute("SELECT tool, result FROM decision_audit_log").fetchall()]
+    return [(str(tool), str(result)) for tool, result in db.query("SELECT tool, result FROM decision_audit_log")]
 
 
 async def test_a_paid_tool_call_end_to_end_hands_nothing_to_a_thread(

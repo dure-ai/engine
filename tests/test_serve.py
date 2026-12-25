@@ -153,10 +153,8 @@ def test_serve_checks_the_token_against_the_database_on_each_request(
 
 
 def _token_id(db: DbUnderTest, token: str) -> str:
-    with psycopg.connect(db.migrator_url) as conn:
-        row = conn.execute("SELECT token_id FROM api_tokens WHERE token_hash = %s", (IssuedToken.digest_of(token),)).fetchone()
-    assert row is not None
-    return str(row[0])
+    [(token_id,)] = db.query("SELECT token_id FROM api_tokens WHERE token_hash = %s", IssuedToken.digest_of(token))
+    return str(token_id)
 
 
 def test_serve_caps_the_requests_in_flight_at_the_setting(

@@ -6,7 +6,6 @@ import logging
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import LiteralString
 
 import anyio
 import psycopg
@@ -45,18 +44,11 @@ BOB = CallerPrincipal("acme", "bob", "core", "member", "human", frozenset({"memo
 PATIENT = replace(TEST_SETTINGS, lock_timeout_s=3.0)
 
 
-def migrator(db: DbUnderTest, statement: LiteralString, *params: object) -> list[tuple[object, ...]]:
-    with psycopg.connect(db.migrator_url) as conn:
-        cur = conn.execute(statement, params)
-        return cur.fetchall() if cur.description is not None else []
-
-
 def add_token(
     db: DbUnderTest, token_id: str, *, revoked_at: datetime | None = None, org_id: str = "acme", principal_id: str = "bob"
 ) -> str:
     token = IssuedToken.new()
-    _ = migrator(
-        db,
+    db.execute(
         "INSERT INTO api_tokens (token_id, token_hash, org_id, principal_id, kind, scopes, revoked_at, created_by,"
         " created_at) VALUES (%s, %s, %s, %s, 'human', '{memory:read,memory:write:team}', %s, 'dure_migrator', %s)",
         token_id,
@@ -71,7 +63,7 @@ def add_token(
 
 @pytest.fixture
 def db(fresh_db: DbUnderTest) -> DbUnderTest:
-    _ = migrator(fresh_db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', 'bob', 'core', 'member')")
+    fresh_db.execute("INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', 'bob', 'core', 'member')")
     return fresh_db
 
 
@@ -117,7 +109,7 @@ async def test_a_token_is_found_with_its_principal(db: DbUnderTest, tokens: Toke
 async def test_each_digest_finds_only_its_own_token_among_several(db: DbUnderTest, tokens: TokenLookup) -> None:
     """Two orgs with a principal each, one of the tokens revoked: each digest finds its own row and principal, and
     a digest nobody was issued finds nothing."""
-    _ = migrator(db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('globex', 'carol', 'ops', 'admin')")
+    db.execute("INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('globex', 'carol', 'ops', 'admin')")
     bobs = add_token(db, "tok-bob")
     carols_revoked = add_token(db, "tok-carol", revoked_at=REVOKED, org_id="globex", principal_id="carol")
 
@@ -156,7 +148,7 @@ async def test_a_revoked_token_is_found_with_its_revocation(db: DbUnderTest, tok
 async def test_a_role_change_applies_to_the_next_lookup(db: DbUnderTest, tokens: TokenLookup) -> None:
     plaintext = add_token(db, "tok-1")
     _ = await find(tokens, plaintext)
-    _ = migrator(db, "UPDATE principals SET role = 'reviewer' WHERE org_id = 'acme' AND principal_id = 'bob'")
+    db.execute("UPDATE principals SET role = 'reviewer' WHERE org_id = 'acme' AND principal_id = 'bob'")
     match = await find(tokens, plaintext)
     assert match is not None
     assert match.principal == PrincipalRecord("bob", "core", "reviewer")
@@ -166,7 +158,7 @@ async def test_a_role_change_applies_to_the_next_lookup(db: DbUnderTest, tokens:
 async def test_a_revocation_applies_to_the_next_lookup(db: DbUnderTest, tokens: TokenLookup) -> None:
     plaintext = add_token(db, "tok-1")
     _ = await find(tokens, plaintext)
-    _ = migrator(db, "UPDATE api_tokens SET revoked_at = %s WHERE token_id = 'tok-1'", REVOKED)
+    db.execute("UPDATE api_tokens SET revoked_at = %s WHERE token_id = 'tok-1'", REVOKED)
     match = await find(tokens, plaintext)
     assert match is not None
     assert match.token.revoked_at == REVOKED
@@ -174,17 +166,16 @@ async def test_a_revocation_applies_to_the_next_lookup(db: DbUnderTest, tokens: 
 
 @pytest.mark.anyio
 async def test_a_demoted_principal_token_loses_the_scopes_above_the_new_cap(db: DbUnderTest, tokens: TokenLookup) -> None:
-    _ = migrator(db, "UPDATE principals SET role = 'reviewer' WHERE org_id = 'acme' AND principal_id = 'bob'")
+    db.execute("UPDATE principals SET role = 'reviewer' WHERE org_id = 'acme' AND principal_id = 'bob'")
     token = IssuedToken.new()
-    _ = migrator(
-        db,
+    db.execute(
         "INSERT INTO api_tokens (token_id, token_hash, org_id, principal_id, kind, scopes, created_by)"
         " VALUES ('tok-r', %s, 'acme', 'bob', 'human', '{memory:read,memory:decide}', 'dure_migrator')",
         token.digest,
     )
     verifier = TokenVerifier(tokens)
     assert (await verifier.verify([f"Bearer {token.plaintext}"])).scopes == {"memory:read", "memory:decide"}
-    _ = migrator(db, "UPDATE principals SET role = 'member' WHERE org_id = 'acme' AND principal_id = 'bob'")
+    db.execute("UPDATE principals SET role = 'member' WHERE org_id = 'acme' AND principal_id = 'bob'")
     assert (await verifier.verify([f"Bearer {token.plaintext}"])).scopes == {"memory:read"}
 
 
@@ -232,8 +223,7 @@ async def test_the_token_and_its_principal_are_read_in_one_statement(
 
 
 def audit_rows(db: DbUnderTest) -> list[tuple[object, ...]]:
-    return migrator(
-        db,
+    return db.query(
         "SELECT org_id, actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code"
         " FROM decision_audit_log",
     )
