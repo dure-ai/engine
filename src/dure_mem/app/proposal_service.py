@@ -29,12 +29,16 @@ def _an_answer_contradicts_itself(candidates: Sequence[JudgedCandidate]) -> bool
     return any(one.comparison.inconsistency is not None for one in candidates)
 
 
+def _auto_mode_is_off(_candidates: Sequence[JudgedCandidate]) -> bool:
+    return True
+
+
 # Why a person decides a proposal, each with what tells it from the candidates. auto_mode_off holds for every
 # proposal: none is confirmed without a person.
 _HOLDS: Mapping[PendingReason, Callable[[Sequence[JudgedCandidate]], bool]] = {
     "gate_failed": _a_gate_failed,
     "judge_inconsistent": _an_answer_contradicts_itself,
-    "auto_mode_off": lambda _: True,
+    "auto_mode_off": _auto_mode_is_off,
 }
 
 
