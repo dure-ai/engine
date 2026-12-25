@@ -687,16 +687,16 @@ def test_an_endpoint_takes_https_or_plain_http_to_a_loopback_host(base_url: str)
 
 
 @pytest.mark.parametrize(
-    "base_url",
+    ("base_url", "where"),
     [
-        " https://api.upstage.ai/v1",
-        "https://api.upstage.ai/v1\n",
-        "https://api.upstage.ai/v1\t",
-        "https://api .upstage.ai/v1",
-        "https://api.upstage.ai/v1 /chat",
-        "https://api.upstage.ai/\tv1",
-        "https://api.upstage.ai\n/v1",
-        "https://api\u00a0.upstage.ai/v1",
+        (" https://api.upstage.ai/v1", "at character 1 of 26"),
+        ("https://api.upstage.ai/v1\n", "at character 26 of 26"),
+        ("https://api.upstage.ai/v1\t", "at character 26 of 26"),
+        ("https://api .upstage.ai/v1", "at character 12 of 26"),
+        ("https://api.upstage.ai/v1 /chat", "at character 26 of 31"),
+        ("https://api.upstage.ai/\tv1", "at character 24 of 26"),
+        ("https://api.upstage.ai\n/v1", "at character 23 of 26"),
+        ("https://api\u00a0.upstage.ai/v1", "at character 12 of 26"),
     ],
     ids=[
         "leading-space",
@@ -709,10 +709,62 @@ def test_an_endpoint_takes_https_or_plain_http_to_a_loopback_host(base_url: str)
         "no-break-space-in-host",
     ],
 )
-def test_an_endpoint_refuses_a_base_url_with_whitespace_anywhere(base_url: str) -> None:
+def test_an_endpoint_refuses_a_base_url_with_whitespace_anywhere_and_says_where(base_url: str, where: str) -> None:
     with pytest.raises(ValueError) as caught:
         UpstageEndpoint("test-key", base_url=base_url)
-    assert str(caught.value) == f"invalid Upstage endpoint: base_url has whitespace in it, got {base_url!r}"
+    assert str(caught.value) == f"invalid Upstage endpoint: base_url has whitespace in it, {where}"
+
+
+@pytest.mark.parametrize(
+    ("base_url", "problem"),
+    [
+        ("https://user:s3cret/v1", "base_url has a port that is not a number, after the host 'user'"),
+        (
+            "http://other.example/v1?api_key=sk-123",
+            ("base_url must be an https URL (http only to a loopback host), "
+            "got the scheme http and the host 'other.example'"),
+        ),
+        (
+            "https://api.upstage.ai:99999/v1?api_key=sk-123",
+            "base_url has a port that is out of the range 0 to 65535, after the host 'api.upstage.ai'",
+        ),
+        ("https://api.upstage.ai/v1?api_key=sk-123 ", "base_url has whitespace in it, at character 41 of 41"),
+        (
+            "https://api.upstage.ai/v1?api_key=sk-123\u200b",
+            ("base_url has a character that is not printable, such as a control or zero-width character: "
+            "U+200B at character 41 of 41"),
+        ),
+        (
+            "https://[::1/v1?api_key=sk-123",
+            "base_url cannot be read as a URL: check the host and any brackets around it",
+        ),
+        (
+            "sk-123://api.upstage.ai/v1",
+            ("base_url must be an https URL (http only to a loopback host), "
+            "got another scheme and the host 'api.upstage.ai'"),
+        ),
+        ("sk-123", "base_url must be an https URL (http only to a loopback host), got no scheme and the host ''"),
+    ],
+    ids=[
+        "after-the-host",
+        "in-query-of-plain-http",
+        "in-query-with-bad-port",
+        "in-query-with-whitespace",
+        "in-query-with-zero-width",
+        "in-query-of-unreadable",
+        "as-scheme",
+        "alone",
+    ],
+)
+def test_an_endpoint_keeps_a_secret_written_without_an_at_sign_out_of_every_message(
+    base_url: str, problem: str
+) -> None:
+    with pytest.raises(ValueError) as caught:
+        UpstageEndpoint("test-key", base_url=base_url)
+    message = str(caught.value)
+    assert message == f"invalid Upstage endpoint: {problem}"
+    assert "s3cret" not in message
+    assert "sk-123" not in message
 
 
 AT_SIGN_PROBLEM = (
@@ -812,7 +864,7 @@ def test_an_endpoint_names_a_url_that_cannot_be_read_together_with_a_bad_key(bas
         UpstageEndpoint("", base_url=base_url)
     assert str(caught.value) == (
         "invalid Upstage endpoint: the API key is empty: check UPSTAGE_API_KEY; "
-        f"base_url cannot be read as a URL, got {base_url!r}"
+        "base_url cannot be read as a URL: check the host and any brackets around it"
     )
 
 
