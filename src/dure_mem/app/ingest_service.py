@@ -37,6 +37,7 @@ from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, Internal
 from dure_mem.domain.proposals import DecisionReason, Verdict
 from dure_mem.domain.terms import passage_text
 from dure_mem.domain.text_norm import (
+    MAX_NFD_EXPANSION,
     content_hmac,
     diff_hash_text,
     embed_text_hmac,
@@ -69,10 +70,9 @@ logger = logging.getLogger(__name__)
 
 TOOL = "memory_record"
 MAX_TEXT_CHARS = 65536  # counted in NFC, the form the text is stored in
-# The most characters a text may be sent with, before it is normalized. A Hangul syllable decomposes into at most
-# three characters, so a text within MAX_TEXT_CHARS in NFC fits when sent in NFD; four leaves room for letters with
-# stacked marks.
-MAX_SENT_TEXT_CHARS = 4 * MAX_TEXT_CHARS
+# The most characters a text may be sent with, before it is normalized. A text within MAX_TEXT_CHARS in NFC is never
+# sent with more, in any form, so this bound refuses no text the limit admits.
+MAX_SENT_TEXT_CHARS = MAX_NFD_EXPANSION * MAX_TEXT_CHARS
 
 Outcome = Literal["auto_approved", "needs_decision", "dedup_attached", "queued_for_judging", "no_change"]
 # Why a record waits for judging. The LLM's failure reasons are folded into the three a caller can act on.
@@ -731,7 +731,7 @@ def _checked_text(text: str, external_doc_id: str | None) -> str:
     if external_doc_id is not None and "\x00" in external_doc_id:
         raise DureError("INVALID_ARGUMENT", "external_doc_id contains a NUL character", field="external_doc_id")
     if len(stored) > MAX_TEXT_CHARS:
-        raise DureError("INVALID_ARGUMENT", f"the text is longer than {MAX_TEXT_CHARS} characters", field="text")
+        raise DureError("INVALID_ARGUMENT", f"the text is longer than {MAX_TEXT_CHARS} characters in NFC", field="text")
     return stored
 
 

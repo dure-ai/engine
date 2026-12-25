@@ -17,7 +17,7 @@ from dure_mem.domain.access import can_see_scope, own_scope
 from dure_mem.domain.models import CallerPrincipal, ScopeType
 from dure_mem.domain.ranking import fuse
 from dure_mem.domain.terms import index_terms
-from dure_mem.domain.text_norm import SurrogateError, fold_whitespace, nfc
+from dure_mem.domain.text_norm import MAX_NFD_EXPANSION, SurrogateError, fold_whitespace, nfc
 from dure_mem.errors import (
     DureError,
     LlmFailureReason,
@@ -32,10 +32,9 @@ logger = logging.getLogger(__name__)
 
 TOOL = "memory_recall"
 MAX_QUERY_CHARS = 2000  # the query is embedded and paid for, so its length is bounded
-# The most characters a query may be sent with, before it is normalized. A Hangul syllable decomposes into at most
-# three characters, so a query within MAX_QUERY_CHARS in NFC fits when sent in NFD; four leaves room for letters with
-# stacked marks.
-MAX_SENT_QUERY_CHARS = 4 * MAX_QUERY_CHARS
+# The most characters a query may be sent with, before it is normalized. A query within MAX_QUERY_CHARS in NFC is
+# never sent with more, in any form, so this bound refuses no query the limit admits.
+MAX_SENT_QUERY_CHARS = MAX_NFD_EXPANSION * MAX_QUERY_CHARS
 MAX_K = 50
 DEFAULT_K = 6
 # How deep each candidate list goes: the largest k, so the answer for a smaller k is a prefix of the answer for a
@@ -152,7 +151,7 @@ def _checked_query(query: str) -> str:
     if "\x00" in text:
         raise DureError("INVALID_ARGUMENT", "the query contains a NUL character", field="query")
     if len(text) > MAX_QUERY_CHARS:
-        raise DureError("INVALID_ARGUMENT", f"the query is longer than {MAX_QUERY_CHARS} characters", field="query")
+        raise DureError("INVALID_ARGUMENT", f"the query is longer than {MAX_QUERY_CHARS} characters in NFC", field="query")
     return text
 
 

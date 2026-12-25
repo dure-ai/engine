@@ -7,19 +7,19 @@ from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from dure_mem.adapters.mcp.entry import DureMCPServer, tool_caller
-from dure_mem.app.ingest_service import MAX_SENT_TEXT_CHARS, TOOL, IngestService, Judged, RecordOutcome
+from dure_mem.app.ingest_service import MAX_SENT_TEXT_CHARS, MAX_TEXT_CHARS, TOOL, IngestService, Judged, RecordOutcome
 from dure_mem.domain.models import CallerPrincipal, ScopeType
 
 # Makes the proposal of a judged record's candidates and ends its judging.
 Propose = Callable[[CallerPrincipal, Judged], Awaitable[RecordOutcome]]
 
-_DESCRIPTION = """Record a decision, rule or fact from text you were given, in your own personal, team or org scope.
+_DESCRIPTION = f"""Record a decision, rule or fact from text you were given, in your own personal, team or org scope.
 
-The text is stored in Unicode NFC and otherwise as sent. Claims are kept only where their quote is found in it word for
-word. The answer always has the same keys: outcome is one of auto_approved, needs_decision, dedup_attached,
-queued_for_judging or no_change; reason says why a proposal needs a person or why judging waits; reasons lists every
-reason, and for no_change the reasons candidates were dropped. Sending the same text to the same scope again returns
-the first record."""
+The text is stored in Unicode NFC and otherwise as sent, and may be at most {MAX_TEXT_CHARS} characters in that form.
+Claims are kept only where their quote is found in it word for word. The answer always has the same keys: outcome is
+one of auto_approved, needs_decision, dedup_attached, queued_for_judging or no_change; reason says why a proposal
+needs a person or why judging waits; reasons lists every reason, and for no_change the reasons candidates were
+dropped. Sending the same text to the same scope again returns the first record."""
 
 
 def add_record_tool(mcp: DureMCPServer, ingest: IngestService, propose: Propose) -> None:

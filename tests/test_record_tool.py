@@ -130,6 +130,15 @@ async def test_the_tool_takes_text_scope_and_external_doc_id(client: AsyncClient
     )
 
 
+async def test_the_description_states_the_text_limit_and_the_form_it_is_counted_in(
+    client: AsyncClient, world: World
+) -> None:
+    response = await apost(client, rpc("tools/list", {}, 2), world.issue(scopes=WRITER))
+    tool = next(t for t in json_list(response.json()["result"]["tools"]) if json_object(t)["name"] == "memory_record")
+
+    assert "may be at most 65536 characters in that form" in str(json_object(tool)["description"])
+
+
 async def test_the_scope_argument_lists_the_three_scope_types(client: AsyncClient, world: World) -> None:
     response = await apost(client, rpc("tools/list", {}, 2), world.issue(scopes=WRITER))
     tool = next(t for t in json_list(response.json()["result"]["tools"]) if json_object(t)["name"] == "memory_record")
@@ -416,6 +425,20 @@ async def test_the_longest_text_in_nfc_is_taken_when_sent_decomposed_into_three_
     assert result["outcome"] == "no_change"
 
 
+@with_llm(FakeLlm())
+async def test_the_longest_text_in_nfc_is_taken_when_sent_with_four_times_as_many_characters(
+    client: AsyncClient, world: World
+) -> None:
+    """U+1F82 has the longest canonical decomposition there is, four code points, so this text is sent at the
+    schema's bound and is at the limit in NFC."""
+    text = unicodedata.normalize("NFD", "\u1f82" * 65536)
+
+    result = answer(await call(client, world.issue(scopes=WRITER), {"text": text}))
+
+    assert len(text) == 262144
+    assert result["outcome"] == "no_change"
+
+
 @pytest.mark.parametrize(
     "text",
     ["a" * 65537, unicodedata.normalize("NFD", "각" * 65537)],
@@ -429,7 +452,7 @@ async def test_a_text_over_the_limit_in_nfc_is_refused_with_the_field_and_stores
     stored = fresh_db.query("SELECT record_id FROM raw_records")
     assert (refused["error_code"], refused["message"], json_object(refused["details"])["field"], stored) == (
         "INVALID_ARGUMENT",
-        "the text is longer than 65536 characters",
+        "the text is longer than 65536 characters in NFC",
         "text",
         [],
     )

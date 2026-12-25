@@ -343,6 +343,20 @@ async def test_a_text_over_the_limit_is_an_invalid_argument(store: PgStore) -> N
     assert (refused.value.error_code, refused.value.field) == ("INVALID_ARGUMENT", "text")
 
 
+async def test_a_text_that_grows_past_the_limit_in_nfc_is_an_invalid_argument(seeded: Seeded, store: PgStore) -> None:
+    # U+FB2C has a canonical decomposition of three code points that NFC does not put back together, so these
+    # 21846 characters are 65538 in NFC.
+    with pytest.raises(DureError) as refused:
+        _ = await service(store).record(writer(), "\ufb2c" * 21846)
+
+    assert (refused.value.error_code, refused.value.message, refused.value.field, record_count(seeded)) == (
+        "INVALID_ARGUMENT",
+        "the text is longer than 65536 characters in NFC",
+        "text",
+        0,
+    )
+
+
 # The quote gate
 
 

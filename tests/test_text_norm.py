@@ -12,6 +12,7 @@ import pytest
 
 from dure_mem.domain.gates import quote_span
 from dure_mem.domain.text_norm import (
+    MAX_NFD_EXPANSION,
     BlankQuoteError,
     DiffCondition,
     DiffItem,
@@ -41,6 +42,22 @@ LONE_SURROGATE = chr(0xD83D)
 
 def test_nfc_composes_decomposed_hangul() -> None:
     assert nfc(HANGUL_DECOMPOSED) == HANGUL_COMPOSED
+
+
+def test_no_code_point_decomposes_into_more_than_four() -> None:
+    """Walks every code point of the running Python's Unicode data, the data nfc normalizes with."""
+    scalars = (chr(c) for c in range(sys.maxunicode + 1) if not 0xD800 <= c <= 0xDFFF)
+
+    longest = max(len(unicodedata.normalize("NFD", one)) for one in scalars)
+
+    assert (longest, MAX_NFD_EXPANSION) == (4, 4)
+
+
+def test_a_text_of_four_code_point_letters_is_four_times_as_long_decomposed_as_in_nfc() -> None:
+    # U+1F82, a Greek alpha with three marks: its canonical decomposition has four code points.
+    sent = unicodedata.normalize("NFD", "\u1f82" * 10)
+
+    assert (len(sent), len(nfc(sent))) == (40, 10)
 
 
 def test_nfc_leaves_composed_text_as_it_is() -> None:

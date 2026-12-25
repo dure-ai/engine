@@ -61,6 +61,12 @@ def _encodable(text: str) -> str:
     raise SurrogateError(f"unpaired surrogate at index {index}")
 
 
+# No code point has a canonical decomposition longer than four code points (Unicode 16.0; U+1F82 has four). A text
+# in any form is no longer than its NFD form, which is the NFD form of its NFC form, so a text is never sent with
+# more than this many times the characters it has in NFC.
+MAX_NFD_EXPANSION = 4
+
+
 def nfc(text: str) -> str:
     """The NFC form of text, so a composed and a decomposed spelling of the same Hangul compare equal."""
     return unicodedata.normalize("NFC", _encodable(text))
