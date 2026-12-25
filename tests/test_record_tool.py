@@ -29,7 +29,7 @@ from tests.db import DbUnderTest
 from tests.knowledge_db import add_knowledge
 from tests.mcp_http_client import answer, apost, call_tool, rpc, serving
 from tests.record_world import KEY, TEXT, Proposing
-from tests.store_db import add_org, migrator_rows, open_store
+from tests.store_db import add_org, open_store
 from tests.untyped import JsonObject, json_list, json_object
 
 pytestmark = pytest.mark.anyio
@@ -174,10 +174,10 @@ async def test_a_recorded_text_is_answered_with_the_proposal_stored_for_it(
 ) -> None:
     result = answer(await call(proposing_client, world.issue(scopes=WRITER), {"text": TEXT}))
 
-    [(change_set_id, record_id, digest)] = migrator_rows(
-        fresh_db, "SELECT change_set_id, record_id, encode(diff_hmac, 'hex') FROM change_sets WHERE status = 'pending'"
+    [(change_set_id, record_id, digest)] = fresh_db.query(
+        "SELECT change_set_id, record_id, encode(diff_hmac, 'hex') FROM change_sets WHERE status = 'pending'"
     )
-    [(claim_id,)] = migrator_rows(fresh_db, "SELECT claim_id FROM candidate_claims")
+    [(claim_id,)] = fresh_db.query("SELECT claim_id FROM candidate_claims")
     # The world's org holds no knowledge, so the claim is new and the judge was not asked.
     assert result == {
         "outcome": "needs_decision",
@@ -214,7 +214,7 @@ async def test_the_same_text_sent_again_gets_the_same_proposal(
     second = answer(await call(proposing_client, token, {"text": TEXT}))
 
     assert (first["outcome"], second) == ("needs_decision", first)
-    assert migrator_rows(fresh_db, "SELECT count(*) FROM change_sets") == [(1,)]
+    assert fresh_db.query("SELECT count(*) FROM change_sets") == [(1,)]
 
 
 async def test_a_record_that_only_repeats_a_revision_is_answered_without_a_proposal(

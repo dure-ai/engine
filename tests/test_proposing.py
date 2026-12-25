@@ -53,7 +53,6 @@ from tests.store_db import (
     app_backends_waiting_on_a_lock,
     buckets,
     caller,
-    migrator_rows,
     table_locked,
     wait_for,
 )
@@ -113,7 +112,7 @@ async def proposed(store: PgStore, record: Judged, by: CallerPrincipal | None = 
 
 
 def claim_ids(seeded: Seeded) -> list[int]:
-    found = [claim_id for (claim_id,) in migrator_rows(seeded.db, "SELECT claim_id FROM candidate_claims ORDER BY 1")]
+    found = [claim_id for (claim_id,) in seeded.db.query("SELECT claim_id FROM candidate_claims ORDER BY 1")]
     assert all(isinstance(claim_id, int) for claim_id in found)
     return found  # pyright: ignore[reportReturnType]
 
@@ -126,15 +125,11 @@ def only_change_set(seeded: Seeded) -> tuple[int, bytes]:
 
 
 def record_states(seeded: Seeded) -> list[tuple[object, ...]]:
-    return migrator_rows(seeded.db, "SELECT ingest_status, next_retry_at FROM raw_records")
+    return seeded.db.query("SELECT ingest_status, next_retry_at FROM raw_records")
 
 
 def retract(seeded: Seeded, revision_id: int) -> None:
-    _ = migrator_rows(
-        seeded.db,
-        "UPDATE knowledge_revisions SET status = 'retracted' WHERE revision_id = %s RETURNING revision_id",
-        revision_id,
-    )
+    seeded.db.execute("UPDATE knowledge_revisions SET status = 'retracted' WHERE revision_id = %s", revision_id)
 
 
 # The answer
@@ -258,8 +253,7 @@ async def test_the_candidates_are_stored_as_claims_of_the_record(store: PgStore,
 
     _ = await proposed(store, record)
 
-    assert migrator_rows(
-        seeded.db,
+    assert seeded.db.query(
         "SELECT record_id, claim_text, quote_text, quote_norm_hmac, hmac_key_id, quote_start, quote_end, conditions,"
         " extractor_version FROM candidate_claims ORDER BY claim_id",
     ) == [
@@ -613,7 +607,7 @@ async def test_the_claims_of_a_recorded_text_name_what_extracted_them_and_the_ke
 ) -> None:
     _ = await recorded(store, ingest(store, [ExtractedClaimDraft(FREEZE_CLAIM, FREEZE, ())]))
 
-    assert migrator_rows(seeded.db, "SELECT extractor_version, hmac_key_id, quote_norm_hmac FROM candidate_claims") == [
+    assert seeded.db.query("SELECT extractor_version, hmac_key_id, quote_norm_hmac FROM candidate_claims") == [
         ("fake", "test-key-1", quote_norm_hmac(KEY.secret, FREEZE))
     ]
 
@@ -687,12 +681,7 @@ async def test_the_same_text_again_waits_to_be_judged_once_its_proposal_is_close
     the text is answered as one that waits."""
     service = ingest(store, [ExtractedClaimDraft(FREEZE_CLAIM, FREEZE, ())])
     first = await recorded(store, service)
-    _ = migrator_rows(
-        seeded.db,
-        "UPDATE change_sets SET status = %s WHERE change_set_id = %s RETURNING 1",
-        status,
-        first.change_set_id,
-    )
+    seeded.db.execute("UPDATE change_sets SET status = %s WHERE change_set_id = %s", status, first.change_set_id)
 
     assert await again(service) == RecordOutcome("queued_for_judging", first.record_id)
 
@@ -748,6 +737,6 @@ async def test_a_text_recorded_in_a_bucket_is_answered_with_nothing_of_another_b
         if (shown, leaked, again) != (expected, [], answer):
             wrong.append(f"the judge named {bucket_name(named)}: shown {shown}, leaked {leaked}, again {again}")
 
-    stored = migrator_rows(seeded.db, "SELECT read_revision_ids, touched_revision_ids FROM change_sets ORDER BY 1, 2")
+    stored = seeded.db.query("SELECT read_revision_ids, touched_revision_ids FROM change_sets ORDER BY 1, 2")
     assert wrong == []
     assert stored == [*(([own], []) for _ in range(len(buckets()) - 1)), ([own], [own])]

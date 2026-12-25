@@ -18,7 +18,7 @@ from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.llm import Inconsistency
 from dure_mem.ports.store import Lease, LiveRecord, NewClaim, NewProposal, Proposal, ProposalItem, Waiting
 from tests.proposal_db import DIFF_HMAC, KEY, TEAM_A, TEAM_B, TEXT, base, change_sets, leased, seed_change_set
-from tests.store_db import Seeded, add_release, add_revision, caller, current_release, migrator_rows, with_role
+from tests.store_db import Seeded, add_release, add_revision, caller, current_release, with_role
 
 pytestmark = pytest.mark.anyio
 
@@ -119,8 +119,7 @@ async def test_a_claim_is_stored_as_a_candidate_of_the_record_in_its_scope(store
     ids = await add_claims(store, lease, [FREEZE])
 
     assert ids is not None
-    assert migrator_rows(
-        seeded.db,
+    assert seeded.db.query(
         "SELECT claim_id, record_id, org_id, scope_type, owner_id, claim_text, quote_text, quote_norm_hmac,"
         " hmac_key_id, quote_start, quote_end, conditions, is_core, extractor_version FROM candidate_claims",
     ) == [
@@ -148,7 +147,7 @@ async def test_claim_ids_come_back_in_the_order_the_claims_were_given(store: PgS
 
     ids = await add_claims(store, lease, [LUNCH, FREEZE])
 
-    stored = migrator_rows(seeded.db, "SELECT claim_id, claim_text FROM candidate_claims ORDER BY claim_id")
+    stored = seeded.db.query("SELECT claim_id, claim_text FROM candidate_claims ORDER BY claim_id")
     assert ids is not None
     assert stored == [(ids[0], "Lunch is at noon"), (ids[1], "Deploys freeze on Fridays")]
 
@@ -159,7 +158,7 @@ async def test_claims_of_a_lease_that_is_no_longer_held_are_not_stored(store: Pg
 
     ids = await add_claims(store, lease, [FREEZE])
 
-    assert (ids, migrator_rows(seeded.db, "SELECT count(*) FROM candidate_claims")) == (None, [(0,)])
+    assert (ids, seeded.db.query("SELECT count(*) FROM candidate_claims")) == (None, [(0,)])
 
 
 async def test_a_caller_of_another_team_stores_no_claims_for_the_record(store: PgStore, seeded: Seeded) -> None:
@@ -167,7 +166,7 @@ async def test_a_caller_of_another_team_stores_no_claims_for_the_record(store: P
 
     ids = await add_claims(store, lease, [FREEZE], by=caller(principal="carol"))
 
-    assert (ids, migrator_rows(seeded.db, "SELECT count(*) FROM candidate_claims")) == (None, [(0,)])
+    assert (ids, seeded.db.query("SELECT count(*) FROM candidate_claims")) == (None, [(0,)])
 
 
 # The record's lock
@@ -535,10 +534,8 @@ async def test_admin_review_finds_no_closed_change_set_of_a_record_of_another_te
 
 async def test_a_change_set_whose_items_are_damaged_is_not_read_as_a_proposal(store: PgStore, seeded: Seeded) -> None:
     lease, stored = await proposed(store, seeded)
-    _ = migrator_rows(
-        seeded.db,
-        """UPDATE change_sets SET items = '[{"claim_id": 1}]' WHERE change_set_id = %s RETURNING change_set_id""",
-        stored.change_set_id,
+    seeded.db.execute(
+        """UPDATE change_sets SET items = '[{"claim_id": 1}]' WHERE change_set_id = %s""", stored.change_set_id
     )
 
     with pytest.raises(StoreError, match="stored items are not the candidates of a proposal"):
@@ -560,11 +557,8 @@ STORED_ITEM: dict[str, object] = {
 
 
 def store_items(seeded: Seeded, change_set_id: int, items: object) -> None:
-    _ = migrator_rows(
-        seeded.db,
-        "UPDATE change_sets SET items = %s::jsonb WHERE change_set_id = %s RETURNING change_set_id",
-        json.dumps(items),
-        change_set_id,
+    seeded.db.execute(
+        "UPDATE change_sets SET items = %s::jsonb WHERE change_set_id = %s", json.dumps(items), change_set_id
     )
 
 
@@ -637,10 +631,9 @@ async def test_a_retracted_target_shows_no_quote(store: PgStore, seeded: Seeded)
 
 async def test_a_deleted_target_shows_no_quote(store: PgStore, seeded: Seeded) -> None:
     target = seeded.revisions[TEAM_A]
-    _ = migrator_rows(
-        seeded.db,
+    seeded.db.execute(
         "UPDATE knowledge_revisions SET status = 'deleted', claim_text = NULL, quote_text = NULL"
-        " WHERE revision_id = %s RETURNING revision_id",
+        " WHERE revision_id = %s",
         target,
     )
 
@@ -673,7 +666,7 @@ async def test_admin_review_does_not_open_the_quotes_of_another_teams_targets(st
 
 
 def record_states(seeded: Seeded) -> list[tuple[object, ...]]:
-    return migrator_rows(seeded.db, "SELECT ingest_status, next_retry_at IS NULL FROM raw_records")
+    return seeded.db.query("SELECT ingest_status, next_retry_at IS NULL FROM raw_records")
 
 
 async def test_storing_a_proposal_ends_the_records_judging(store: PgStore, seeded: Seeded) -> None:
@@ -736,11 +729,8 @@ async def test_the_table_refuses_reasons_that_are_not_those_of_the_one_listed(
     listed_under_auto_mode_off = seed_change_set(seeded, lease.record_id)
 
     with pytest.raises(psycopg.errors.CheckViolation):
-        _ = migrator_rows(
-            seeded.db,
-            "UPDATE change_sets SET reasons = %s::text[] WHERE change_set_id = %s RETURNING change_set_id",
-            reasons,
-            listed_under_auto_mode_off,
+        seeded.db.execute(
+            "UPDATE change_sets SET reasons = %s::text[] WHERE change_set_id = %s", reasons, listed_under_auto_mode_off
         )
 
 

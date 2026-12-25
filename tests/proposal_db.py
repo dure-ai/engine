@@ -9,7 +9,7 @@ from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.store import Lease, NewRecord
-from tests.store_db import Seeded, caller, current_release, migrator_rows
+from tests.store_db import Seeded, caller, current_release
 
 KEY = HmacKey("test-key-1", b"k" * 32)
 TEXT = "Deploys freeze on Fridays. Lunch is at noon. Hotfixes are the exception."
@@ -46,8 +46,7 @@ def seed_change_set(  # noqa: PLR0913 - one argument for each thing a test varie
     """A change set of a team-a record written by the migration role, in a state the store's own writes do not
     reach. items is the JSON its items column holds; reasons are the ones it waits for, the one it is listed under
     first."""
-    [(change_set_id,)] = migrator_rows(
-        seeded.db,
+    [(change_set_id,)] = seeded.db.query(
         "INSERT INTO change_sets (record_id, org_id, scope_type, owner_id, base_release_id, items, primary_verdict,"
         " verbalized_confidence, effective_confidence, confidence_formula_version, judge_version, diff_hmac,"
         " pending_reason, reasons, status)"
@@ -67,4 +66,4 @@ def seed_change_set(  # noqa: PLR0913 - one argument for each thing a test varie
 
 
 def change_sets(seeded: Seeded, columns: str) -> list[tuple[object, ...]]:
-    return migrator_rows(seeded.db, f"SELECT {columns} FROM change_sets ORDER BY change_set_id")  # noqa: S608 - column names written in the calling test
+    return seeded.db.query(f"SELECT {columns} FROM change_sets ORDER BY change_set_id")  # noqa: S608 - column names written in the calling test
