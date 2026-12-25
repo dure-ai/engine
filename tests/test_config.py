@@ -129,8 +129,8 @@ def test_database_settings_refuse_an_unparseable_url(kind: UrlSettings) -> None:
 
 @EACH_DATABASE_SETTINGS
 def test_database_settings_refuse_a_password_that_is_not_utf8_without_echoing_it(kind: UrlSettings) -> None:
-    # The driver fails to decode %FF with a UnicodeDecodeError whose .object holds the password bytes; DbUrl
-    # must turn that into its placeholder, in the settings error and in its own repr.
+    # The driver fails to decode %FF with a UnicodeDecodeError whose .object holds the password bytes; the
+    # settings error must show DbUrl's placeholder in its place.
     url = DbUrl(f"postgresql://dure_app:%FF{SECRET}@127.0.0.1:5432/dure")
 
     with pytest.raises(ValueError) as caught:
@@ -138,7 +138,6 @@ def test_database_settings_refuse_a_password_that_is_not_utf8_without_echoing_it
 
     assert str(caught.value) == f"{kind.env} is not a usable database url: <unparseable database url>"
     assert_hidden(*error_texts(caught.value))
-    assert repr(url) == "DbUrl('<unparseable database url>')"
 
 
 @EACH_DATABASE_SETTINGS

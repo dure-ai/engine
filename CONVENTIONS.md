@@ -34,7 +34,7 @@ Allowed imports inside `dure_mem`:
 | `db_url.py` | nothing; it parses a database connection string with the driver's parser and runs no SQL, so `config.py` holds one without importing the driver itself |
 | `errors.py` | nothing; it uses only the standard library, so every layer may import it |
 
-`domain/`, `ports/`, `app/` and `errors.py` use no third-party packages, with one exception: `app/` may import `anyio`. It is the async runtime the whole stack already runs on, and a use case needs it to shield a step from cancellation and to hand a blocking call off the event loop. The layer test enforces this table as written; when a rule gets in the way, change the table and the test together in their own PR.
+`domain/`, `ports/`, `app/`, `errors.py` and `db_url.py` use no third-party packages, with two exceptions. `app/` may import `anyio`. It is the async runtime the whole stack already runs on, and a use case needs it to shield a step from cancellation and to hand a blocking call off the event loop. `db_url.py` may import `psycopg`, for its connection string parser. The layer test enforces this table as written; when a rule gets in the way, change the table and the test together in their own PR.
 
 ## Identity and access
 

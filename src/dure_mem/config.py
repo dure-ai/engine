@@ -49,17 +49,24 @@ def _below_one_problem(name: str, count: int) -> str | None:
 
 
 def _db_url_from_env(env: str) -> DbUrl:
-    """The URL in the variable env. Unset and empty both read as "", which _require_db_url refuses: libpq reads "" as
+    """The URL in the variable env. Unset and empty both read as "", which _db_url_problem refuses: libpq reads "" as
     "use the defaults"."""
     return DbUrl(os.environ.get(env, ""))
 
 
-def _require_db_url(url: DbUrl, env: str) -> None:
-    """A database setting must be set and read by libpq as written, so a bad one fails at startup, not at connect."""
+def _db_url_problem(url: DbUrl) -> str | None:
+    """Why url cannot be a database setting, or None. It must be set and read by libpq as written, so a bad one
+    fails at startup, not at connect."""
     if url.text == "":
-        raise ValueError(f"{env} is not set")
+        return "is not set"
     if not url.is_unambiguous:
-        raise ValueError(f"{env} is not a usable database url: {url.redacted()}")
+        return f"is not a usable database url: {url.redacted()}"
+    return None
+
+
+def _require_db_url(url: DbUrl, env: str) -> None:
+    if (problem := _db_url_problem(url)) is not None:
+        raise ValueError(f"{env} {problem}")
 
 
 APP_URL_ENV = "DURE_DB_URL"

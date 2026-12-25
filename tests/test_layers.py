@@ -29,9 +29,9 @@ ALLOWED: Mapping[str, frozenset[str]] = {
 }
 # The entry points wire infra into the rest, so they may import every layer.
 ENTRY_POINTS = frozenset({f"{PACKAGE}.adapters.mcp.server", f"{PACKAGE}.adapters.cli"})
-NO_THIRD_PARTY = frozenset({"domain", "ports", "app", "errors"})
+NO_THIRD_PARTY = frozenset({"domain", "ports", "app", "errors", "db_url"})
 # The third-party packages such a layer may import all the same.
-THIRD_PARTY_EXCEPTIONS: Mapping[str, frozenset[str]] = {"app": frozenset({"anyio"})}
+THIRD_PARTY_EXCEPTIONS: Mapping[str, frozenset[str]] = {"app": frozenset({"anyio"}), "db_url": frozenset({"psycopg"})}
 
 
 def _module_name(root: Path, path: Path) -> str:
@@ -172,6 +172,11 @@ def test_allowed_imports_and_entry_points_pass(tmp_path: Path) -> None:
         ),
         (
             "db_url.py",
+            "import httpx\n",
+            "dure_mem/db_url.py:1 imports httpx: db_url may import only the standard library and psycopg outside dure_mem",
+        ),
+        (
+            "db_url.py",
             "from dure_mem import config\n",
             "dure_mem/db_url.py:1 imports dure_mem.config: db_url may not import config",
         ),
@@ -213,6 +218,7 @@ def test_allowed_imports_and_entry_points_pass(tmp_path: Path) -> None:
         "adapters-infra",
         "adapters-config",
         "config-infra",
+        "db-url-third-party",
         "db-url-config",
         "db-url-errors",
         "adapters-db-url",
