@@ -10,7 +10,7 @@ from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.store import Lease, NewRecord
-from tests.store_db import Seeded, caller, current_release
+from tests.store_db import Seeded, buckets, caller, current_release
 
 KEY = HmacKey("test-key-1", b"k" * 32)
 TEXT = "Deploys freeze on Fridays. Lunch is at noon. Hotfixes are the exception."
@@ -81,12 +81,9 @@ def waiting(  # noqa: PLR0913 - one argument for each column a test may need to 
     """A change set of a record of its own in scope, written by the migration role and made age ago, with one item
     that carries the verdict and names target. It waits for reason, which it is listed under, and for more_reasons.
     Returns its id."""
-    [(release,)] = migrator_rows(
-        seeded.db, "SELECT current_release_id FROM release_pointers WHERE org_id = %s", scope.org_id
+    [(release,)] = seeded.db.query("SELECT current_release_id FROM release_pointers WHERE org_id = %s", scope.org_id
     )
-    [(record_id,)] = migrator_rows(
-        seeded.db,
-        "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, content_hmac, hmac_key_id, ingest_status)"
+    [(record_id,)] = seeded.db.query("INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, content_hmac, hmac_key_id, ingest_status)"
         " VALUES (%s, %s, %s, 'mcp_record', %s, 'test-key-1', 'judged') RETURNING record_id",
         scope.org_id,
         scope.scope_type,
@@ -105,9 +102,7 @@ def waiting(  # noqa: PLR0913 - one argument for each column a test may need to 
         "conditions_quoted": True,
         "value_changed": False,
     }
-    [(change_set_id,)] = migrator_rows(
-        seeded.db,
-        "INSERT INTO change_sets (record_id, org_id, scope_type, owner_id, base_release_id, items, primary_verdict,"
+    [(change_set_id,)] = seeded.db.query("INSERT INTO change_sets (record_id, org_id, scope_type, owner_id, base_release_id, items, primary_verdict,"
         " verbalized_confidence, effective_confidence, confidence_formula_version, judge_version, diff_hmac,"
         " pending_reason, reasons, status, created_at)"
         " VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, 0.5, 0.5, 'conf-v0', %s, %s, %s, %s::text[], %s,"
@@ -132,12 +127,10 @@ def waiting(  # noqa: PLR0913 - one argument for each column a test may need to 
 
 def hold(seeded: Seeded, revision_id: int, reason: str = "quote_lost") -> None:
     """Put a revision on hold the way the store keeps one: without its text when what it rested on was deleted."""
-    _ = migrator_rows(
-        seeded.db,
-        "UPDATE knowledge_revisions SET status = 'held', hold_reason = %s,"
+    seeded.db.execute("UPDATE knowledge_revisions SET status = 'held', hold_reason = %s,"
         " claim_text = CASE WHEN %s = 'source_deleted' THEN NULL ELSE claim_text END,"
         " quote_text = CASE WHEN %s = 'source_deleted' THEN NULL ELSE quote_text END"
-        " WHERE revision_id = %s RETURNING revision_id",
+        " WHERE revision_id = %s",
         reason,
         reason,
         reason,
@@ -145,11 +138,18 @@ def hold(seeded: Seeded, revision_id: int, reason: str = "quote_lost") -> None:
     )
 
 
+def everywhere(seeded: Seeded) -> dict[ScopeRef, tuple[int, int]]:
+    """One waiting change set and one held revision in each of the 14 buckets: (change set, revision) by bucket."""
+    placed: dict[ScopeRef, tuple[int, int]] = {}
+    for bucket in buckets():
+        hold(seeded, seeded.revisions[bucket])
+        placed[bucket] = (waiting(seeded, bucket), seeded.revisions[bucket])
+    return placed
+
+
 def requote(seeded: Seeded, revision_id: int, quote: str) -> None:
     """Give a seeded revision, whose claim and quote are one text, a quote of its own."""
-    _ = migrator_rows(
-        seeded.db,
-        "UPDATE knowledge_revisions SET quote_text = %s WHERE revision_id = %s RETURNING revision_id",
+    seeded.db.execute("UPDATE knowledge_revisions SET quote_text = %s WHERE revision_id = %s",
         quote,
         revision_id,
     )

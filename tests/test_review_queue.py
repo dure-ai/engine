@@ -11,8 +11,8 @@ from dure_mem.domain.models import CallerPrincipal, ScopeRef, ScopeType
 from dure_mem.errors import StoreAccessError
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.store import HeldRevision, Opened, ReviewQueue
-from tests.proposal_db import DIFF_HMAC, TEAM_A, TEAM_B, hold, requote, waiting
-from tests.store_db import Seeded, add_revision, buckets, caller, callers, current_release, migrator_rows
+from tests.proposal_db import DIFF_HMAC, TEAM_A, TEAM_B, everywhere, hold, requote, waiting
+from tests.store_db import Seeded, add_revision, buckets, caller, callers, current_release
 
 pytestmark = pytest.mark.anyio
 
@@ -114,8 +114,7 @@ async def test_a_held_revision_is_in_the_queue_with_its_text(store: PgStore, see
     revision = seeded.revisions[TEAM_A]
     requote(seeded, revision, "the quote that was lost")
     hold(seeded, revision, "quote_lost")
-    [(knowledge_id,)] = migrator_rows(
-        seeded.db, "SELECT knowledge_id FROM knowledge_revisions WHERE revision_id = %s", revision
+    [(knowledge_id,)] = seeded.db.query("SELECT knowledge_id FROM knowledge_revisions WHERE revision_id = %s", revision
     )
     assert isinstance(knowledge_id, int)
 
@@ -144,10 +143,7 @@ async def test_a_revision_held_for_a_deleted_source_has_no_text(store: PgStore, 
 async def test_held_revisions_come_in_the_order_they_were_made(store: PgStore, seeded: Seeded) -> None:
     # The revision with the lower id is made the later one, and held first: neither its id nor its hold orders it.
     lower_id, higher_id = seeded.revisions[TEAM_A], new_revision(seeded, TEAM_A)
-    _ = migrator_rows(
-        seeded.db,
-        "UPDATE knowledge_revisions SET created_at = now() + interval '1 hour' WHERE revision_id = %s"
-        " RETURNING revision_id",
+    seeded.db.execute("UPDATE knowledge_revisions SET created_at = now() + interval '1 hour' WHERE revision_id = %s",
         lower_id,
     )
     hold(seeded, lower_id)
@@ -246,15 +242,6 @@ async def test_no_kind_of_scope_gives_an_empty_queue(store: PgStore, seeded: See
     assert (found.held, found.proposals) == ((), ())
 
 
-def everywhere(seeded: Seeded) -> dict[ScopeRef, tuple[int, int]]:
-    """One waiting change set and one held revision in each of the 14 buckets: (change set, revision) by bucket."""
-    seeded_everywhere: dict[ScopeRef, tuple[int, int]] = {}
-    for bucket in buckets():
-        hold(seeded, seeded.revisions[bucket])
-        seeded_everywhere[bucket] = (waiting(seeded, bucket), seeded.revisions[bucket])
-    return seeded_everywhere
-
-
 @pytest.mark.parametrize("by", callers(), ids=lambda c: f"{c.org_id}-{c.principal_id}")
 async def test_a_caller_reads_only_what_waits_in_their_own_scopes(
     store: PgStore, seeded: Seeded, by: CallerPrincipal
@@ -298,9 +285,7 @@ async def test_admin_review_reads_the_quote_of_a_target_in_another_teams_scope(s
 
 
 def audit_rows(seeded: Seeded) -> list[tuple[object, ...]]:
-    return migrator_rows(
-        seeded.db,
-        "SELECT org_id, actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code"
+    return seeded.db.query("SELECT org_id, actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code"
         " FROM decision_audit_log ORDER BY audit_id",
     )
 

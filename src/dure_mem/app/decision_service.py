@@ -8,6 +8,7 @@ written after the read in a short transaction of its own: no answer goes out bef
 import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
 from types import MappingProxyType
 from typing import get_args
 
@@ -140,7 +141,7 @@ class DecisionService:
         await self._note_opened(caller, queue)
         return PendingQueue(
             tuple(_held_view(held) for held in queue.held),
-            tuple(_pending_view(one, queue) for one in queue.proposals),
+            tuple(_pending_view(one, queue.read_at) for one in queue.proposals),
         )
 
     async def _refused(self, caller: CallerPrincipal, message: str) -> DureError:
@@ -168,7 +169,10 @@ class DecisionService:
 def _exported(caller: CallerPrincipal, kinds: Collection[ScopeType], queue: ReviewQueue) -> ReviewQueue:
     """queue, once every entry is checked against the kinds of scope asked for and against caller with the domain's
     own scope rule. The store's SQL already filtered them, so an entry that fails here is a bug in that filter: the
-    call fails rather than answer with the rest, and leaves no row that says admin review opened it."""
+    call fails rather than answer with the rest, and leaves no row that says admin review opened it.
+
+    The quote of a candidate's target is not checked here: it comes without its scope, and the store alone keeps it
+    to a revision of the proposal's own scope."""
     entries = [
         *((f"revision {held.revision_id}", held.scope) for held in queue.held),
         *((f"change set {one.proposal.change_set_id}", one.proposal.scope) for one in queue.proposals),
@@ -196,7 +200,7 @@ def _held_view(held: HeldRevision) -> HeldView:
     )
 
 
-def _pending_view(waiting: Waiting, queue: ReviewQueue) -> PendingView:
+def _pending_view(waiting: Waiting, read_at: datetime) -> PendingView:
     proposal = waiting.proposal
     return PendingView(
         change_set_id=proposal.change_set_id,
@@ -205,7 +209,7 @@ def _pending_view(waiting: Waiting, queue: ReviewQueue) -> PendingView:
         reason=proposal.reason,
         primary_verdict=proposal.primary_verdict,
         effective_confidence=proposal.effective_confidence,
-        pending_business_days=business_days_waiting(proposal.created_at, queue.read_at),
+        pending_business_days=business_days_waiting(proposal.created_at, read_at),
         diff_hash=diff_hash_text(proposal.diff_hmac),
         candidates=tuple(candidate_view(item, waiting.target_quotes) for item in proposal.items),
     )

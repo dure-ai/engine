@@ -1131,7 +1131,7 @@ class PgReview:
             left = limit - len(held)
             proposals = await self._proposals(scope, params, left) if left else []
             quotes = await self._quotes(scope, scope_params, proposals)
-            waiting = tuple(Waiting(proposal, quotes.get(proposal.change_set_id, {})) for proposal in proposals)
+            waiting = tuple(Waiting(proposal, quotes[proposal.change_set_id]) for proposal in proposals)
             return ReviewQueue(tuple(row.to_held() for row in held), waiting, clock.read_at)
 
     async def _proposals(self, scope: sql.SQL, params: Mapping[str, object], limit: int) -> list[Proposal]:
@@ -1150,7 +1150,7 @@ class PgReview:
     ) -> Mapping[int, Mapping[int, str]]:
         """For each proposal, by its change set id, the quotes of its targets in the proposal's own scope, among the
         scopes the transaction may see: read for all of them at once, and each kept only for a proposal of the scope
-        its revision is in."""
+        its revision is in. Every proposal has a key, one with no quote to show an empty mapping."""
         wanted = {
             item.target_revision_id
             for proposal in proposals
@@ -1158,7 +1158,7 @@ class PgReview:
             if item.target_revision_id is not None
         }
         if not wanted:
-            return {}
+            return {proposal.change_set_id: {} for proposal in proposals}
         query = sql.SQL(
             "SELECT revision_id, org_id, scope_type, owner_id, quote_text FROM knowledge_revisions"
             " WHERE revision_id = ANY (%(revision_ids)s::bigint[]) AND {scope} AND {shown}"

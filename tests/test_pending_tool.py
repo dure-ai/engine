@@ -18,7 +18,7 @@ from tests.auth_world import MemoryAudit, World
 from tests.db import DbUnderTest
 from tests.mcp_http_client import apost, rpc, serving
 from tests.proposal_db import waiting
-from tests.store_db import Seeded, add_org, migrator_rows, open_store
+from tests.store_db import Seeded, add_org, open_store
 from tests.untyped import JsonObject, json_list, json_object
 
 pytestmark = pytest.mark.anyio
@@ -115,8 +115,7 @@ async def test_an_admin_is_answered_with_other_teams_proposals_and_leaves_a_row_
     result = await call(client, world.issue(principal_id="ada", scopes=READER))
 
     assert shown(result) == [other, own]
-    assert migrator_rows(
-        org.db, "SELECT actor_principal_id, tool, target_kind, target_id, result FROM decision_audit_log"
+    assert org.db.query("SELECT actor_principal_id, tool, target_kind, target_id, result FROM decision_audit_log"
     ) == [("ada", "memory_pending", "change_set", str(other), "admin_review_used")]
 
 

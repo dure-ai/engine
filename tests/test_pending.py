@@ -17,8 +17,8 @@ from dure_mem.errors import DureError, StoreError
 from dure_mem.infra.postgres.uow import PgStore, PgUnitOfWork
 from dure_mem.ports.store import HeldRevision, Proposal, ReviewQueue, StorePort, UnitOfWork, Waiting
 from tests.auth_world import MemoryAudit
-from tests.proposal_db import TEAM_A, TEAM_B, hold, requote, waiting
-from tests.store_db import Seeded, buckets, caller, callers, migrator_rows
+from tests.proposal_db import TEAM_A, TEAM_B, everywhere, hold, requote, waiting
+from tests.store_db import Seeded, buckets, caller, callers
 from tests.untyped import json_list, json_object
 
 pytestmark = pytest.mark.anyio
@@ -49,28 +49,16 @@ def ids(queue: PendingQueue) -> list[int]:
 
 
 def review_rows(seeded: Seeded) -> list[tuple[object, ...]]:
-    return migrator_rows(
-        seeded.db,
-        "SELECT actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code"
+    return seeded.db.query("SELECT actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code"
         " FROM decision_audit_log ORDER BY target_kind, target_id::bigint",
     )
 
 
 def knowledge_id_of(seeded: Seeded, revision_id: int) -> int:
-    [(knowledge_id,)] = migrator_rows(
-        seeded.db, "SELECT knowledge_id FROM knowledge_revisions WHERE revision_id = %s", revision_id
+    [(knowledge_id,)] = seeded.db.query("SELECT knowledge_id FROM knowledge_revisions WHERE revision_id = %s", revision_id
     )
     assert isinstance(knowledge_id, int)
     return knowledge_id
-
-
-def everywhere(seeded: Seeded) -> dict[ScopeRef, tuple[int, int]]:
-    """One waiting change set and one held revision in each of the 14 buckets: (change set, revision) by bucket."""
-    placed: dict[ScopeRef, tuple[int, int]] = {}
-    for bucket in buckets():
-        hold(seeded, seeded.revisions[bucket])
-        placed[bucket] = (waiting(seeded, bucket), seeded.revisions[bucket])
-    return placed
 
 
 # Who may read the queue
@@ -362,16 +350,19 @@ class _Uow:
 
 class Returning:
     """The store, with a review queue that holds whatever a test gives it: what a scope filter that went wrong
-    would let through. Writes go to the real store, unless they are made to fail."""
+    would let through, noting whether each read asked for admin review. Writes go to the real store, unless they
+    are made to fail."""
 
     def __init__(self, store: PgStore, queue: ReviewQueue, *, writes_fail: bool = False) -> None:
         self._store: PgStore = store
         self._queue: ReviewQueue = queue
         self._writes_fail: bool = writes_fail
+        self.read_under_admin_review: list[bool] = []
 
     async def read[T](
         self, caller: CallerPrincipal, block: Callable[[UnitOfWork], Awaitable[T]], *, admin_review: bool = False
     ) -> T:
+        self.read_under_admin_review.append(admin_review)
         return await block(cast(UnitOfWork, cast(object, _Uow(self._queue))))
 
     def write_tx(
@@ -435,6 +426,17 @@ async def test_an_admin_shown_only_their_own_scopes_is_answered_without_a_write(
     answer = await pending(Returning(store, queue, writes_fail=True), ALICE)
 
     assert ids(answer) == [41]
+
+
+@pytest.mark.parametrize(("by", "expected"), [(ALICE, [True]), (CAROL, [False])], ids=["an-admin", "a-reviewer"])
+async def test_only_an_admins_read_asks_for_admin_review(
+    store: PgStore, by: CallerPrincipal, expected: list[bool]
+) -> None:
+    returning = Returning(store, of())
+
+    _ = await pending(returning, by)
+
+    assert returning.read_under_admin_review == expected
 
 
 @pytest.mark.parametrize(
