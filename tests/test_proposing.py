@@ -5,6 +5,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import replace
 
+import anyio
 import pytest
 
 from dure_mem.app.ingest_service import (
@@ -33,6 +34,7 @@ from dure_mem.domain.text_norm import (
 from dure_mem.domain.tokens import Scope
 from dure_mem.errors import LockTimeoutError
 from dure_mem.infra.hash_embedder import HashEmbedder
+from dure_mem.infra.postgres.repos import PgProposals
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.upstage.fake import FakeLlm
 from dure_mem.ports.llm import (
@@ -41,11 +43,20 @@ from dure_mem.ports.llm import (
     Inconsistency,
     LlmComparisonResult,
 )
-from dure_mem.ports.store import Proposal
+from dure_mem.ports.store import Lease, NewProposal, Proposal
 from tests.auth_world import MemoryAudit
 from tests.knowledge_db import add_knowledge, index_seeded
 from tests.proposal_db import DIFF_HMAC, KEY, TEAM_A, TEXT, base, change_sets, leased, seed_change_set
-from tests.store_db import MEMBERS, Seeded, buckets, caller, migrator_rows, table_locked
+from tests.store_db import (
+    MEMBERS,
+    Seeded,
+    app_backends_waiting_on_a_lock,
+    buckets,
+    caller,
+    migrator_rows,
+    table_locked,
+    wait_for,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -562,6 +573,39 @@ async def test_the_same_text_again_gets_the_answer_of_the_proposal_that_waits(st
 
     assert (first.outcome, second) == ("needs_decision", first)
     assert len(change_sets(seeded, "change_set_id")) == 1
+
+
+async def test_the_same_text_sent_while_its_proposal_is_being_stored_gets_the_answer_of_that_proposal(
+    store: PgStore, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second request waits for the record's row until the proposal is committed. What was committed while it
+    waited is part of its answer, as it is for a request sent afterwards."""
+    real = PgProposals.add
+    written = anyio.Event()
+
+    async def add_and_hold(self: PgProposals, lease: Lease, proposal: NewProposal) -> Proposal | None:
+        stored = await real(self, lease, proposal)
+        written.set()
+        await wait_for(lambda: app_backends_waiting_on_a_lock(seeded.db) == 1)
+        return stored
+
+    monkeypatch.setattr(PgProposals, "add", add_and_hold)
+    record = await judged(store, seeded, [candidate()])
+    answers: dict[str, RecordOutcome] = {}
+
+    async def first() -> None:
+        answers["first"] = await proposed(store, record)
+
+    async def meanwhile() -> None:
+        await written.wait()
+        answers["meanwhile"] = await again(ingest(store, []))
+
+    async with anyio.create_task_group() as requests:
+        requests.start_soon(first)
+        requests.start_soon(meanwhile)
+
+    assert answers["first"].outcome == "needs_decision"
+    assert answers["meanwhile"] == answers["first"]
 
 
 async def test_the_claims_of_a_recorded_text_name_what_extracted_them_and_the_key_of_their_hmacs(

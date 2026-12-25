@@ -166,7 +166,8 @@ class RecordWriter(Protocol):
     async def lock_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
         """find_live, holding the record's row lock until the transaction ends, for a write transaction that decides
         on it. A request still working on the record cannot change its state between this read and the decision:
-        its write waits, and then finds the lease taken over. Read-only transactions use find_live."""
+        its write waits, and then finds the lease taken over. The record is read as it is once the lock is held, with
+        what a transaction that held the row before committed. Read-only transactions use find_live."""
         ...
 
     async def add(self, record: NewRecord) -> Lease:

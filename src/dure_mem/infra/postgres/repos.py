@@ -550,7 +550,11 @@ class PgRecords:
         return await self._live(scope, content_hmac, locking=False)
 
     async def lock_live(self, scope: ScopeRef, content_hmac: bytes) -> LiveRecord | None:
-        return await self._live(scope, content_hmac, locking=True)
+        # A sub-select of the locking statement keeps the snapshot the statement began with, so it would not see a
+        # change set committed while the statement waited for the row. The record is read again once its row is locked.
+        if await self._live(scope, content_hmac, locking=True) is None:
+            return None
+        return await self._live(scope, content_hmac, locking=False)
 
     async def _live(self, scope: ScopeRef, content_hmac: bytes, *, locking: bool) -> LiveRecord | None:
         with self._session.guarded():
