@@ -7,7 +7,9 @@ from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from dure_mem.adapters.mcp.entry import DureMCPServer, tool_caller
-from dure_mem.app.ingest_service import MAX_TEXT_CHARS, TOOL, IngestService, Judged, RecordOutcome
+from dure_mem.app.ingest_service import MAX_TEXT_CHARS, TOOL, IngestService
+from dure_mem.app.judging import Judged
+from dure_mem.app.record_outcome import RecordOutcome
 from dure_mem.domain.models import CallerPrincipal, ScopeType
 
 # Makes the proposal of a judged record's candidates and ends its judging.

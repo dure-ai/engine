@@ -10,16 +10,10 @@ import anyio
 import pytest
 
 from dure_mem.app.candidates import CandidateView
-from dure_mem.app.ingest_service import (
-    Admitted,
-    GatedCandidate,
-    IngestService,
-    Judged,
-    JudgedCandidate,
-    RecordOutcome,
-    decision_answer,
-)
+from dure_mem.app.ingest_service import Admitted, IngestService
+from dure_mem.app.judging import GatedCandidate, Judged, JudgedCandidate
 from dure_mem.app.proposal_service import propose
+from dure_mem.app.record_outcome import RecordOutcome, decision_answer
 from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, ScopeRef
 from dure_mem.domain.proposals import Verdict
 from dure_mem.domain.text_norm import (
@@ -44,7 +38,7 @@ from dure_mem.ports.llm import (
     Inconsistency,
     LlmComparisonResult,
 )
-from dure_mem.ports.store import Lease, NewProposal, Proposal
+from dure_mem.ports.store import Lease, NewProposal, Proposal, Waiting
 from tests.auth_world import MemoryAudit
 from tests.knowledge_db import add_knowledge, index_seeded
 from tests.proposal_db import DIFF_HMAC, KEY, TEAM_A, TEXT, base, change_sets, leased, seed_change_set
@@ -85,19 +79,20 @@ def candidate(  # noqa: PLR0913 - one argument for each thing a test varies
     *,
     verdict: Verdict = "new",
     target: ExistingKnowledgeBrief | None = None,
+    also_shown: tuple[ExistingKnowledgeBrief, ...] = (),
     confidence: float = 0.9,
     inconsistency: Inconsistency | None = None,
     conditions: tuple[Condition, ...] = (),
     conditions_quoted: bool = True,
-    value_changed: bool = False,
 ) -> JudgedCandidate:
-    """A candidate of TEXT as judging hands it on, with the judge's answer about it."""
+    """A candidate of TEXT as judging hands it on, with the judge's answer about it. The judge was shown target,
+    which its answer names, and after it also_shown."""
     start = TEXT.index(quote)
     draft = ExtractedClaimDraft(claim, quote, conditions)
     gated = GatedCandidate(draft, start, start + len(quote), quote_norm_hmac(KEY.secret, quote), conditions_quoted)
     named = None if target is None else target.revision_id
     comparison = LlmComparisonResult(verdict, named, confidence, inconsistency, True, "unrelated")
-    return JudgedCandidate(gated, comparison, () if named is None else (named,), target, value_changed)
+    return JudgedCandidate(gated, comparison, (*(() if target is None else (target,)), *also_shown))
 
 
 async def judged(
@@ -277,7 +272,7 @@ async def test_the_change_set_keeps_what_was_judged_and_at_which_release(store: 
     target = add_knowledge(seeded.db, TEAM_A, "Deploys freeze on Thursdays", quote=THURSDAYS)
     other = add_knowledge(seeded.db, TEAM_A, "Lunch is at one", quote="Lunch is at one.")
     update = candidate(verdict="update", target=brief(target))
-    lunch = replace(candidate(LUNCH, LUNCH_CLAIM), read_revision_ids=(other, target))
+    lunch = candidate(LUNCH, LUNCH_CLAIM, also_shown=(brief(other, "Lunch is at one."), brief(target)))
     record = await judged(store, seeded, [update, lunch], unclaimed=(HOTFIX,))
 
     _ = await proposed(store, record)
@@ -292,8 +287,9 @@ async def test_the_change_set_keeps_what_was_judged_and_at_which_release(store: 
 async def test_the_change_set_keeps_what_the_gates_found_for_each_candidate(store: PgStore, seeded: Seeded) -> None:
     target = add_knowledge(seeded.db, TEAM_A, "Deploys freeze on Thursdays", quote=THURSDAYS)
     # The two results differ within each candidate, so one kept under the other's name is seen.
+    # Fridays for the Thursdays of its target is a changed value.
     unquoted_and_changing = candidate(
-        conditions=(EXCEPT,), conditions_quoted=False, verdict="update", target=brief(target), value_changed=True
+        conditions=(EXCEPT,), conditions_quoted=False, verdict="update", target=brief(target)
     )
     neither = candidate(LUNCH, LUNCH_CLAIM)
 
@@ -675,7 +671,7 @@ def test_a_reconfirm_proposal_is_not_answered_as_the_proposal_of_a_recorded_text
     )
 
     with pytest.raises(ValueError, match="'reconfirm_superseded' is not a reason a recorded text's proposal waits for"):
-        _ = decision_answer(reconfirm, {})
+        _ = decision_answer(Waiting(reconfirm, {}))
 
 
 @pytest.mark.parametrize("status", ["stale", "conflict", "rejected", "edit_requested", "approved"])

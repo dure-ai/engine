@@ -10,11 +10,12 @@ scope's policy are not looked at here.
 
 from collections.abc import Callable, Mapping, Sequence
 
-from dure_mem.app.ingest_service import Judged, JudgedCandidate, RecordOutcome, decision_answer, waiting_answer
+from dure_mem.app.judging import Judged, JudgedCandidate
+from dure_mem.app.record_outcome import RecordOutcome, decision_answer, waiting_answer
 from dure_mem.domain.models import CallerPrincipal, HmacKey
 from dure_mem.domain.proposals import PendingReason, kept_confidence, ordered_reasons
 from dure_mem.domain.text_norm import DiffCondition, DiffItem, DiffSubject, diff_hmac, diff_payload
-from dure_mem.ports.store import NewClaim, NewProposal, Proposal, ProposalItem, StorePort
+from dure_mem.ports.store import NewClaim, NewProposal, ProposalItem, StorePort, Waiting
 
 
 class _NotProposed(Exception):
@@ -50,17 +51,15 @@ async def propose(store: StorePort, diff_key: HmacKey, caller: CallerPrincipal, 
     or whose record already has a proposal waiting, keeps nothing of its own and answers with the proposal the
     record has, as the same text sent again would be answered; queued_for_judging while it has none yet."""
     try:
-        stored, quotes = await _stored(store, diff_key, caller, judged)
+        stored = await _stored(store, diff_key, caller, judged)
     except _NotProposed:
         record_id = judged.record_id
         waiting = await store.read(caller, lambda uow: uow.proposals.waiting_of(record_id))
         return waiting_answer(record_id, waiting)
-    return decision_answer(stored, quotes)
+    return decision_answer(stored)
 
 
-async def _stored(
-    store: StorePort, diff_key: HmacKey, caller: CallerPrincipal, judged: Judged
-) -> tuple[Proposal, Mapping[int, str]]:
+async def _stored(store: StorePort, diff_key: HmacKey, caller: CallerPrincipal, judged: Judged) -> Waiting:
     """One transaction: the claims, and the change set with the hash taken over both and the quotes of its targets
     as the store holds them here, which ends the record's judging. Returns the proposal and those quotes. Raises
     _NotProposed, which rolls the claims back, when the lease is no longer held or a proposal of the record
@@ -98,7 +97,7 @@ async def _stored(
         stored = await uow.proposals.add(lease, proposal)
         if stored is None:
             raise _NotProposed
-        return stored, quotes
+        return Waiting(stored, quotes)
 
 
 def _claim(judged_candidate: JudgedCandidate, judged: Judged) -> NewClaim:
@@ -134,13 +133,12 @@ def _item(claim_id: int, judged: JudgedCandidate) -> ProposalItem:
 
 
 def _diff_item(item: ProposalItem, quotes: Mapping[int, str]) -> DiffItem:
-    target = item.target_revision_id
     return DiffItem(
         claim_id=item.claim_id,
         verdict=item.verdict,
         claim_text=item.claim_text,
         quote_text=item.quote_text,
         conditions=tuple(DiffCondition(c.key, c.value, c.quote_text) for c in item.conditions),
-        target_revision_id=target,
-        target_quote_text=None if target is None else quotes.get(target),
+        target_revision_id=item.target_revision_id,
+        target_quote_text=item.target_quote(quotes),
     )

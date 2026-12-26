@@ -361,6 +361,11 @@ class ProposalItem:
     conditions_quoted: bool
     value_changed: bool
 
+    def target_quote(self, quotes: Mapping[int, str]) -> str | None:
+        """The quote of its target among quotes, which hold the quote of each target that still has one to show.
+        None when it names no target, or names one that has none."""
+        return None if self.target_revision_id is None else quotes.get(self.target_revision_id)
+
 
 @dataclass(frozen=True)
 class NewProposal:

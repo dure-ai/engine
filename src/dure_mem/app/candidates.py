@@ -27,7 +27,6 @@ class CandidateView:
 def candidate_view(item: ProposalItem, quotes: Mapping[int, str]) -> CandidateView:
     """item as an answer shows it. quotes holds the quote of each target that still has one to show, read for this
     answer."""
-    target = item.target_revision_id
     return CandidateView(
         claim_id=item.claim_id,
         claim_text=item.claim_text,
@@ -36,8 +35,8 @@ def candidate_view(item: ProposalItem, quotes: Mapping[int, str]) -> CandidateVi
         verdict=item.verdict,
         confidence=item.confidence,
         inconsistency=item.inconsistency,
-        target_revision_id=target,
-        target_quote_text=None if target is None else quotes.get(target),
+        target_revision_id=item.target_revision_id,
+        target_quote_text=item.target_quote(quotes),
     )
 
 

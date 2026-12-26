@@ -10,7 +10,9 @@ import anyio
 import psycopg
 import pytest
 
-from dure_mem.app.ingest_service import Admitted, IngestService, Judged, JudgedCandidate, RecordOutcome
+from dure_mem.app.ingest_service import Admitted, IngestService
+from dure_mem.app.judging import Judged, JudgedCandidate
+from dure_mem.app.record_outcome import RecordOutcome
 from dure_mem.domain.access import may_write, own_scope
 from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, InternalCapability, ScopeRef, ScopeType
 from dure_mem.domain.proposals import Verdict

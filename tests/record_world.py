@@ -2,7 +2,8 @@
 proposal."""
 
 from dure_mem.app.candidates import CandidateView
-from dure_mem.app.ingest_service import Judged, RecordOutcome
+from dure_mem.app.judging import Judged
+from dure_mem.app.record_outcome import RecordOutcome
 from dure_mem.domain.models import CallerPrincipal, HmacKey
 
 KEY = HmacKey("test-key-1", b"k" * 32)
