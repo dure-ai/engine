@@ -54,9 +54,9 @@ def _public_tables(conn: Connection) -> list[str]:
 
 def test_migrations_apply_twice_to_an_empty_database(empty_db: DbUnderTest) -> None:
     with psycopg.connect(empty_db.migrator_url) as conn:
-        assert apply_migrations(conn, SQL_DIR) == ["001_init_v0_1.sql", "002_embedding_model.sql"]
+        assert apply_migrations(conn, SQL_DIR) == ["001_init_v0_1.sql", "002_embedding_model.sql", "003_change_set_reasons.sql"]
         first = _public_tables(conn)
-        assert apply_migrations(conn, SQL_DIR) == ["001_init_v0_1.sql", "002_embedding_model.sql"]
+        assert apply_migrations(conn, SQL_DIR) == ["001_init_v0_1.sql", "002_embedding_model.sql", "003_change_set_reasons.sql"]
         second = _public_tables(conn)
     assert "releases" in first
     assert second == first

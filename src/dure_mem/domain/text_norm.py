@@ -14,10 +14,12 @@ Standard library only.
 """
 
 import hmac
+import itertools
 import json
 import math
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import cast
 
@@ -141,9 +143,14 @@ def _canonical_object(pairs: Mapping[object, object], clean: Callable[[str], str
         members[clean(name)] = _canonical(item, clean)
     if len(members) != len(pairs):
         raise ValueError("two object names are equal after normalization")
-    # The RFC orders names by UTF-16 code unit, which differs from code-point order above U+FFFF.
-    ordered = sorted(members, key=lambda name: name.encode("utf-16-be"))
+    ordered = sorted(members, key=_code_units)
     return "{" + ",".join(f"{json.dumps(name, ensure_ascii=False)}:{members[name]}" for name in ordered) + "}"
+
+
+def _code_units(text: str) -> bytes:
+    """A sort key for the order the RFC gives names: by UTF-16 code unit, which differs from code-point order above
+    U+FFFF."""
+    return text.encode("utf-16-be")
 
 
 # ECMAScript writes a number without an exponent while its decimal point position is in this range, that is
@@ -226,9 +233,85 @@ def embed_text_hmac(key: bytes, text: str) -> bytes:
 def diff_hmac(key: bytes, payload: JsonValue) -> bytes:
     """The 32 bytes stored with a change set: HMAC-SHA256 over the canonical JSON of payload, with every string in NFC.
 
-    The caller builds the payload and orders its arrays; this function fixes only what is the same for any payload.
+    A change set's payload comes from diff_payload, which orders its arrays; this function fixes only what is the same
+    for any payload.
     """
     return hmac_sha256(key)(_canonical(payload, nfc).encode())
+
+
+@dataclass(frozen=True)
+class DiffCondition:
+    key: str
+    value: str
+    quote_text: str
+
+
+@dataclass(frozen=True)
+class DiffItem:
+    """One candidate of a proposal as the person who decides on it reads it. target_quote_text is the quote of the
+    revision the candidate names, as the store holds it when the hash is taken: a target that is retracted or deleted
+    afterwards no longer gives it, so the hash a person was shown stops matching."""
+
+    claim_id: int
+    verdict: str
+    claim_text: str
+    quote_text: str
+    conditions: tuple[DiffCondition, ...]
+    target_revision_id: int | None
+    target_quote_text: str | None
+
+
+@dataclass(frozen=True)
+class DiffSubject:
+    """What one diff_hash stands for: the proposal made of a record at a base release. previous_change_set_id is the
+    closed change set this one follows, so judging a record again after a close gives another hash. A proposal that is
+    stored again gets new claim ids, and so another hash too: only a hash taken again from a stored proposal is the
+    same as the one stored with it."""
+
+    record_id: int
+    base_release_id: int
+    scope_type: str
+    owner_id: str
+    previous_change_set_id: int | None
+    items: tuple[DiffItem, ...]
+
+
+def diff_payload(subject: DiffSubject) -> JsonValue:
+    """The payload a change set's diff_hash is taken over. Every hash of a proposal is taken over this form, so that
+    one taken again later from what the store holds can be compared with the one stored.
+
+    Items are in the order of claim_id. Each item's conditions are in the order of key, then value, then quote_text,
+    compared in NFC and by UTF-16 code unit, the order canonical JSON gives names. The change set's own id is not part
+    of it: the database assigns that after the hash is taken. Raises ValueError when two items carry one claim_id.
+    """
+    items = sorted(subject.items, key=lambda item: item.claim_id)
+    for item, following in itertools.pairwise(items):
+        if item.claim_id == following.claim_id:
+            raise ValueError(f"claim_id {item.claim_id} names two items")
+    return {
+        "record_id": subject.record_id,
+        "base_release_id": subject.base_release_id,
+        "scope_type": nfc(subject.scope_type),
+        "owner_id": nfc(subject.owner_id),
+        "previous_change_set_id": subject.previous_change_set_id,
+        "items": [_item_payload(item) for item in items],
+    }
+
+
+def _item_payload(item: DiffItem) -> JsonValue:
+    conditions = sorted(
+        ((nfc(c.key), nfc(c.value), nfc(c.quote_text)) for c in item.conditions),
+        key=lambda parts: tuple(_code_units(part) for part in parts),
+    )
+    return {
+        "claim_id": item.claim_id,
+        "verdict": nfc(item.verdict),
+        "claim_text": nfc(item.claim_text),
+        "quote_text": nfc(item.quote_text),
+        "conditions": [{"key": key, "value": value, "quote_text": quote} for key, value, quote in conditions],
+        "target_revision_id": item.target_revision_id,
+        "target_quote_text": None if item.target_quote_text is None else nfc(item.target_quote_text),
+    }
 
 
 def diff_hash_text(digest: bytes) -> str:
