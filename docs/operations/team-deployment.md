@@ -160,7 +160,8 @@ engine logs a warning when it sets up its model client.
   `sql/004_llm_budget.sql` creates the tables: apply it before the new version of the engine starts, because without
   them every model call is refused.
 - **When it is reached**, model calls start again at 00:00 UTC. To go on sooner, raise `DURE_LLM_BUDGET_USD` and restart
-  the engine.
+  the engine. A text that `memory_record` queued meanwhile is retried after 1 minute, 10 minutes and 1 hour; when
+  the cap is still reached at the last of these, it waits for an admin, who retries it with the `memory_admin` tool.
 - **When the database cannot be reached, no model call is sent**, with or without a cap: a call that cannot be counted
   could pass it, and without the database its answer could not be stored either. `memory_recall` then answers a
   retryable `EMBEDDING_UNAVAILABLE`, `memory_record` queues its text for judging if the database is back by then, and the

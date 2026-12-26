@@ -294,13 +294,15 @@ class LeaseHold:
     """The leases one request may hold on its record, the newest first. A write that sets a lease (the claim, a
     renewal) notes it inside its transaction, before the COMMIT, so a cancel that arrives during that COMMIT can
     still end it: holding releases whichever of these the record holds, and a lease whose COMMIT did not go through
-    matches nothing, so the one held before it is released instead. Mutable on purpose: it carries what a
-    transaction set out of a block that a cancel leaves."""
+    matches nothing, so the one held before it is released instead. A lease that is noted again while it is the newest,
+    as when one step hands it to the next, is kept once. Mutable on purpose: it carries what a transaction set out of a
+    block that a cancel leaves."""
 
     leases: tuple[Lease, ...] = ()
 
     def note(self, lease: Lease) -> None:
-        self.leases = (lease, *self.leases)
+        if self.leases[:1] != (lease,):
+            self.leases = (lease, *self.leases)
 
 
 # How long a cancelled request may spend ending its record's lease before the cancel goes on. The write's own commit

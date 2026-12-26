@@ -1,6 +1,8 @@
 """The judging retry job against the database: when a waiting record is retried, as whom, how its waits grow, when an
 admin is told, and what keeps two runs, other orgs and other requests apart."""
 
+import hashlib
+import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -16,6 +18,7 @@ from dure_mem.adapters.mcp.server import create_app, rerun_with
 from dure_mem.app.ingest_service import Admitted, IngestService, Judged, RecordOutcome
 from dure_mem.app.judging_retry import JudgingRetry, RetrySettings, log_admin_notice
 from dure_mem.app.proposal_service import propose
+from dure_mem.config import LlmSettings, UpstageEndpoint
 from dure_mem.domain.models import CallerPrincipal, HmacKey, InternalCapability, ScopeRef, ScopeType
 from dure_mem.domain.tokens import Role, Scope
 from dure_mem.errors import (
@@ -27,12 +30,16 @@ from dure_mem.errors import (
     StoreError,
 )
 from dure_mem.infra.hash_embedder import HashEmbedder
+from dure_mem.infra.postgres.llm_budget import PgBudgetStore
 from dure_mem.infra.postgres.pool import AsyncPool
-from dure_mem.infra.postgres.repos import PgEmbedCache
+from dure_mem.infra.postgres.repos import PgEmbedCache, PgRecords
 from dure_mem.infra.postgres.retry_queue import PgRetryQueue, author_caller
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.upstage.fake import FakeLlm
-from dure_mem.ports.ledger import TokenUsage
+from dure_mem.infra.upstage.llm_client import SolarLlm
+from dure_mem.infra.upstage.paid_call import PaidCalls
+from dure_mem.infra.upstage.transport import HttpResponse
+from dure_mem.ports.ledger import LedgerRow, TokenUsage
 from dure_mem.ports.llm import (
     Comparison,
     ExistingKnowledgeBrief,
@@ -40,14 +47,17 @@ from dure_mem.ports.llm import (
     Extraction,
     LlmCallMeta,
     LlmComparisonResult,
+    LlmPort,
 )
 from dure_mem.ports.retry import AdminNotice, RetryCode
 from dure_mem.ports.store import Lease
 from tests.async_barrier import Barrier
 from tests.auth_world import MemoryAudit, World
+from tests.blocking import WAIT_S, Blocker
 from tests.knowledge_db import add_knowledge
 from tests.mcp_http_client import serving
-from tests.store_db import Seeded, caller, open_store
+from tests.solar_doubles import API_KEY, PROMPT_HMAC, Script
+from tests.store_db import TEST_SETTINGS, Seeded, caller, open_store, slow_commits_of
 
 KEY = HmacKey("test-key-1", b"k" * 32)
 DIFF_KEY = HmacKey("test-diff-key-1", b"d" * 32)
@@ -131,6 +141,41 @@ class PartlyRepeating(StepLlm):
         return Comparison(answer, LlmCallMeta("fake", TokenUsage(0, 0), 0.0))
 
 
+class HeldLlm(StepLlm):
+    """Waits at blocker in each extraction."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.blocker = Blocker()
+
+    @override
+    async def extract_claims(
+        self, raw_text: str, *, previous_text: str | None, scope: ScopeRef, record_id: int | None = None
+    ) -> Extraction:
+        await self.blocker.hold()
+        return await super().extract_claims(raw_text, previous_text=previous_text, scope=scope, record_id=record_id)
+
+
+# A chat completion that extracts nothing, so the record is judged with no further model call.
+NO_CLAIMS = {
+    "choices": [{"message": {"content": '{"claims": [], "unclaimed_sentences": []}'}, "finish_reason": "stop"}],
+    "model": "m",
+}
+
+
+def capped_solar(pool: AsyncPool, script: Script) -> SolarLlm:
+    """The real chat client on script, with a cap of 1 USD that is counted in Postgres."""
+
+    async def drop(_: LedgerRow) -> None:
+        return None
+
+    settings = LlmSettings(UpstageEndpoint(API_KEY), budget_usd=1.0)
+    calls = PaidCalls.from_settings(
+        settings, budget_store=PgBudgetStore(pool, TEST_SETTINGS), ledger=drop, transport=script
+    )
+    return SolarLlm(settings, calls=calls, prompt_hmac=PROMPT_HMAC)
+
+
 @dataclass
 class Judging:
     """A stand-in for the step that makes the proposal, which ends the record's judging as that step will: mark_judged
@@ -162,6 +207,19 @@ class LosingQueue(PgRetryQueue):
         raise StoreError("scripted")
 
 
+class KeepingQueue(PgRetryQueue):
+    """A queue that keeps the leases each requeue was given."""
+
+    def __init__(self, pool: AsyncPool) -> None:
+        super().__init__(pool)
+        self.given: list[Sequence[Lease]] = []
+
+    @override
+    async def requeue(self, capability: InternalCapability, leases: Sequence[Lease], code: RetryCode) -> bool:
+        self.given.append(leases)
+        return await super().requeue(capability, leases, code)
+
+
 @dataclass
 class Notices:
     got: list[AdminNotice] = field(default_factory=list)
@@ -177,12 +235,12 @@ class Rig:
     pool: AsyncPool
     notices: Notices = field(default_factory=Notices)
 
-    def ingest(self, llm: FakeLlm, embedder: HashEmbedder | None = None) -> IngestService:
+    def ingest(self, llm: LlmPort, embedder: HashEmbedder | None = None) -> IngestService:
         return IngestService(self.store, llm, embedder or HashEmbedder(), MemoryAudit(), KEY)
 
     def job(
         self,
-        llm: FakeLlm,
+        llm: LlmPort,
         judge: Judging,
         settings: RetrySettings | None = None,
         embedder: HashEmbedder | None = None,
@@ -384,6 +442,31 @@ async def test_a_judging_step_that_fails_on_a_retry_waits_its_next_timed_wait(ri
         ("judging_pending", "llm_error", 1),
         10,
     )
+
+
+async def test_a_retry_over_the_cost_cap_sends_nothing_and_goes_through_once_the_cap_has_room(rig: Rig) -> None:
+    record_id = await rig.waiting("budget_exceeded")
+    script = Script(HttpResponse(200, {}, json.dumps(NO_CLAIMS).encode()))
+    llm = capped_solar(rig.pool, script)
+    rig.seeded.db.execute(
+        "INSERT INTO llm_budget_spent (key_digest, utc_day, spent_usd) VALUES (%s, (now() AT TIME ZONE 'UTC')::date, 1)",
+        hashlib.sha256(API_KEY.encode()).digest(),
+    )
+    job = rig.job(llm, Judging(rig.store))
+    rig.make_due(record_id)
+
+    await job.visit("acme-org")
+
+    assert (script.sent, rig.state(record_id), rig.wait_minutes(record_id)) == (
+        [],
+        ("judging_pending", "budget_exceeded", 1),
+        10,
+    )
+    rig.seeded.db.execute("UPDATE llm_budget_spent SET utc_day = utc_day - 1")  # as after midnight
+    rig.make_due(record_id)
+    await job.visit("acme-org")
+    assert (len(script.sent), rig.state(record_id)) == (1, ("judged", "budget_exceeded", 2))
+    assert rig.seeded.db.query("SELECT count(*) FROM llm_budget_holds") == [(0,)]
 
 
 # Records left by a request that stopped
@@ -591,6 +674,18 @@ async def test_a_retry_whose_renewed_lease_was_never_committed_waits_counted(
     await rig.job(StepLlm(), Judging(rig.store)).visit("acme-org")
 
     assert (rig.state(record_id), rig.wait_minutes(record_id)) == (("judging_pending", "retry_error", 1), 10)
+
+
+async def test_a_failed_retry_hands_back_each_lease_it_held_once(rig: Rig) -> None:
+    rig.make_due(await rig.waiting())
+    queue = KeepingQueue(rig.pool)
+    judge = Judging(rig.store, before=[RuntimeError("judging broke")])
+
+    await JudgingRetry(queue, rerun_with(rig.ingest(StepLlm()), judge), rig.notices).visit("acme-org")
+
+    # The claim's, the one renewed after the extraction and the one renewed by judging.
+    [leases] = queue.given
+    assert (len(leases), len(set(leases))) == (3, 3)
 
 
 async def test_the_log_of_a_failed_retry_names_the_record_and_not_the_text(
@@ -826,6 +921,64 @@ async def test_the_job_keeps_visiting_until_it_is_cancelled(rig: Rig) -> None:
         await job.run()
 
     assert rig.state(record_id)[0] == "judged"
+
+
+async def stop_once(job: JudgingRetry, reached: Callable[[], Awaitable[None]]) -> None:
+    """Cancel the job from outside, as the server does when it stops, once reached returns."""
+    with anyio.fail_after(WAIT_S):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(job.run)
+            await reached()
+            tasks.cancel_scope.cancel()
+
+
+LEASE_ENDED = "SELECT ingest_status, next_retry_at <= now() FROM raw_records WHERE record_id = %s"
+
+
+async def test_a_job_stopped_while_a_retry_extracts_ends_the_records_lease(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    llm = HeldLlm()
+
+    await stop_once(rig.job(llm, Judging(rig.store)), llm.blocker.entered)
+
+    assert rig.seeded.db.query(LEASE_ENDED, record_id) == [("collected", True)]
+
+
+async def test_a_job_stopped_while_a_retry_proposes_ends_the_records_lease(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    proposing = Blocker()
+
+    await stop_once(rig.job(StepLlm(), Judging(rig.store, before=[proposing.hold])), proposing.entered)
+
+    assert rig.seeded.db.query(LEASE_ENDED, record_id) == [("collected", True)]
+
+
+async def test_a_job_stopped_while_a_retry_commits_its_renewed_lease_ends_that_lease(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    slow_commits_of(rig.seeded, "UPDATE")
+    renewed = anyio.Event()
+    real = PgRecords.renew
+
+    async def then_commit(self: PgRecords, lease: Lease) -> Lease | None:
+        result = await real(self, lease)
+        renewed.set()
+        return result
+
+    monkeypatch.setattr(PgRecords, "renew", then_commit)
+
+    async def committing() -> None:
+        await renewed.wait()
+        await anyio.sleep(0.2)  # the renewal's COMMIT waits on the slow trigger
+
+    # The proposal waits too, so a cancel that a loaded machine delivers late still finds the record under a lease.
+    await stop_once(rig.job(StepLlm(), Judging(rig.store, before=[Blocker().hold])), committing)
+
+    assert rig.seeded.db.query(LEASE_ENDED, record_id) == [("collected", True)]
 
 
 async def test_a_visit_that_cannot_list_the_orgs_is_logged_and_does_not_raise(

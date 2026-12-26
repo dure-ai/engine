@@ -11,10 +11,11 @@ at once and is not counted, since its last attempt told nothing about the provid
 its record back, such as when the server stops, is one that failed: the record takes its next wait, so none is retried
 without an end.
 
-The job runs in the dure-serve process, so its model calls share that process's cost budget and per-key concurrency
-slots with live requests. It takes only a few of them: one org at a time, and at most RetrySettings.concurrency
-records at once. That holds for one dure-serve process; a second process would run a second job with its own budget
-and slots, and the store only keeps the two from claiming for one org at once or leasing one record twice.
+The job runs in the dure-serve process, so its model calls share that process's per-key concurrency slots with live
+requests. It takes only a few of them: one org at a time, and at most RetrySettings.concurrency records at once. That
+holds for one dure-serve process; a second process would run a second job with its own slots, and the store only keeps
+the two from claiming for one org at once or leasing one record twice. The cost cap is the store's, shared by every
+process, so a retry counts against it wherever it runs.
 """
 
 import logging
