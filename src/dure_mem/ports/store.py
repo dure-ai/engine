@@ -440,9 +440,10 @@ class ProposalStore(Protocol):
     async def end_with_waiting(self, lease: Lease) -> Waiting | None:
         """If a change set of the leased record already waits for a decision, end the record's judging with it, as
         add does with the one it stores, and return it with the quotes of its targets as waiting_of gives them: the
-        record is judged from here on. None, changing nothing, when none waits or the lease is no longer held;
-        add_claims tells the two apart. The record's row stays locked until the transaction ends, so no request
-        stores a proposal of the record between this look and what the transaction writes next."""
+        record is judged from here on. None, changing nothing, when none waits or the lease is no longer held. A
+        request whose proposal add did not store tells the two causes apart here: only one that still holds the
+        record gets a change set. The record's row is locked before the look and stays locked until the transaction
+        ends, so the look sees what a transaction that held the row before it committed."""
         ...
 
     async def add_claims(self, lease: Lease, claims: Sequence[NewClaim]) -> tuple[int, ...] | None:

@@ -15,7 +15,7 @@ from dure_mem.app.ingest_service import TOOL, Judged, JudgedCandidate, RecordOut
 from dure_mem.domain.models import CallerPrincipal, HmacKey
 from dure_mem.domain.proposals import PendingReason, kept_confidence, ordered_reasons
 from dure_mem.domain.text_norm import DiffCondition, DiffItem, DiffSubject, diff_hmac, diff_payload
-from dure_mem.ports.store import NewClaim, NewProposal, ProposalItem, StorePort, UnitOfWork, Waiting
+from dure_mem.ports.store import Lease, NewClaim, NewProposal, Proposal, ProposalItem, StorePort, Waiting
 
 logger = logging.getLogger(__name__)
 
@@ -49,83 +49,82 @@ async def propose(store: StorePort, diff_key: HmacKey, caller: CallerPrincipal, 
     """Store judged's candidates and the change set made of them, end the record's judging, and answer
     needs_decision with the proposal as stored. The change set's diff_hash is made with diff_key.
 
-    Everything is written through judged's lease in one transaction. A record that already has a proposal waiting
-    ends its judging with that one, and the request keeps nothing of its own and answers with it. A request that no
-    longer holds the record writes nothing and answers with the proposal the record has, as the same text sent
-    again would be answered; queued_for_judging while it has none yet."""
+    Everything is written through judged's lease in one transaction. A request whose proposal is not stored keeps
+    nothing of its own and answers with the proposal the record has, as the same text sent again would be answered;
+    queued_for_judging while it has none yet. When it still holds the record, it ends the record's judging with
+    that proposal."""
     try:
-        ended_with = await _stored(store, diff_key, caller, judged)
+        stored, quotes = await _stored(store, diff_key, caller, judged)
     except _NotProposed:
-        record_id = judged.record_id
-        waiting = await store.read(caller, lambda uow: uow.proposals.waiting_of(record_id))
-        return waiting_answer(record_id, waiting)
-    return decision_answer(ended_with.proposal, ended_with.target_quotes)
+        return waiting_answer(judged.record_id, await _given_way(store, caller, judged.lease))
+    return decision_answer(stored, quotes)
 
 
-async def _stored(store: StorePort, diff_key: HmacKey, caller: CallerPrincipal, judged: Judged) -> Waiting:
-    """One transaction that ends the record's judging with a proposal, and returns that proposal with the quotes of
-    its targets as the store holds them here: the one made of judged's candidates, or the one of the record that
-    already waited. Raises _NotProposed as _written does."""
-    lease = judged.lease
+async def _given_way(store: StorePort, caller: CallerPrincipal, lease: Lease) -> Waiting | None:
+    """For a request whose proposal was not stored: the proposal the record has, or None while it has none.
+
+    A request that no longer holds the record changes nothing: the request that took the record over ends it. One
+    that still holds it lost to a change set of the record that already waits. No request leaves a leased record
+    with one, since a change set and the end of its record's judging are one write, so something else stored it.
+    This request then ends the record with that change set rather than fail: left collected, the record would be
+    taken over, extracted and judged again each time its lease ran out, and lose to the same change set each time.
+    Ended, it is in the state a stored proposal leaves it in, and the same text sent again is answered with the
+    proposal that waits."""
     async with store.write_tx(caller) as uow:
-        # The look locks the record's row: until the transaction ends nothing takes the record over, and no other
-        # request stores a proposal of it.
-        #
-        # No request leaves a leased record with a proposal waiting, since the change set and the end of the
-        # record's judging are one write. The request that finds one still ends the record with it rather than
-        # fail: a failed request would leave the record collected, to be taken over, extracted and judged again
-        # each time its lease ran out, and to find the same change set each time. Ended, the record is in the state
-        # a stored proposal leaves it in, and the same text sent again is answered with the proposal that waits.
-        waiting = await uow.proposals.end_with_waiting(lease)
-        if waiting is None:
-            return await _written(uow, diff_key, judged)
+        ended_with = await uow.proposals.end_with_waiting(lease)
+        if ended_with is None:
+            return await uow.proposals.waiting_of(lease.record_id)
+    # Once the record's end is committed. The line holds no text of the record.
     logger.warning(
         "%s ended leased record %d with change set %d, which already waited",
         TOOL,
         lease.record_id,
-        waiting.proposal.change_set_id,
+        ended_with.proposal.change_set_id,
     )
-    return waiting
+    return ended_with
 
 
-async def _written(uow: UnitOfWork, diff_key: HmacKey, judged: Judged) -> Waiting:
-    """In uow, which holds the record's row: the claims, and the change set with the hash taken over both and the
-    quotes of its targets as the store holds them here, which ends the record's judging. Returns the proposal and
-    those quotes. Raises _NotProposed, which rolls the claims back, when the lease is no longer held, or when a
-    writer that did not take the record's row stored a change set of the record since the look: the table lets one
-    wait for a record, and refuses this one."""
+async def _stored(
+    store: StorePort, diff_key: HmacKey, caller: CallerPrincipal, judged: Judged
+) -> tuple[Proposal, Mapping[int, str]]:
+    """One transaction: the claims, and the change set with the hash taken over both and the quotes of its targets
+    as the store holds them here, which ends the record's judging. Returns the proposal and those quotes. Raises
+    _NotProposed, which rolls the claims back, when the lease is no longer held or a proposal of the record
+    already waits."""
     lease, candidates = judged.lease, judged.candidates
     targets = sorted({one.target.revision_id for one in candidates if one.target is not None})
-    claim_ids = await uow.proposals.add_claims(lease, [_claim(one, judged) for one in candidates])
-    if claim_ids is None:
-        raise _NotProposed
-    previous = await uow.proposals.last_closed(lease.record_id)
-    # The targets are not locked, so a quote read here may be gone when the proposal is decided; the hash then no
-    # longer matches.
-    quotes = await uow.proposals.target_quotes(judged.scope, targets)
-    items = tuple(_item(claim_id, one) for claim_id, one in zip(claim_ids, candidates, strict=True))
-    subject = DiffSubject(
-        record_id=lease.record_id,
-        base_release_id=judged.base_release_id,
-        scope_type=judged.scope.scope_type,
-        owner_id=judged.scope.owner_id,
-        previous_change_set_id=previous,
-        items=tuple(_diff_item(item, quotes) for item in items),
-    )
-    proposal = NewProposal(
-        base_release_id=judged.base_release_id,
-        read_revision_ids=tuple(revision for one in candidates for revision in one.read_revision_ids),
-        items=items,
-        unclaimed_sentences=judged.unclaimed_sentences,
-        judge_version=judged.judge_version,
-        diff_hmac=diff_hmac(diff_key.secret, diff_payload(subject)),
-        reasons=ordered_reasons(reason for reason, holds in _HOLDS.items() if holds(candidates)),
-        previous_change_set_id=previous,
-    )
-    stored = await uow.proposals.add(lease, proposal)
-    if stored is None:
-        raise _NotProposed
-    return Waiting(stored, quotes)
+    async with store.write_tx(caller) as uow:
+        # Storing the claims locks the record's row: until the transaction ends nothing takes the record over, and
+        # no other proposal of it is stored. The targets are not locked, so a quote read here may be gone when the
+        # proposal is decided; the hash then no longer matches.
+        claim_ids = await uow.proposals.add_claims(lease, [_claim(one, judged) for one in candidates])
+        if claim_ids is None:
+            raise _NotProposed
+        previous = await uow.proposals.last_closed(lease.record_id)
+        quotes = await uow.proposals.target_quotes(judged.scope, targets)
+        items = tuple(_item(claim_id, one) for claim_id, one in zip(claim_ids, candidates, strict=True))
+        subject = DiffSubject(
+            record_id=lease.record_id,
+            base_release_id=judged.base_release_id,
+            scope_type=judged.scope.scope_type,
+            owner_id=judged.scope.owner_id,
+            previous_change_set_id=previous,
+            items=tuple(_diff_item(item, quotes) for item in items),
+        )
+        proposal = NewProposal(
+            base_release_id=judged.base_release_id,
+            read_revision_ids=tuple(revision for one in candidates for revision in one.read_revision_ids),
+            items=items,
+            unclaimed_sentences=judged.unclaimed_sentences,
+            judge_version=judged.judge_version,
+            diff_hmac=diff_hmac(diff_key.secret, diff_payload(subject)),
+            reasons=ordered_reasons(reason for reason, holds in _HOLDS.items() if holds(candidates)),
+            previous_change_set_id=previous,
+        )
+        stored = await uow.proposals.add(lease, proposal)
+        if stored is None:
+            raise _NotProposed
+        return stored, quotes
 
 
 def _claim(judged_candidate: JudgedCandidate, judged: Judged) -> NewClaim:

@@ -45,7 +45,7 @@ from dure_mem.ports.llm import (
     Inconsistency,
     LlmComparisonResult,
 )
-from dure_mem.ports.store import Lease, NewProposal, Proposal, Waiting
+from dure_mem.ports.store import Lease, NewProposal, Proposal
 from tests.auth_world import MemoryAudit
 from tests.knowledge_db import add_knowledge, index_seeded
 from tests.proposal_db import DIFF_HMAC, KEY, TEAM_A, TEXT, base, change_sets, leased, seed_change_set
@@ -326,14 +326,26 @@ async def test_a_confidence_is_answered_and_kept_no_higher_than_the_judge_stated
     assert [view.confidence for view in answer.candidates] == [0.95, 0.899]
 
 
+def last_claim_id_given(seeded: Seeded) -> object:
+    """The last claim id the table gave out, also to a transaction that rolled back: a sequence keeps what it gave.
+    None while it gave none."""
+    [(last,)] = seeded.db.query(
+        "SELECT last_value FROM pg_sequences WHERE sequencename = 'candidate_claims_claim_id_seq'"
+    )
+    return last
+
+
 async def test_a_proposal_that_cannot_be_stored_keeps_none_of_its_claims(store: PgStore, seeded: Seeded) -> None:
     """The claims and the change set are one transaction: a request that fails between the two leaves the record as
     it was, for the next request to take over."""
     record = await judged(store, seeded, [candidate()])
+    assert last_claim_id_given(seeded) is None
 
     with table_locked(seeded.db, "change_sets"), pytest.raises(LockTimeoutError):
         _ = await proposed(store, record)
 
+    # The request failed once its claims were written, not before.
+    assert last_claim_id_given(seeded) is not None
     assert (claim_ids(seeded), change_sets(seeded, "change_set_id")) == ([], [])
     assert record_states(seeded) == [("collected", record.lease.until)]
 
@@ -579,28 +591,6 @@ async def test_a_record_ended_with_a_proposal_that_already_waited_is_logged(
     assert warning_lines(caplog) == [
         f"memory_record ended leased record {record.record_id} with change set {waiting}, which already waited"
     ]
-
-
-async def test_a_proposal_stored_after_the_request_looked_for_one_is_still_the_only_one(
-    store: PgStore, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A change set written past the record's row lock is met by the table's own rule: the request keeps nothing of
-    its own and answers with the one that waits."""
-    real = PgProposals.end_with_waiting
-    stored: list[int] = []
-
-    async def look_then_store(self: PgProposals, lease: Lease) -> Waiting | None:
-        found = await real(self, lease)
-        stored.append(seed_waiting(seeded, lease.record_id))
-        return found
-
-    monkeypatch.setattr(PgProposals, "end_with_waiting", look_then_store)
-    record = await judged(store, seeded, [candidate()])
-
-    answer = await proposed(store, record)
-
-    assert (answer.outcome, [answer.change_set_id]) == ("needs_decision", stored)
-    assert (claim_ids(seeded), change_sets(seeded, "change_set_id")) == ([], [(stored[0],)])
 
 
 # The same text again
