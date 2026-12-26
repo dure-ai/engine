@@ -16,7 +16,8 @@ from dure_mem.errors import DbConnectError
 SETUP_LINES = (
     "  2  usage error, a missing or invalid setting, a database url that cannot be parsed, a database\n"
     "     role the program may not run as, a database failure that starting again does not fix (sqlstate\n"
-    "     class 28 or 42), or a server that could not start, as when its port is in use\n"
+    "     class 28 or 42), a Python older than the server runs on, or a server that could not start, as\n"
+    "     when its port is in use\n"
 )
 DB_UNAVAILABLE_LINES = (
     "  5  the database could not be reached, or a startup check could not run; starting again later may\n"

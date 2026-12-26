@@ -5,13 +5,17 @@ Expected values are written here, not taken from the code.
 
 import struct
 import sys
+import tomllib
 import unicodedata
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
 from dure_mem.domain.gates import quote_span
 from dure_mem.domain.text_norm import (
+    MAX_NFD_EXPANSION,
+    MIN_PYTHON,
     BlankQuoteError,
     DiffCondition,
     DiffItem,
@@ -28,6 +32,7 @@ from dure_mem.domain.text_norm import (
     hmac_sha256,
     jcs,
     nfc,
+    python_version_problem,
     quote_norm,
     quote_norm_hmac,
 )
@@ -41,6 +46,47 @@ LONE_SURROGATE = chr(0xD83D)
 
 def test_nfc_composes_decomposed_hangul() -> None:
     assert nfc(HANGUL_DECOMPOSED) == HANGUL_COMPOSED
+
+
+def test_no_code_point_decomposes_into_more_than_four() -> None:
+    """Walks every code point of the running Python's Unicode data, the data nfc normalizes with."""
+    scalars = (chr(c) for c in range(sys.maxunicode + 1) if not 0xD800 <= c <= 0xDFFF)
+
+    longest = max(len(unicodedata.normalize("NFD", one)) for one in scalars)
+
+    assert (longest, MAX_NFD_EXPANSION) == (4, 4)
+
+
+def test_a_text_of_four_code_point_letters_is_four_times_as_long_decomposed_as_in_nfc() -> None:
+    # U+1F82, a Greek alpha with three marks: its canonical decomposition has four code points.
+    sent = unicodedata.normalize("NFD", "\u1f82" * 10)
+
+    assert (len(sent), len(nfc(sent))) == (40, 10)
+
+
+@pytest.mark.parametrize("running", [(3, 14, 6), (3, 14, 11)], ids=["the-oldest", "newer"])
+def test_a_python_from_the_oldest_one_on_has_no_problem(running: tuple[int, int, int]) -> None:
+    assert python_version_problem(running) is None
+
+
+@pytest.mark.parametrize(
+    ("running", "named"), [((3, 14, 5), "3.14.5"), ((3, 13, 9), "3.13.9")], ids=["one-patch-older", "older-minor"]
+)
+def test_an_older_python_is_a_problem_that_names_both_versions_and_the_way_out(
+    running: tuple[int, int, int], named: str
+) -> None:
+    assert python_version_problem(running) == (
+        f"Python {named} is older than 3.14.6, the oldest the engine runs on: an older one can take quadratic time"
+        " to normalize a text; run uv sync to rebuild the virtual environment"
+    )
+
+
+def test_the_oldest_python_is_the_one_the_package_requires() -> None:
+    """requires-python stops an install on an older Python, and the check at startup stops an environment that was
+    made before the floor moved. Both have to name one version."""
+    project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
+
+    assert (project["requires-python"], MIN_PYTHON) == (">=3.14.6,<3.15", (3, 14, 6))
 
 
 def test_nfc_leaves_composed_text_as_it_is() -> None:

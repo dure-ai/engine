@@ -29,6 +29,7 @@ from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.request_cap import RequestCapMiddleware
 from dure_mem.adapters.mcp.time_limit import RequestTimeLimitMiddleware
 from dure_mem.config import APP_URL_ENV, DbSettings, PoolSettings, ServerSettings
+from dure_mem.domain.text_norm import python_version_problem
 from dure_mem.errors import DbConnectError, DbRoleError
 from dure_mem.infra.postgres.entry_audit import pg_entry_audit
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool, open_pool
@@ -125,6 +126,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     _ = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if (problem := python_version_problem(sys.version_info[:3])) is not None:
+        return _stop(SETUP, problem)
     try:
         settings = ServerSettings.from_env()
         db = DbSettings.from_env()

@@ -191,6 +191,40 @@ async def test_invalid_arguments_are_refused(
     assert (refused["error_code"], json_object(refused["details"])["field"]) == ("INVALID_ARGUMENT", field)
 
 
+async def test_a_query_over_the_limit_is_refused_with_a_message_that_names_the_form_counted(
+    client: AsyncClient, world: World, visible: dict[str, int]
+) -> None:
+    refused = tool_error(await call(client, world.issue(), {"query": "x" * 2001}))
+
+    assert (refused["error_code"], refused["message"], json_object(refused["details"])["field"]) == (
+        "INVALID_ARGUMENT",
+        "the query is longer than 2000 characters in NFC",
+        "query",
+    )
+
+
+async def test_the_longest_query_in_nfc_is_taken_when_sent_with_four_times_as_many_characters(
+    client: AsyncClient, world: World, visible: dict[str, int]
+) -> None:
+    """U+1F82 has the longest canonical decomposition there is, four code points, so this query is sent at the
+    schema's bound and is at the limit in NFC."""
+    query = unicodedata.normalize("NFD", "\u1f82" * 2000)
+
+    result = answer(await call(client, world.issue(), {"query": query}))
+
+    assert len(query) == 8000
+    assert result["abstained"] is False
+
+
+async def test_the_description_states_the_query_limit_and_the_form_it_is_counted_in(
+    client: AsyncClient, world: World
+) -> None:
+    response = await apost(client, rpc("tools/list", {}, 2), world.issue())
+    tool = next(t for t in json_list(response.json()["result"]["tools"]) if json_object(t)["name"] == "memory_recall")
+
+    assert "may be at most 2000 characters in that form" in str(json_object(tool)["description"])
+
+
 async def test_a_query_of_the_longest_length_is_taken(
     client: AsyncClient, world: World, visible: dict[str, int]
 ) -> None:

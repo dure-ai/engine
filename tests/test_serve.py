@@ -209,6 +209,20 @@ def test_serve_stops_with_exit_2_on_a_bad_setting_and_names_it(
     assert fake_uvicorn.configs == []
 
 
+def test_serve_stops_with_exit_2_on_a_python_it_does_not_run_on_before_it_reads_a_setting(
+    env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # env leaves DURE_DB_URL unset: the missing setting would be the message if the settings were read first.
+    def too_old(running: tuple[int, int, int]) -> str:
+        return f"Python {running} is too old"
+
+    env.setattr(server, "python_version_problem", too_old)
+
+    assert server.main([]) == 2
+    assert capsys.readouterr().err == f"dure-serve: Python {sys.version_info[:3]} is too old\n"
+    assert fake_uvicorn.configs == []
+
+
 def test_serve_warns_at_startup_of_a_request_time_limit_that_leaves_a_chat_call_no_time(
     env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, caplog: pytest.LogCaptureFixture
 ) -> None:

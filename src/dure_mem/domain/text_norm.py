@@ -61,6 +61,30 @@ def _encodable(text: str) -> str:
     raise SurrogateError(f"unpaired surrogate at index {index}")
 
 
+# No code point has a canonical decomposition longer than four code points (Unicode 16.0; U+1F82 has four). A text
+# in any form is no longer than its NFD form, which is the NFD form of its NFC form, so a text is never sent with
+# more than this many times the characters it has in NFC.
+MAX_NFD_EXPANSION = 4
+
+
+# The oldest Python the engine runs on, the floor of requires-python. Before it, unicodedata.normalize takes
+# quadratic time on a long run of combining marks out of canonical order (python/cpython#149079), and a server
+# normalizes every text it is sent.
+MIN_PYTHON = (3, 14, 6)
+
+
+def python_version_problem(running: tuple[int, int, int]) -> str | None:
+    """What is wrong with serving on the Python version running, or None for one from MIN_PYTHON on. A virtual
+    environment keeps the Python it was made with, so an install-time requirement alone does not hold this."""
+    if running >= MIN_PYTHON:
+        return None
+    oldest = ".".join(map(str, MIN_PYTHON))
+    return (
+        f"Python {'.'.join(map(str, running))} is older than {oldest}, the oldest the engine runs on: an older one"
+        " can take quadratic time to normalize a text; run uv sync to rebuild the virtual environment"
+    )
+
+
 def nfc(text: str) -> str:
     """The NFC form of text, so a composed and a decomposed spelling of the same Hangul compare equal."""
     return unicodedata.normalize("NFC", _encodable(text))

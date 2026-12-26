@@ -88,7 +88,7 @@ We squash-merge, so each PR becomes one commit on `main`: the PR title is the co
 
 Python 3.14, [uv](https://docs.astral.sh/uv/), and PostgreSQL with the pgvector extension. The repository is a single uv project, `dure-mem`.
 
-Only Python 3.14 is supported. The engine normalizes text with the Unicode data of the running Python before it hashes it, so a stored hash can stop matching under another Python minor.
+Only Python 3.14 is supported, from 3.14.6. The engine normalizes text with the Unicode data of the running Python before it hashes it, so a stored hash can stop matching under another Python minor.
 
 ```bash
 uv sync                 # install the development tools
