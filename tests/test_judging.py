@@ -4,6 +4,7 @@ a record that only repeats a revision, and what a failed model call leaves behin
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Literal, override
 
 import anyio
@@ -1126,3 +1127,15 @@ async def test_the_judge_is_shown_only_the_bucket_the_record_goes_to(
     own = ExistingKnowledgeBrief(seeded.revisions[bucket], said, said, ())
     assert [(existing, scope) for _, existing, scope, _ in llm.shown] == [((own,), bucket)]
     assert (result.read_revision_ids, result.target) == ((own.revision_id,), own)
+
+
+# What judging hands on
+
+
+def test_a_judged_record_with_no_candidate_left_is_not_handed_on() -> None:
+    """A record whose candidates all joined a revision ends there. Handed on, it would be stored as a proposal of
+    nothing."""
+    lease = Lease(7, datetime(2026, 1, 1, tzinfo=UTC))
+
+    with pytest.raises(ValueError, match="a judged record has no candidate left for a proposal"):
+        _ = Judged(lease, TEAM_A, 1, "fake@x1+j1", (), (), "fake@x1", "test-key-1")

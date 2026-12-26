@@ -8,7 +8,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable
 
-from dure_mem.domain.text_norm import fold_whitespace, nfc
+from dure_mem.domain.text_norm import BlankQuoteError, fold_whitespace, nfc, quote_norm
 
 
 def quote_span(text: str, quote: str) -> tuple[int, int] | None:
@@ -44,8 +44,8 @@ def same_quote(quote: str, other: str) -> bool:
     With same_condition_quotes for the conditions, this rule lets a claim that a judge calls the same as a revision
     skip a person's review, so no answer of the judge can widen either.
     """
-    folded = fold_whitespace(quote)
-    return bool(folded) and folded == fold_whitespace(other)
+    compared = _compared(quote)
+    return compared is not None and compared == _compared(other)
 
 
 def same_condition_quotes(quotes: Iterable[str], others: Iterable[str]) -> bool:
@@ -59,8 +59,16 @@ def same_condition_quotes(quotes: Iterable[str], others: Iterable[str]) -> bool:
     if isinstance(quotes, str) or isinstance(others, str):
         # A str is an iterable of its characters, and two texts of the same letters would state the same conditions.
         raise TypeError("the condition quotes must be a collection of quotes, not one string")
-    folded = Counter(fold_whitespace(quote) for quote in quotes)
-    return "" not in folded and folded == Counter(fold_whitespace(quote) for quote in others)
+    compared = Counter(_compared(quote) for quote in quotes)
+    return None not in compared and compared == Counter(_compared(quote) for quote in others)
+
+
+def _compared(quote: str) -> str | None:
+    """quote in the form quotes are compared in, or None for a blank one, which has no such form."""
+    try:
+        return quote_norm(quote)
+    except BlankQuoteError:
+        return None
 
 
 # What the value-preservation gate counts, in text that is in NFC and case-folded. Each kind is found by its
