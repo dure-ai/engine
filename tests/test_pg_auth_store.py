@@ -6,7 +6,6 @@ import logging
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import LiteralString
 
 import anyio
 import psycopg
@@ -14,7 +13,6 @@ import pytest
 
 from dure_mem.adapters.mcp.auth import TokenVerifier
 from dure_mem.config import PoolSettings
-from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import IssuedToken
 from dure_mem.errors import LockTimeoutError, StoreUnavailableError
@@ -26,6 +24,8 @@ from dure_mem.ports.audit import SCOPE_REFUSAL, AuditPort
 from dure_mem.ports.tokens import TokenLookup, TokenMatch, TokenRecord
 from tests.db import DbUnderTest
 from tests.store_db import (
+    BOB,
+    BOB_ROW_LOST,
     ONE_CONNECTION,
     TEST_SETTINGS,
     app_backends_waiting_on_a_lock,
@@ -40,23 +40,15 @@ from tests.store_db import (
 
 CREATED = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 REVOKED = datetime(2026, 12, 2, 9, 0, tzinfo=UTC)
-BOB = CallerPrincipal("acme", "bob", "core", "member", "human", frozenset({"memory:read"}))
 # Long enough that a write waiting on a table lock waits until the test releases it.
 PATIENT = replace(TEST_SETTINGS, lock_timeout_s=3.0)
-
-
-def migrator(db: DbUnderTest, statement: LiteralString, *params: object) -> list[tuple[object, ...]]:
-    with psycopg.connect(db.migrator_url) as conn:
-        cur = conn.execute(statement, params)
-        return cur.fetchall() if cur.description is not None else []
 
 
 def add_token(
     db: DbUnderTest, token_id: str, *, revoked_at: datetime | None = None, org_id: str = "acme", principal_id: str = "bob"
 ) -> str:
     token = IssuedToken.new()
-    _ = migrator(
-        db,
+    db.execute(
         "INSERT INTO api_tokens (token_id, token_hash, org_id, principal_id, kind, scopes, revoked_at, created_by,"
         " created_at) VALUES (%s, %s, %s, %s, 'human', '{memory:read,memory:write:team}', %s, 'dure_migrator', %s)",
         token_id,
@@ -71,7 +63,7 @@ def add_token(
 
 @pytest.fixture
 def db(fresh_db: DbUnderTest) -> DbUnderTest:
-    _ = migrator(fresh_db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', 'bob', 'core', 'member')")
+    fresh_db.execute("INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', 'bob', 'core', 'member')")
     return fresh_db
 
 
@@ -117,7 +109,7 @@ async def test_a_token_is_found_with_its_principal(db: DbUnderTest, tokens: Toke
 async def test_each_digest_finds_only_its_own_token_among_several(db: DbUnderTest, tokens: TokenLookup) -> None:
     """Two orgs with a principal each, one of the tokens revoked: each digest finds its own row and principal, and
     a digest nobody was issued finds nothing."""
-    _ = migrator(db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('globex', 'carol', 'ops', 'admin')")
+    db.execute("INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('globex', 'carol', 'ops', 'admin')")
     bobs = add_token(db, "tok-bob")
     carols_revoked = add_token(db, "tok-carol", revoked_at=REVOKED, org_id="globex", principal_id="carol")
 
@@ -156,7 +148,7 @@ async def test_a_revoked_token_is_found_with_its_revocation(db: DbUnderTest, tok
 async def test_a_role_change_applies_to_the_next_lookup(db: DbUnderTest, tokens: TokenLookup) -> None:
     plaintext = add_token(db, "tok-1")
     _ = await find(tokens, plaintext)
-    _ = migrator(db, "UPDATE principals SET role = 'reviewer' WHERE org_id = 'acme' AND principal_id = 'bob'")
+    db.execute("UPDATE principals SET role = 'reviewer' WHERE org_id = 'acme' AND principal_id = 'bob'")
     match = await find(tokens, plaintext)
     assert match is not None
     assert match.principal == PrincipalRecord("bob", "core", "reviewer")
@@ -166,7 +158,7 @@ async def test_a_role_change_applies_to_the_next_lookup(db: DbUnderTest, tokens:
 async def test_a_revocation_applies_to_the_next_lookup(db: DbUnderTest, tokens: TokenLookup) -> None:
     plaintext = add_token(db, "tok-1")
     _ = await find(tokens, plaintext)
-    _ = migrator(db, "UPDATE api_tokens SET revoked_at = %s WHERE token_id = 'tok-1'", REVOKED)
+    db.execute("UPDATE api_tokens SET revoked_at = %s WHERE token_id = 'tok-1'", REVOKED)
     match = await find(tokens, plaintext)
     assert match is not None
     assert match.token.revoked_at == REVOKED
@@ -174,17 +166,16 @@ async def test_a_revocation_applies_to_the_next_lookup(db: DbUnderTest, tokens: 
 
 @pytest.mark.anyio
 async def test_a_demoted_principal_token_loses_the_scopes_above_the_new_cap(db: DbUnderTest, tokens: TokenLookup) -> None:
-    _ = migrator(db, "UPDATE principals SET role = 'reviewer' WHERE org_id = 'acme' AND principal_id = 'bob'")
+    db.execute("UPDATE principals SET role = 'reviewer' WHERE org_id = 'acme' AND principal_id = 'bob'")
     token = IssuedToken.new()
-    _ = migrator(
-        db,
+    db.execute(
         "INSERT INTO api_tokens (token_id, token_hash, org_id, principal_id, kind, scopes, created_by)"
         " VALUES ('tok-r', %s, 'acme', 'bob', 'human', '{memory:read,memory:decide}', 'dure_migrator')",
         token.digest,
     )
     verifier = TokenVerifier(tokens)
     assert (await verifier.verify([f"Bearer {token.plaintext}"])).scopes == {"memory:read", "memory:decide"}
-    _ = migrator(db, "UPDATE principals SET role = 'member' WHERE org_id = 'acme' AND principal_id = 'bob'")
+    db.execute("UPDATE principals SET role = 'member' WHERE org_id = 'acme' AND principal_id = 'bob'")
     assert (await verifier.verify([f"Bearer {token.plaintext}"])).scopes == {"memory:read"}
 
 
@@ -232,8 +223,7 @@ async def test_the_token_and_its_principal_are_read_in_one_statement(
 
 
 def audit_rows(db: DbUnderTest) -> list[tuple[object, ...]]:
-    return migrator(
-        db,
+    return db.query(
         "SELECT org_id, actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code"
         " FROM decision_audit_log",
     )
@@ -277,12 +267,14 @@ async def test_a_cancelled_lookup_gives_its_connection_back_to_the_pool(db: DbUn
     assert match is not None
 
 
+# The entry audit. Its tests on a stalled pool, which need no database, are in test_finish_shielded.py.
+
+
 @pytest.mark.anyio
 async def test_a_refused_call_leaves_one_committed_audit_row(db: DbUnderTest) -> None:
-    bob = CallerPrincipal("acme", "bob", "core", "member", "human", frozenset({"memory:read"}))
     async with open_store(db.app_url) as (store, _):
         audit: AuditPort = pg_entry_audit(store, TEST_SETTINGS)
-        await audit(bob, "memory_policy", SCOPE_REFUSAL)
+        await audit(BOB, "memory_policy", SCOPE_REFUSAL)
     assert audit_rows(db) == BOB_REFUSED
 
 
@@ -365,10 +357,7 @@ async def test_a_lost_audit_row_is_logged_with_the_refusal_it_records(
         with table_locked(db, "decision_audit_log"), pytest.raises(LockTimeoutError):
             await pg_entry_audit(store, EQUAL_TIMEOUTS)(BOB, "memory_policy", SCOPE_REFUSAL)
     [record] = caplog.records
-    assert record.getMessage() == (
-        "entry audit row lost: tool=memory_policy org=acme principal=bob result=rejected_scope"
-        " (LockTimeoutError, sqlstate 55P03)"
-    )
+    assert record.getMessage() == f"{BOB_ROW_LOST} (LockTimeoutError, sqlstate 55P03)"
 
 
 @pytest.mark.anyio

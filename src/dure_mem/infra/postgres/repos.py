@@ -160,9 +160,9 @@ def _condition(revision_id: int, item: object) -> Condition:
 # the columns of the outer query name knowledge_revisions alone, though decision_records has an org and scope too.
 _RECALLED = sql.SQL(
     "SELECT {columns}, conditions, source_record_ids, external_source_ids,"
-    + " (SELECT d.decision_mode FROM decision_records AS d"
-    + "   WHERE d.release_id = k.from_release_id AND d.org_id = k.org_id) AS decision_mode"
-    + " FROM knowledge_revisions AS k WHERE revision_id = ANY(%(ids)s::bigint[]) AND {scope} AND {live}"
+    " (SELECT d.decision_mode FROM decision_records AS d"
+    "   WHERE d.release_id = k.from_release_id AND d.org_id = k.org_id) AS decision_mode"
+    " FROM knowledge_revisions AS k WHERE revision_id = ANY(%(ids)s::bigint[]) AND {scope} AND {live}"
 )
 
 
@@ -189,7 +189,7 @@ class PgKnowledge:
             scope, params = scope_filter(self._admission)
             query = sql.SQL(
                 "SELECT {columns} FROM knowledge_revisions WHERE {scope} AND {live}"
-                + " ORDER BY revision_id LIMIT %(limit)s"
+                " ORDER BY revision_id LIMIT %(limit)s"
             ).format(columns=_REVISION_COLUMNS, scope=scope, live=LIVE_AT)
             rows = await self._session.rows(query, {**params, "release_id": release_id, "limit": limit}, _RevisionRow)
             return [row.to_revision() for row in rows]
@@ -198,8 +198,7 @@ class PgKnowledge:
         with self._session.guarded():
             scope, params = scope_filter(self._admission)
             query = sql.SQL(
-                "SELECT {columns} FROM knowledge_revisions"
-                + " WHERE revision_id = %(revision_id)s AND {scope} AND {live}"
+                "SELECT {columns} FROM knowledge_revisions WHERE revision_id = %(revision_id)s AND {scope} AND {live}"
             ).format(columns=_REVISION_COLUMNS, scope=scope, live=LIVE_AT)
             params = {**params, "release_id": release_id, "revision_id": revision_id}
             match await self._session.rows(query, params, _RevisionRow):
@@ -260,7 +259,7 @@ def _cache_key(table: str) -> sql.Composed:
     column = {name: sql.Identifier(table, name) for name in ("org_id", "scope_type", "owner_id", "model", "text_hmac")}
     return sql.SQL(
         "{org_id} = %(org)s AND {scope_type} = %(scope_type)s AND {owner_id} = %(owner)s"
-        + " AND {model} = %(model)s AND {text_hmac} = %(text_hmac)s"
+        " AND {model} = %(model)s AND {text_hmac} = %(text_hmac)s"
     ).format(**column)
 
 
@@ -313,18 +312,18 @@ class PgEmbedCache:
             stored = await self._session.run(
                 sql.SQL(
                     "INSERT INTO embed_cache (org_id, scope_type, owner_id, model, text_hmac, emb)"
-                    + " VALUES (%(org)s, %(scope_type)s, %(owner)s, %(model)s, %(text_hmac)s, %(emb)s::vector)"
-                    + " ON CONFLICT DO NOTHING"
+                    " VALUES (%(org)s, %(scope_type)s, %(owner)s, %(model)s, %(text_hmac)s, %(emb)s::vector)"
+                    " ON CONFLICT DO NOTHING"
                 ),
                 {**params, "emb": literal},
             )
             await self._session.run(
                 sql.SQL(
                     "INSERT INTO lineage_edges"
-                    + " (org_id, scope_type, owner_id, artifact_type, artifact_id, input_type, input_id)"
-                    + " SELECT %(org)s, %(scope_type)s, %(owner)s, 'embed_cache', %(artifact)s, input_type, input_id"
-                    + " FROM unnest(%(types)s::text[], %(ids)s::text[]) AS inputs (input_type, input_id)"
-                    + " ON CONFLICT DO NOTHING"
+                    " (org_id, scope_type, owner_id, artifact_type, artifact_id, input_type, input_id)"
+                    " SELECT %(org)s, %(scope_type)s, %(owner)s, 'embed_cache', %(artifact)s, input_type, input_id"
+                    " FROM unnest(%(types)s::text[], %(ids)s::text[]) AS inputs (input_type, input_id)"
+                    " ON CONFLICT DO NOTHING"
                 ),
                 {
                     **params,
@@ -384,8 +383,8 @@ class PgRevisionIndex:
             updated = await self._session.run(
                 sql.SQL(
                     "UPDATE knowledge_revisions SET emb = cache.emb, emb_model = cache.model, doc_len = %(doc_len)s"
-                    + " FROM embed_cache AS cache"
-                    + " WHERE knowledge_revisions.revision_id = %(revision_id)s AND {key}"
+                    " FROM embed_cache AS cache"
+                    " WHERE knowledge_revisions.revision_id = %(revision_id)s AND {key}"
                 ).format(key=_cache_key("cache")),
                 {**_cache_params(own, model, text_hmac), "revision_id": revision_id, "doc_len": doc_len(terms)},
             )
@@ -395,8 +394,8 @@ class PgRevisionIndex:
             await self._session.run(
                 sql.SQL(
                     "INSERT INTO revision_terms (org_id, scope_type, owner_id, term, revision_id, tf)"
-                    + " SELECT %(org)s, %(scope_type)s, %(owner)s, term, %(revision_id)s, tf"
-                    + " FROM unnest(%(terms)s::text[], %(counts)s::integer[]) AS t (term, tf)"
+                    " SELECT %(org)s, %(scope_type)s, %(owner)s, term, %(revision_id)s, tf"
+                    " FROM unnest(%(terms)s::text[], %(counts)s::integer[]) AS t (term, tf)"
                 ),
                 {
                     **scope_params(own),
@@ -413,7 +412,7 @@ class PgRevisionIndex:
         target = await self._session.rows(
             sql.SQL(
                 "SELECT org_id, scope_type, owner_id, status, emb_model IS NOT NULL AS indexed"
-                + " FROM knowledge_revisions WHERE revision_id = %(revision_id)s AND {scope} FOR UPDATE"
+                " FROM knowledge_revisions WHERE revision_id = %(revision_id)s AND {scope} FOR UPDATE"
             ).format(scope=scope),
             {**params, "revision_id": revision_id},
             _IndexTarget,
@@ -544,11 +543,11 @@ class PgRecords:
             _require_own_scope(self._admission, scope)
             query = sql.SQL(
                 "SELECT record_id, ingest_status, last_error_code,"
-                + " (ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())) AS expired,"
-                + " provenance -> 'no_change_reasons' AS no_change_reasons,"
-                + " provenance @> {attached} AS dedup_attached"
-                + " FROM raw_records WHERE {scope}"
-                + " AND ingest_status IN ('collected', 'judging_pending', 'judged') ORDER BY record_id LIMIT 1{lock}"
+                " (ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())) AS expired,"
+                " provenance -> 'no_change_reasons' AS no_change_reasons,"
+                " provenance @> {attached} AS dedup_attached"
+                " FROM raw_records WHERE {scope}"
+                " AND ingest_status IN ('collected', 'judging_pending', 'judged') ORDER BY record_id LIMIT 1{lock}"
             ).format(attached=_ATTACHED, scope=_SAME_CONTENT, lock=sql.SQL(" FOR NO KEY UPDATE" if locking else ""))
             match await self._session.rows(query, {**scope_params(scope), "content_hmac": content_hmac}, _LiveRow):
                 case [row]:
@@ -571,9 +570,9 @@ class PgRecords:
             [lease] = await self._session.rows(
                 sql.SQL(
                     "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, external_doc_id,"
-                    + " author_principal_id, content_hmac, hmac_key_id, next_retry_at)"
-                    + " VALUES (%(org)s, %(scope_type)s, %(owner)s, 'mcp_record', %(external_doc_id)s,"
-                    + " %(author)s, %(content_hmac)s, %(key_id)s, {lease}) RETURNING {columns}"
+                    " author_principal_id, content_hmac, hmac_key_id, next_retry_at)"
+                    " VALUES (%(org)s, %(scope_type)s, %(owner)s, 'mcp_record', %(external_doc_id)s,"
+                    " %(author)s, %(content_hmac)s, %(key_id)s, {lease}) RETURNING {columns}"
                 ).format(lease=_LEASE_END, columns=_LEASE_COLUMNS),
                 params,
                 Lease,
@@ -581,7 +580,7 @@ class PgRecords:
             await self._session.run(
                 sql.SQL(
                     "INSERT INTO record_blobs (record_id, org_id, scope_type, owner_id, raw_text)"
-                    + " VALUES (%(record_id)s, %(org)s, %(scope_type)s, %(owner)s, %(text)s)"
+                    " VALUES (%(record_id)s, %(org)s, %(scope_type)s, %(owner)s, %(text)s)"
                 ),
                 {**scope_params(record.scope), "record_id": lease.record_id, "text": record.text},
             )
@@ -592,8 +591,8 @@ class PgRecords:
             scope, params = own_scope_filter(self._admission)
             query = sql.SQL(
                 "UPDATE raw_records SET next_retry_at = {lease} WHERE record_id = %(record_id)s AND {scope}"
-                + " AND ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())"
-                + " RETURNING {columns}"
+                " AND ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())"
+                " RETURNING {columns}"
             ).format(lease=_LEASE_END, scope=scope, columns=_LEASE_COLUMNS)
             match await self._session.rows(query, {**params, "record_id": record_id}, Lease):
                 case [lease]:
@@ -621,7 +620,7 @@ class PgRecords:
     async def mark_judged(self, lease: Lease, *, no_change_reasons: Sequence[str] = ()) -> bool:
         assignments = sql.SQL(
             "ingest_status = 'judged', next_retry_at = NULL,"
-            + " provenance = provenance || jsonb_build_object('no_change_reasons', %(reasons)s::jsonb)"
+            " provenance = provenance || jsonb_build_object('no_change_reasons', %(reasons)s::jsonb)"
         )
         return bool(await self._update_leased(lease, assignments, {"reasons": json.dumps(list(no_change_reasons))}))
 
@@ -681,10 +680,10 @@ class PgRevisionSources:
                     return frozenset()
             query = sql.SQL(
                 "UPDATE knowledge_revisions SET source_record_ids = CASE"
-                + " WHEN %(record_id)s::bigint = ANY (source_record_ids) THEN source_record_ids"
-                + " ELSE array_append(source_record_ids, %(record_id)s::bigint) END"
-                + " WHERE revision_id = ANY (%(revision_ids)s::bigint[]) AND {scope}"
-                + " AND status = 'active' AND to_release_id IS NULL RETURNING revision_id"
+                " WHEN %(record_id)s::bigint = ANY (source_record_ids) THEN source_record_ids"
+                " ELSE array_append(source_record_ids, %(record_id)s::bigint) END"
+                " WHERE revision_id = ANY (%(revision_ids)s::bigint[]) AND {scope}"
+                " AND status = 'active' AND to_release_id IS NULL RETURNING revision_id"
             ).format(scope=SAME_SCOPE)
             params = {**scope_params(scope), "record_id": lease.record_id, "revision_ids": list(revision_ids)}
             return frozenset(row.revision_id for row in await self._session.rows(query, params, _AttachedRevision))

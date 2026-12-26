@@ -63,20 +63,9 @@ def printed_token(out: str) -> str:
     return out.strip().splitlines()[-1]
 
 
-# psycopg types query text as LiteralString. These helpers take any str, so they hand the driver bytes.
-def query(db: DbUnderTest, sql: str, *params: object) -> list[tuple[object, ...]]:
-    with psycopg.connect(db.migrator_url) as conn:
-        return conn.execute(sql.encode(), params).fetchall()
-
-
-def execute(db: DbUnderTest, sql: str, *params: object) -> None:
-    with psycopg.connect(db.migrator_url) as conn:
-        conn.execute(sql.encode(), params)
-
-
 def snapshot(db: DbUnderTest) -> dict[str, list[tuple[object, ...]]]:
     """Every row the operator commands write, sorted, so "nothing changed" compares contents, not counts."""
-    return {table: query(db, f"SELECT * FROM {table} ORDER BY 1, 2") for table in TABLES}
+    return {table: db.query(f"SELECT * FROM {table} ORDER BY 1, 2") for table in TABLES}  # noqa: S608 - table names from the TABLES constant
 
 
 def issue(capsys: pytest.CaptureFixture[str], principal: str, *scopes: str) -> str:
@@ -89,13 +78,13 @@ def issue(capsys: pytest.CaptureFixture[str], principal: str, *scopes: str) -> s
 
 
 def issued_scopes(db: DbUnderTest, token: str) -> set[str]:
-    [(scopes,)] = query(db, "SELECT scopes FROM api_tokens WHERE token_hash = %s", IssuedToken.digest_of(token))
+    [(scopes,)] = db.query("SELECT scopes FROM api_tokens WHERE token_hash = %s", IssuedToken.digest_of(token))
     assert isinstance(scopes, list)
     return set(cast(list[str], scopes))
 
 
 def token_id_of(db: DbUnderTest, token: str) -> str:
-    [(token_id,)] = query(db, "SELECT token_id FROM api_tokens WHERE token_hash = %s", IssuedToken.digest_of(token))
+    [(token_id,)] = db.query("SELECT token_id FROM api_tokens WHERE token_hash = %s", IssuedToken.digest_of(token))
     assert isinstance(token_id, str)
     return token_id
 
@@ -130,8 +119,7 @@ def bounded_autocommit(db: DbUnderTest) -> Generator[Connection]:
 
 def wait_until_a_session_waits_for_an_advisory_lock(db: DbUnderTest) -> None:
     for _ in range(200):
-        [(waiting,)] = query(
-            db,
+        [(waiting,)] = db.query(
             "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
             " AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
         )
@@ -163,16 +151,16 @@ def test_seed_org_creates_the_org_and_prints_the_admin_token_once(db: DbUnderTes
     token = printed_token(out)
     assert token.startswith("dure_")
 
-    assert query(db, "SELECT principal_id, team_id, role FROM principals ORDER BY principal_id") == [
+    assert db.query("SELECT principal_id, team_id, role FROM principals ORDER BY principal_id") == [
         ("ada", "core", "admin"),
         ("bob", "core", "member"),
     ]
-    release = query(db, "SELECT release_id, release_seq, release_action, parent_release_id FROM releases")
+    release = db.query("SELECT release_id, release_seq, release_action, parent_release_id FROM releases")
     assert [r[1:] for r in release] == [(0, "init", None)]
-    assert query(db, "SELECT current_release_id FROM release_pointers WHERE org_id = 'acme'") == [(release[0][0],)]
-    assert query(db, "SELECT scope_type, owner_id FROM scope_policies WHERE org_id = 'acme'") == [("org", "*")]
-    [(kind, principal)] = query(
-        db, "SELECT kind, principal_id FROM api_tokens WHERE token_hash = %s", IssuedToken.digest_of(token)
+    assert db.query("SELECT current_release_id FROM release_pointers WHERE org_id = 'acme'") == [(release[0][0],)]
+    assert db.query("SELECT scope_type, owner_id FROM scope_policies WHERE org_id = 'acme'") == [("org", "*")]
+    [(kind, principal)] = db.query(
+        "SELECT kind, principal_id FROM api_tokens WHERE token_hash = %s", IssuedToken.digest_of(token)
     )
     assert (kind, principal) == ("human", "ada")
 
@@ -184,12 +172,12 @@ def test_seed_org_gives_the_first_admin_the_eight_default_scopes(db: DbUnderTest
 
 def test_seed_org_records_seed_as_the_decider_of_the_init_release(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
-    assert query(db, "SELECT decided_by FROM releases WHERE org_id = 'acme'") == [("seed",)]
+    assert db.query("SELECT decided_by FROM releases WHERE org_id = 'acme'") == [("seed",)]
 
 
 def test_seed_org_records_seed_as_the_author_of_the_org_policy(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
-    assert query(db, "SELECT updated_by FROM scope_policies WHERE org_id = 'acme'") == [("seed",)]
+    assert db.query("SELECT updated_by FROM scope_policies WHERE org_id = 'acme'") == [("seed",)]
 
 
 @pytest.mark.parametrize(
@@ -260,8 +248,7 @@ def test_seed_org_refuses_an_org_with_principals_but_no_init_release(
     db: DbUnderTest, capsys: pytest.CaptureFixture[str], principals: list[tuple[str, str, str]]
 ) -> None:
     for principal_id, team_id, role in principals:
-        execute(
-            db,
+        db.execute(
             "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', %s, %s, %s)",
             principal_id,
             team_id,
@@ -424,8 +411,8 @@ def test_org_seed_principals_are_read_only() -> None:
 def test_seed_org_failing_midway_writes_nothing(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     # The org policy row already exists, so the seed fails on its fourth insert, after the principals and the
     # release are written.
-    execute(
-        db, "INSERT INTO scope_policies (org_id, scope_type, owner_id, updated_by) VALUES ('acme', 'org', '*', 'x')"
+    db.execute(
+        "INSERT INTO scope_policies (org_id, scope_type, owner_id, updated_by) VALUES ('acme', 'org', '*', 'x')"
     )
     before = snapshot(db)
     code, out, _ = run(capsys, *SEED)
@@ -498,8 +485,7 @@ def test_a_misspelled_subcommand_is_a_usage_error_that_suggests_the_closest_one(
 
 
 def insert_token(db: DbUnderTest, token_id: str, scopes: list[str]) -> None:
-    execute(
-        db,
+    db.execute(
         "INSERT INTO api_tokens (token_id, token_hash, org_id, principal_id, kind, scopes, created_by)"
         " VALUES (%s, %s, 'acme', 'ada', 'human', %s, current_user)",
         token_id,
@@ -531,12 +517,12 @@ def test_a_token_with_a_stored_unknown_scope_can_be_revoked_by_its_id(db: DbUnde
     insert_token(db, "tok_unknown", ["memory:everything"])
     code, _, err = run(capsys, "token", "revoke", "--org", "acme", "--token-id", "tok_unknown")
     assert code == 0, err
-    assert query(db, "SELECT revoked_at IS NOT NULL FROM api_tokens WHERE token_id = 'tok_unknown'") == [(True,)]
+    assert db.query("SELECT revoked_at IS NOT NULL FROM api_tokens WHERE token_id = 'tok_unknown'") == [(True,)]
 
 
 def test_seed_org_rerun_refuses_a_stored_principal_that_breaks_the_id_rules(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
-    execute(db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', 'seed', 'core', 'member')")
+    db.execute("INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', 'seed', 'core', 'member')")
     before = snapshot(db)
     code, out, err = run(capsys, *SEED)
     assert code == 1
@@ -570,8 +556,8 @@ def test_member_token_gets_the_member_cap(db: DbUnderTest, capsys: pytest.Captur
 def test_tokens_record_the_database_role_that_issued_them(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     issue(capsys, "bob")
-    [(role,)] = query(db, "SELECT current_user")
-    assert query(db, "SELECT DISTINCT created_by FROM api_tokens") == [(role,)]
+    [(role,)] = db.query("SELECT current_user")
+    assert db.query("SELECT DISTINCT created_by FROM api_tokens") == [(role,)]
 
 
 def test_token_list_shows_no_secret(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
@@ -589,7 +575,7 @@ def test_token_list_shows_each_state(db: DbUnderTest, capsys: pytest.CaptureFixt
     active = token_id_of(db, issue(capsys, "bob"))
     expired = token_id_of(db, issue(capsys, "bob"))
     revoked = token_id_of(db, issue(capsys, "bob"))
-    execute(db, "UPDATE api_tokens SET expires_at = now() - interval '1 day' WHERE token_id = %s", expired)
+    db.execute("UPDATE api_tokens SET expires_at = now() - interval '1 day' WHERE token_id = %s", expired)
     run(capsys, "token", "revoke", "--org", "acme", "--token-id", revoked)
     _, out, _ = run(capsys, "token", "list", "--org", "acme", "--principal", "bob")
     states = {line.split("\t")[0]: line.split("\t")[4] for line in out.splitlines()}
@@ -620,7 +606,7 @@ def test_token_revoke_sets_revoked_at(db: DbUnderTest, capsys: pytest.CaptureFix
     code, out, _ = run(capsys, "token", "revoke", "--org", "acme", "--token-id", token_id)
     assert code == 0
     assert out == f"revoked {token_id}\n"
-    assert query(db, "SELECT revoked_at IS NOT NULL FROM api_tokens WHERE token_id = %s", token_id) == [(True,)]
+    assert db.query("SELECT revoked_at IS NOT NULL FROM api_tokens WHERE token_id = %s", token_id) == [(True,)]
 
 
 def test_token_revoke_refuses_a_token_already_revoked(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
@@ -656,7 +642,7 @@ def test_token_revoke_does_not_reach_another_org(db: DbUnderTest, capsys: pytest
     code, _, err = run(capsys, "token", "revoke", "--org", "globex", "--token-id", token_id)
     assert code == 1
     assert "no active token" in err
-    assert query(db, "SELECT revoked_at IS NULL FROM api_tokens WHERE token_id = %s", token_id) == [(True,)]
+    assert db.query("SELECT revoked_at IS NULL FROM api_tokens WHERE token_id = %s", token_id) == [(True,)]
 
 
 # --- principal set-role -----------------------------------------------------------------------------------
@@ -667,7 +653,7 @@ def test_principal_set_role(db: DbUnderTest, capsys: pytest.CaptureFixture[str])
     code, out, _ = run(capsys, "principal", "set-role", "--org", "acme", "--principal", "bob", "--role", "reviewer")
     assert code == 0
     assert out == "bob is now reviewer\n"
-    assert query(db, "SELECT role FROM principals WHERE principal_id = 'bob'") == [("reviewer",)]
+    assert db.query("SELECT role FROM principals WHERE principal_id = 'bob'") == [("reviewer",)]
 
 
 def test_set_role_rejects_unregistered_principals(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
@@ -699,7 +685,7 @@ def test_commands_that_name_a_principal_reach_a_stored_id_the_rules_now_refuse(
 ) -> None:
     # Written outside the commands, as a principal stored before the id rules would be.
     run(capsys, *SEED)
-    execute(db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', %s, 'core', 'member')", principal_id)
+    db.execute("INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', %s, 'core', 'member')", principal_id)
     words, first_line = NAMING_COMMANDS[command]
     code, out, err = run(capsys, *words, "--org", "acme", "--principal", principal_id)
     assert code == 0, err
@@ -711,7 +697,7 @@ def test_set_role_refuses_to_demote_the_last_admin(db: DbUnderTest, capsys: pyte
     code, _, err = run(capsys, "principal", "set-role", "--org", "acme", "--principal", "ada", "--role", "reviewer")
     assert code == 1
     assert "last admin" in err
-    assert query(db, "SELECT role FROM principals WHERE principal_id = 'ada'") == [("admin",)]
+    assert db.query("SELECT role FROM principals WHERE principal_id = 'ada'") == [("admin",)]
 
 
 def test_set_role_keeps_the_last_admin_an_admin(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
@@ -725,7 +711,7 @@ def test_set_role_demotes_an_admin_while_another_admin_remains(db: DbUnderTest, 
     run(capsys, *SEED_TWO_ADMINS)
     code, _, _ = run(capsys, "principal", "set-role", "--org", "acme", "--principal", "ada", "--role", "member")
     assert code == 0
-    assert query(db, "SELECT role FROM principals WHERE principal_id = 'ada'") == [("member",)]
+    assert db.query("SELECT role FROM principals WHERE principal_id = 'ada'") == [("member",)]
 
 
 # libpq startup options per case: the server default, or none and the connection's own setting instead.
@@ -751,7 +737,7 @@ def test_last_admin_guard_sees_a_demotion_committed_while_it_waited(db: DbUnderT
                 other.execute("UPDATE principals SET role = 'member' WHERE org_id = 'acme' AND principal_id = 'bob'")
             with pytest.raises(OperatorError, match="last admin"):
                 demotion.result(timeout=10)
-    assert query(db, "SELECT principal_id FROM principals WHERE org_id = 'acme' AND role = 'admin'") == [("ada",)]
+    assert db.query("SELECT principal_id FROM principals WHERE org_id = 'acme' AND role = 'admin'") == [("ada",)]
 
 
 def test_set_role_lists_the_active_tokens_over_the_new_cap(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
@@ -763,8 +749,8 @@ def test_set_role_lists_the_active_tokens_over_the_new_cap(db: DbUnderTest, caps
     expired = token_id_of(db, issue(capsys, "bob"))
     expiring = token_id_of(db, issue(capsys, "bob"))
     run(capsys, "token", "revoke", "--org", "acme", "--token-id", revoked)
-    execute(db, "UPDATE api_tokens SET expires_at = now() - interval '1 day' WHERE token_id = %s", expired)
-    execute(db, "UPDATE api_tokens SET expires_at = now() + interval '1 day' WHERE token_id = %s", expiring)
+    db.execute("UPDATE api_tokens SET expires_at = now() - interval '1 day' WHERE token_id = %s", expired)
+    db.execute("UPDATE api_tokens SET expires_at = now() + interval '1 day' WHERE token_id = %s", expiring)
 
     code, out, _ = run(capsys, "principal", "set-role", "--org", "acme", "--principal", "bob", "--role", "member")
     assert code == 0
@@ -780,19 +766,19 @@ ADD_CAROL = ("principal", "add", "--org", "acme", "--principal", "carol", "--tea
 
 def test_principal_add_registers_a_principal_without_a_token(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
-    tokens = query(db, "SELECT * FROM api_tokens ORDER BY token_id")
+    tokens = db.query("SELECT * FROM api_tokens ORDER BY token_id")
     code, out, _ = run(capsys, *ADD_CAROL)
     assert code == 0
     assert out == (
         "added carol to org acme on team web as reviewer; no token was issued.\n"
         "Use `dure token issue` to give carol a token.\n"
     )
-    assert query(db, "SELECT principal_id, team_id, role FROM principals ORDER BY principal_id") == [
+    assert db.query("SELECT principal_id, team_id, role FROM principals ORDER BY principal_id") == [
         ("ada", "core", "admin"),
         ("bob", "core", "member"),
         ("carol", "web", "reviewer"),
     ]
-    assert query(db, "SELECT * FROM api_tokens ORDER BY token_id") == tokens
+    assert db.query("SELECT * FROM api_tokens ORDER BY token_id") == tokens
 
 
 def test_added_principal_gets_tokens_within_its_role_cap(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
@@ -841,12 +827,12 @@ def test_principal_add_refuses_the_decomposed_spelling_of_a_registered_id(db: Db
     assert added == 0
     assert exited.value.code == 2
     assert "argument --principal: principal id must be in Unicode normalization form NFC, got 'cafe\\u0301'" in err
-    assert query(db, "SELECT principal_id FROM principals WHERE principal_id IN (%s, %s)", composed, decomposed) == [(composed,)]
+    assert db.query("SELECT principal_id FROM principals WHERE principal_id IN (%s, %s)", composed, decomposed) == [(composed,)]
 
 
 def test_principal_add_counts_an_org_without_its_init_release_as_unknown(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     # The principal is already in the table, so only the org check, run first, can give this answer.
-    execute(db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', 'bob', 'core', 'admin')")
+    db.execute("INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', 'bob', 'core', 'admin')")
     before = snapshot(db)
     code, _, err = run(
         capsys, "principal", "add", "--org", "acme", "--principal", "bob", "--team", "core", "--role", "member"
@@ -864,7 +850,7 @@ def test_principal_add_can_add_an_admin_who_lets_the_first_admin_step_down(db: D
     assert code == 0
     code, _, _ = run(capsys, "principal", "set-role", "--org", "acme", "--principal", "ada", "--role", "member")
     assert code == 0
-    assert query(db, "SELECT principal_id FROM principals WHERE role = 'admin'") == [("carol",)]
+    assert db.query("SELECT principal_id FROM principals WHERE role = 'admin'") == [("carol",)]
 
 
 def test_principal_add_library_call_refuses_an_unseeded_org(db: DbUnderTest) -> None:
@@ -894,7 +880,7 @@ def test_an_org_the_operator_seeds_is_usable_by_its_callers(
     capability = InternalCapability("auto_confirm", org_id, "r")
 
     assert code == 0
-    assert query(db, "SELECT org_id FROM release_pointers") == [(org_id,)]
+    assert db.query("SELECT org_id FROM release_pointers") == [(org_id,)]
     assert caller.org_id == org_id
     assert scope.org_id == org_id
     assert capability.org_id == org_id
@@ -1206,9 +1192,7 @@ def test_a_privilege_the_database_refuses_mid_command_is_the_permission_error(
 
 
 def test_the_operator_turns_a_driver_error_into_its_own_error_without_the_driver_detail(db: DbUnderTest) -> None:
-    execute(
-        db, "INSERT INTO scope_policies (org_id, scope_type, owner_id, updated_by) VALUES ('acme', 'org', '*', 'x')"
-    )
+    db.execute("INSERT INTO scope_policies (org_id, scope_type, owner_id, updated_by) VALUES ('acme', 'org', '*', 'x')")
     with autocommit(db) as conn, pytest.raises(operator_registry.OperatorDatabaseError) as caught:
         operator_registry.OrgOperator(conn, "acme").seed(OrgSeed("ada", "core"))
     assert caught.value.sqlstate == "23505"
@@ -1240,8 +1224,8 @@ def test_the_cli_does_not_import_the_database_driver() -> None:
 def test_unexpected_database_error_prints_one_line_without_the_driver_detail(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     # The duplicate policy row makes the seed fail with a unique violation, whose driver text has a DETAIL line
     # that quotes the key values.
-    execute(
-        db, "INSERT INTO scope_policies (org_id, scope_type, owner_id, updated_by) VALUES ('acme', 'org', '*', 'x')"
+    db.execute(
+        "INSERT INTO scope_policies (org_id, scope_type, owner_id, updated_by) VALUES ('acme', 'org', '*', 'x')"
     )
     _, _, err = run(capsys, *SEED)
     assert err == (
@@ -1251,7 +1235,7 @@ def test_unexpected_database_error_prints_one_line_without_the_driver_detail(db:
 
 def test_unexpected_database_error_exits_3_without_a_traceback(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
-    execute(db, "ALTER TABLE api_tokens RENAME TO api_tokens_moved")
+    db.execute("ALTER TABLE api_tokens RENAME TO api_tokens_moved")
     code, out, err = run(capsys, "token", "list", "--org", "acme")
     assert code == 3
     assert err.startswith("dure: unexpected database error (42P01)")

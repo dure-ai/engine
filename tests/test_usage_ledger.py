@@ -79,24 +79,20 @@ async def pool(fresh_db: DbUnderTest) -> AsyncIterator[AsyncPool]:
 
 def stored(db: DbUnderTest) -> list[dict[str, object]]:
     with psycopg.connect(db.migrator_url) as conn, conn.cursor(row_factory=dict_row) as cur:
-        return cur.execute(f"SELECT call_id, created_at, {STORED} FROM llm_usage_ledger ORDER BY call_id").fetchall()
+        return cur.execute(f"SELECT call_id, created_at, {STORED} FROM llm_usage_ledger ORDER BY call_id").fetchall()  # noqa: S608 - column names from the STORED constant
 
 
 def raw_record(db: DbUnderTest) -> int:
-    with psycopg.connect(db.migrator_url) as conn:
-        row = conn.execute(
-            "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, content_hmac, hmac_key_id)"
-            " VALUES ('acme-org', 'team', 'team-a', 'mcp_record', '\\x00', 'k1') RETURNING record_id"
-        ).fetchone()
-    assert row is not None
-    record_id = row[0]
+    [(record_id,)] = db.query(
+        "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, content_hmac, hmac_key_id)"
+        " VALUES ('acme-org', 'team', 'team-a', 'mcp_record', '\\x00', 'k1') RETURNING record_id"
+    )
     assert isinstance(record_id, int)
     return record_id
 
 
 def delete_record(db: DbUnderTest, record_id: int) -> None:
-    with psycopg.connect(db.migrator_url) as conn:
-        _ = conn.execute("DELETE FROM raw_records WHERE record_id = %s", (record_id,))
+    db.execute("DELETE FROM raw_records WHERE record_id = %s", record_id)
 
 
 async def test_a_row_is_stored_as_given(pool: AsyncPool, fresh_db: DbUnderTest) -> None:
@@ -121,10 +117,7 @@ async def test_a_row_is_stored_as_given(pool: AsyncPool, fresh_db: DbUnderTest) 
 
 
 def test_the_sink_fills_every_ledger_column_that_postgres_does_not(fresh_db: DbUnderTest) -> None:
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        rows = conn.execute(
-            "SELECT column_name FROM information_schema.columns WHERE table_name = 'llm_usage_ledger'"
-        ).fetchall()
+    rows = fresh_db.query("SELECT column_name FROM information_schema.columns WHERE table_name = 'llm_usage_ledger'")
     assert {name for (name,) in rows} - {"call_id", "created_at"} == set(COLUMNS)
     assert set(COLUMNS) == set(STORED.split(", "))
 
@@ -315,7 +308,7 @@ async def test_a_refused_row_does_not_reach_the_error_text(pool: AsyncPool, fres
     # is exercised.
     placeholders = ", ".join(f"%({name})s" for name in COLUMNS)
     with psycopg.connect(fresh_db.app_url) as conn, pytest.raises(psycopg.errors.CheckViolation) as driver:
-        _ = conn.execute(f"INSERT INTO llm_usage_ledger ({STORED}) VALUES ({placeholders})", ledger_params(refused))
+        _ = conn.execute(f"INSERT INTO llm_usage_ledger ({STORED}) VALUES ({placeholders})", ledger_params(refused))  # noqa: S608 - column names from the STORED and COLUMNS constants
     assert HMAC_START in str(driver.value)
 
     with pytest.raises(StoreError) as caught:

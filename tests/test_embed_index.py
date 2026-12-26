@@ -47,11 +47,6 @@ def hmac_of(text: str) -> bytes:
     return embed_text_hmac(KEY.secret, text)
 
 
-def migrator_rows(db: DbUnderTest, query: LiteralString, *params: object) -> list[tuple[object, ...]]:
-    with psycopg.connect(db.migrator_url) as conn:
-        return conn.execute(query, params).fetchall()
-
-
 async def cache(store: PgStore, scope: ScopeRef, text: str, *, model: str = HASH_MODEL) -> None:
     async with store.write_tx(caller()) as uow:
         await uow.embed_cache.put(scope, model, hmac_of(text), hash_vector(text), lineage=FROM_RECORD)
@@ -64,14 +59,14 @@ async def confirm(store: PgStore, revision_id: int, text: str, *, model: str = H
 
 
 def index_fields(db: DbUnderTest, revision_id: int) -> tuple[object, ...]:
-    (row,) = migrator_rows(
-        db, "SELECT emb IS NOT NULL, emb_model, doc_len FROM knowledge_revisions WHERE revision_id = %s", revision_id
+    (row,) = db.query(
+        "SELECT emb IS NOT NULL, emb_model, doc_len FROM knowledge_revisions WHERE revision_id = %s", revision_id
     )
     return row
 
 
 def stored_terms(db: DbUnderTest, revision_id: int) -> dict[object, object]:
-    rows = migrator_rows(db, "SELECT term, tf FROM revision_terms WHERE revision_id = %s", revision_id)
+    rows = db.query("SELECT term, tf FROM revision_terms WHERE revision_id = %s", revision_id)
     return {term: tf for term, tf in rows}
 
 
@@ -79,8 +74,7 @@ def stored_terms(db: DbUnderTest, revision_id: int) -> dict[object, object]:
 
 
 async def test_the_stored_width_is_the_embedding_width(fresh_db: DbUnderTest) -> None:
-    rows = migrator_rows(
-        fresh_db,
+    rows = fresh_db.query(
         "SELECT c.relname::text, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a"
         " JOIN pg_class c ON c.oid = a.attrelid"
         " WHERE c.relname IN ('knowledge_revisions', 'embed_cache') AND a.attname = 'emb' ORDER BY 1",
@@ -90,8 +84,7 @@ async def test_the_stored_width_is_the_embedding_width(fresh_db: DbUnderTest) ->
 
 
 async def test_embed_cache_holds_no_text(fresh_db: DbUnderTest) -> None:
-    rows = migrator_rows(
-        fresh_db,
+    rows = fresh_db.query(
         "SELECT column_name::text FROM information_schema.columns"
         " WHERE table_schema = 'public' AND table_name = 'embed_cache' ORDER BY ordinal_position",
     )
@@ -108,8 +101,8 @@ async def test_embed_cache_holds_no_text(fresh_db: DbUnderTest) -> None:
 )
 async def test_a_vector_and_its_model_are_set_together(seeded: Seeded, update: LiteralString) -> None:
     revision = seeded.revisions[BOB]
-    with psycopg.connect(seeded.db.migrator_url) as conn, pytest.raises(psycopg.errors.CheckViolation):
-        _ = conn.execute(update, (revision,))
+    with pytest.raises(psycopg.errors.CheckViolation):
+        seeded.db.execute(update, revision)
 
 
 # embed_cache
@@ -141,7 +134,7 @@ async def test_a_second_put_keeps_the_first_vector(store: PgStore) -> None:
 async def test_the_same_text_in_another_scope_is_another_row(store: PgStore, seeded: Seeded) -> None:
     for scope in (BOB, TEAM_A, ORG):
         await cache(store, scope, FREEZE)
-    rows = migrator_rows(seeded.db, "SELECT scope_type, owner_id FROM embed_cache ORDER BY 1, 2")
+    rows = seeded.db.query("SELECT scope_type, owner_id FROM embed_cache ORDER BY 1, 2")
     assert rows == [("org", "*"), ("personal", "bob"), ("team", "team-a")]
 
 
@@ -151,8 +144,7 @@ async def test_every_cache_row_has_its_lineage(store: PgStore, seeded: Seeded) -
             BOB, HASH_MODEL, hmac_of(FREEZE), EXACT, lineage=(LineageInput("record", "1"), LineageInput("claim", "7"))
         )
     await cache(store, TEAM_A, FREEZE)
-    edges = migrator_rows(
-        seeded.db,
+    edges = seeded.db.query(
         "SELECT scope_type, owner_id, artifact_id, input_type, input_id FROM lineage_edges"
         " WHERE artifact_type = 'embed_cache' ORDER BY 1, 2, 4",
     )
@@ -172,7 +164,7 @@ async def test_a_hidden_scope_is_neither_written_nor_read(store: PgStore, seeded
     with pytest.raises(StoreAccessError):
         async with store.read_tx(caller()) as uow:
             _ = await uow.embed_cache.get(scope, HASH_MODEL, hmac_of(FREEZE))
-    assert migrator_rows(seeded.db, "SELECT count(*) FROM embed_cache") == [(0,)]
+    assert seeded.db.query("SELECT count(*) FROM embed_cache") == [(0,)]
 
 
 async def test_a_caught_refusal_still_refuses_the_commit(store: PgStore, seeded: Seeded) -> None:
@@ -181,7 +173,7 @@ async def test_a_caught_refusal_still_refuses_the_commit(store: PgStore, seeded:
             await uow.embed_cache.put(BOB, HASH_MODEL, hmac_of(LUNCH), EXACT, lineage=FROM_RECORD)
             with pytest.raises(StoreAccessError):
                 await uow.embed_cache.put(CAROL, HASH_MODEL, hmac_of(FREEZE), EXACT, lineage=FROM_RECORD)
-    assert migrator_rows(seeded.db, "SELECT count(*) FROM embed_cache") == [(0,)]
+    assert seeded.db.query("SELECT count(*) FROM embed_cache") == [(0,)]
 
 
 @pytest.mark.parametrize(
@@ -222,7 +214,7 @@ async def test_a_bad_put_is_refused_before_it_writes(
     with pytest.raises(ValueError):
         async with store.write_tx(caller()) as uow:
             _ = await uow.embed_cache.put(BOB, model, text_hmac, vector, lineage=lineage)
-    assert migrator_rows(seeded.db, "SELECT count(*) FROM embed_cache") == [(0,)]
+    assert seeded.db.query("SELECT count(*) FROM embed_cache") == [(0,)]
 
 
 # The index written at confirm
@@ -262,7 +254,7 @@ async def test_a_missing_vector_rolls_back_the_whole_transaction(store: PgStore,
             )
     assert index_fields(seeded.db, revision) == (False, None, 0)
     assert stored_terms(seeded.db, revision) == {}
-    assert migrator_rows(seeded.db, "SELECT count(*) FROM embed_cache") == [(0,)]
+    assert seeded.db.query("SELECT count(*) FROM embed_cache") == [(0,)]
 
 
 async def test_a_retry_after_caching_succeeds(store: PgStore, seeded: Seeded) -> None:
@@ -294,8 +286,7 @@ async def test_a_revision_is_indexed_once(store: PgStore, seeded: Seeded) -> Non
 
 async def wait_until_an_app_session_waits_for_a_lock(db: DbUnderTest) -> None:
     for _ in range(200):
-        (waiting,) = migrator_rows(
-            db,
+        (waiting,) = db.query(
             "SELECT count(*) FROM pg_stat_activity"
             " WHERE usename = 'dure_app' AND datname = current_database() AND wait_event_type = 'Lock'",
         )
@@ -441,8 +432,7 @@ async def test_nearest_leaves_out_held_and_retracted_revisions(store: PgStore, s
     revision = seeded.revisions[BOB]
     await cache(store, BOB, FREEZE)
     await confirm(store, revision, FREEZE)
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        _ = conn.execute(change, (revision,))
+    seeded.db.execute(change, revision)
     async with store.read_tx(caller()) as uow:
         assert await uow.revision_search.nearest(hash_vector(FREEZE), await uow.releases.current_id(), model=HASH_MODEL, k=10) == []
 
