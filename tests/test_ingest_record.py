@@ -78,7 +78,7 @@ def test_an_admitted_record_has_a_candidate_left_to_judge() -> None:
     lease = Lease(1, datetime.now(UTC))
 
     with pytest.raises(ValueError, match="no candidate"):
-        _ = Admitted(lease, ScopeRef("acme-org", "team", "team-a"), TEXT, (), ())
+        _ = Admitted(lease, ScopeRef("acme-org", "team", "team-a"), TEXT, (), (), "fake")
 
 
 # Storing the text

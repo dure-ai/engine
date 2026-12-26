@@ -1,7 +1,7 @@
 """What one unit of work runs on: a pooled connection, its transaction, and the translation of database failures
 into store errors.
 
-Every psycopg and psycopg_pool error raised inside the store's transactions leaves through store_error.
+Every psycopg and psycopg_pool error raised inside the store's transactions leaves through driver_errors_translated.
 
 Cancellation. The store runs on the event loop, where an anyio cancel (the request time limit, a client that went
 away) arrives at any await, and inside a cancelled scope it arrives again at every later await. So each step that
@@ -37,11 +37,12 @@ from dure_mem.config import PoolSettings
 from dure_mem.errors import (
     CommitRefusedError,
     ConnectionLostError,
+    DriverDiag,
     LockTimeoutError,
     StoreError,
     StoreUnavailableError,
 )
-from dure_mem.infra.postgres.connection_type import AsyncConnection
+from dure_mem.infra.postgres.connection_type import AsyncConnection, Connection
 from dure_mem.infra.postgres.pool import AsyncPool
 
 logger = logging.getLogger(__name__)
@@ -70,18 +71,23 @@ _BEGIN: Mapping[TxMode, sql.SQL] = MappingProxyType(
 _ENDED = "this unit of work has ended; open a new transaction"
 
 
-def store_error(exc: psycopg.Error, *, broken: bool, writing: bool) -> StoreError:
+def _store_error(exc: psycopg.Error, *, broken: bool, writing: bool) -> StoreError:
     """The store error for a database or pool failure. broken says whether the connection was lost, and
-    writing whether a write may already have run on it. The driver's message is not copied."""
+    writing whether a write may already have run on it. The driver's message is not copied, only its DriverDiag."""
+    driver = DriverDiag(
+        type(exc).__name__,
+        sqlstate=exc.sqlstate,
+        constraint=exc.diag.constraint_name,
+        table=exc.diag.table_name,
+        column=exc.diag.column_name,
+    )
     match exc:
         case psycopg.errors.LockNotAvailable():
-            return LockTimeoutError(
-                "a lock wait passed lock_timeout; the transaction cannot commit", sqlstate=exc.sqlstate
-            )
+            return LockTimeoutError("a lock wait passed lock_timeout; the transaction cannot commit", driver=driver)
         case PoolTimeout():
-            return StoreUnavailableError("no database connection became free in time", retryable=True)
+            return StoreUnavailableError("no database connection became free in time", retryable=True, driver=driver)
         case PoolClosed():
-            return StoreUnavailableError("the connection pool is closed", retryable=False)
+            return StoreUnavailableError("the connection pool is closed", retryable=False, driver=driver)
         case psycopg.errors.IdleInTransactionSessionTimeout():
             # The server ended the session because its block sat idle in the transaction. The block, not the link,
             # is at fault, so running it again would stall the same way: neither a read nor a write is retryable.
@@ -90,18 +96,36 @@ def store_error(exc: psycopg.Error, *, broken: bool, writing: bool) -> StoreErro
             return ConnectionLostError(
                 "the transaction sat idle past idle_in_transaction_timeout_s; the server ended the session",
                 retryable=False,
-                sqlstate=exc.sqlstate,
+                driver=driver,
             )
         case _ if broken:
             # A loss during COMMIT may leave the write committed, and running it again could apply it twice. A loss
             # is not told apart by when it happened, so every loss in a write transaction is not retryable.
-            return ConnectionLostError("the database connection was lost", retryable=not writing, sqlstate=exc.sqlstate)
+            return ConnectionLostError("the database connection was lost", retryable=not writing, driver=driver)
         case _:
-            return StoreError(f"the database refused the request ({type(exc).__name__})", sqlstate=exc.sqlstate)
+            return StoreError("the database refused the request", driver=driver)
 
 
-def _translated(exc: psycopg.Error, conn: AsyncConnection, mode: TxMode) -> StoreError:
-    return store_error(exc, broken=conn.broken, writing=mode == "write")
+@contextmanager
+def driver_errors_translated(conn: AsyncConnection | Connection | None, *, writing: bool) -> Generator[None]:
+    """Turn a driver error raised in the block into the store error it stands for, the one place that does. conn is the
+    connection the block runs on, None for a checkout that has none yet; writing says whether a write may already have
+    run on it.
+
+    The driver error leaves the chain altogether. `from None` would keep it as __context__, where a handler that walks
+    the chain itself, such as an error reporter, still finds it, and the row its text can quote. What the log needs of
+    it is on the store error (DriverDiag), and the traceback still has the engine's frames that called into the block.
+    A reporter that records frame locals would still see the row: those frames hold the statement's parameters, and the
+    frame of contextlib that runs this function holds the driver error itself."""
+    try:
+        yield
+    except psycopg.Error as e:
+        failure = _store_error(e, broken=conn is not None and conn.broken, writing=writing)
+        try:
+            raise failure
+        finally:
+            # The raise is what sets the context, so it can only be cleared after it.
+            failure.__context__ = None
 
 
 async def _close(conn: AsyncConnection) -> None:
@@ -158,14 +182,11 @@ async def pooled(pool: AsyncPool, mode: TxMode) -> AsyncGenerator[AsyncConnectio
     StoreError, with whether the connection was lost read from the connection here. However the block ends, cancelled
     included, the connection is rolled back, or closed, and given back to the pool, which keeps an idle connection and
     drops a closed one. This is the one place that brings a connection back to idle."""
-    try:
+    with driver_errors_translated(None, writing=False):
         conn = await pool.getconn()
-    except psycopg.Error as e:
-        raise store_error(e, broken=False, writing=False) from e
     try:
-        yield conn
-    except psycopg.Error as e:
-        raise _translated(e, conn, mode) from e
+        with driver_errors_translated(conn, writing=mode == "write"):
+            yield conn
     finally:
         await _rollback(conn)
         await _give_back(pool, conn)
@@ -201,10 +222,8 @@ async def finish_shielded(write: Callable[[], Awaitable[None]], *, bound_s: floa
 async def begin(conn: AsyncConnection, mode: TxMode) -> None:
     """Start conn's transaction in mode. Nothing has run in it yet, so a lost connection here is retryable even
     for a write."""
-    try:
+    with driver_errors_translated(conn, writing=False):
         _ = await conn.execute(_BEGIN[mode])
-    except psycopg.Error as e:
-        raise store_error(e, broken=conn.broken, writing=False) from e
 
 
 class Session:
@@ -231,18 +250,12 @@ class Session:
         harmless: an inner guard has already translated the error, and only the first failure is kept."""
         conn = self._open_conn()
         try:
-            yield
-        except psycopg.Error as e:
-            translated = _translated(e, conn, self._mode)
-            self._remember(translated)
-            raise translated from e
+            with driver_errors_translated(conn, writing=self._mode == "write"):
+                yield
         except BaseException as e:
-            self._remember(e)
+            if self._failure is None:
+                self._failure = e
             raise
-
-    def _remember(self, failure: BaseException) -> None:
-        if self._failure is None:
-            self._failure = failure
 
     async def rows[R](self, query: Query, params: Mapping[str, object], row_type: type[R]) -> list[R]:
         """Run one statement that returns rows, and return them as row_type values, built by column name: a column
@@ -270,7 +283,7 @@ class Session:
     async def commit(self, committed: Callable[[], None]) -> None:
         """Commit and end the session, and call committed once the COMMIT has succeeded. When a failure was seen,
         raise CommitRefusedError instead, so a partial write is never committed; pooled rolls the connection back when
-        the block ends.
+        the block ends. A driver error of the COMMIT leaves as a StoreError.
 
         A COMMIT nobody cancels is not bounded here; the server's statement_timeout bounds it. When a cancel arrives
         during COMMIT, the commit gets SETTLE_S more to finish, so its outcome is known: committed is still called if it
@@ -303,13 +316,10 @@ class Session:
                     await finished.wait()
                 await self._after_a_cancel(conn, settling.cancelled_caught, failures, committed)
                 raise
-        match failures:
-            case [psycopg.Error() as e, *_]:
-                raise _translated(e, conn, self._mode) from e
-            case [e, *_]:
-                raise e
-            case _:
-                committed()
+        if failures:
+            with driver_errors_translated(conn, writing=self._mode == "write"):
+                raise failures[0]
+        committed()
 
     @staticmethod
     async def _after_a_cancel(

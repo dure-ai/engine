@@ -278,9 +278,9 @@ class PaidCalls:
         paid and already counted in the budget, and raising would drop a paid answer and invite a second paid retry.
 
         The row's repr leaves out its prompt HMAC, so the usage can be entered by hand from the log. A StoreError's
-        message keeps only the driver error's class and sqlstate; of any other error only the class is logged, since a
-        database error's message can repeat the row. A cancel that reaches the write means the sink gave up on its
-        bound first (session.finish_shielded): the row may be lost, so it is logged before the cancel goes on.
+        message keeps only the driver error's codes and names; of any other error only the class is logged, since a
+        database error's message can repeat the row. A cancel that reaches the write (for example the sink gave up on
+        its bound first, session.finish_shielded) may have lost the row, so it is logged before the cancel goes on.
         """
         try:
             await self._ledger(row)

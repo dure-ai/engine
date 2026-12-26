@@ -10,7 +10,7 @@ lease itself, so the next request does not wait for it to run out.
 
 record() hands the kept candidates over as an Admitted and judge() takes them from there. A record whose candidates
 only repeat what revisions already say ends in judge(); making a proposal of the rest is the next step, which gets
-them as a Judged.
+them as a Judged. A text sent again while its proposal waits is answered here, from what that step stored.
 """
 
 import logging
@@ -23,6 +23,8 @@ from typing import Literal, TypeIs, get_args
 
 import anyio
 
+from dure_mem.app.candidates import CandidateView, candidate_json, candidate_view
+from dure_mem.app.scope_arg import scope_type_arg
 from dure_mem.domain.access import WRITE_SCOPE, may_write, own_scope
 from dure_mem.domain.gates import (
     conditions_quoted,
@@ -32,8 +34,16 @@ from dure_mem.domain.gates import (
     values_preserved,
 )
 from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, InternalCapability, ScopeRef, ScopeType
+from dure_mem.domain.proposals import DecisionReason, Verdict
 from dure_mem.domain.terms import passage_text
-from dure_mem.domain.text_norm import content_hmac, embed_text_hmac, fold_whitespace, nfc, quote_norm_hmac
+from dure_mem.domain.text_norm import (
+    content_hmac,
+    diff_hash_text,
+    embed_text_hmac,
+    fold_whitespace,
+    nfc,
+    quote_norm_hmac,
+)
 from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError, NoTimeForCallError
 from dure_mem.ports.audit import ROLE_REFUSAL, SCOPE_REFUSAL, AuditPort, EntryRefusal
 from dure_mem.ports.embedder import EmbedderPort, Vector
@@ -43,9 +53,17 @@ from dure_mem.ports.llm import (
     ExtractedClaimDraft,
     LlmComparisonResult,
     LlmPort,
-    Verdict,
 )
-from dure_mem.ports.store import Lease, LineageInput, LiveRecord, NewRecord, StorePort, UnitOfWork
+from dure_mem.ports.store import (
+    Lease,
+    LineageInput,
+    LiveRecord,
+    NewRecord,
+    Proposal,
+    StorePort,
+    UnitOfWork,
+    Waiting,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,19 +73,6 @@ MAX_TEXT_CHARS = 65536
 Outcome = Literal["auto_approved", "needs_decision", "dedup_attached", "queued_for_judging", "no_change"]
 # Why a record waits for judging. The LLM's failure reasons are folded into the three a caller can act on.
 QueuedReason = Literal["llm_unavailable", "llm_rate_limited", "budget_exceeded"]
-# Why a proposal needs a person. The store's reconfirm_superseded is not one of these: it marks a proposal that a
-# retract or a delete creates, never the answer to a recorded text.
-DecisionReason = Literal[
-    "gate_failed",
-    "core_requires_human",
-    "contradict",
-    "deleted_verdict",
-    "value_change_gate",
-    "auto_mode_off",
-    "shared_scope",
-    "below_threshold",
-    "judge_inconsistent",
-]
 # Why a candidate was dropped before judging. no_change lists these in reasons.
 DropReason = Literal["quote_not_found", "suppressed_quote"]
 
@@ -78,21 +83,6 @@ _QUEUED_REASON: Mapping[str, QueuedReason] = {
     "llm_error": "llm_unavailable",
     "invalid_response": "llm_unavailable",
 }
-
-
-@dataclass(frozen=True)
-class CandidateView:
-    """One row of the claim and quote table a needs_decision answer shows."""
-
-    claim_id: int
-    claim_text: str
-    quote_text: str
-    conditions: tuple[Condition, ...]
-    verdict: Verdict
-    confidence: float
-    inconsistency: str | None
-    target_revision_id: int | None
-    target_quote_text: str | None
 
 
 @dataclass(frozen=True)
@@ -126,7 +116,7 @@ class RecordOutcome:
             "diff_hash": self.diff_hash,
             "effective_confidence": self.effective_confidence,
             "threshold_used": self.threshold_used,
-            "candidates": [_candidate_json(c) for c in self.candidates],
+            "candidates": [candidate_json(c) for c in self.candidates],
         }
 
 
@@ -197,20 +187,6 @@ _OUTCOME_RULES: dict[Outcome, Callable[[RecordOutcome], list[str]]] = {
 }
 
 
-def _candidate_json(candidate: CandidateView) -> dict[str, object]:
-    return {
-        "claim_id": candidate.claim_id,
-        "claim_text": candidate.claim_text,
-        "quote_text": candidate.quote_text,
-        "conditions": [c.to_json() for c in candidate.conditions],
-        "verdict": candidate.verdict,
-        "confidence": candidate.confidence,
-        "inconsistency": candidate.inconsistency,
-        "target_revision_id": candidate.target_revision_id,
-        "target_quote_text": candidate.target_quote_text,
-    }
-
-
 @dataclass(frozen=True)
 class GatedCandidate:
     """A candidate whose quote is in the text and not suppressed. quote_start and quote_end index the stored text, and
@@ -235,6 +211,7 @@ class Admitted:
     text: str
     candidates: tuple[GatedCandidate, ...]
     unclaimed_sentences: tuple[str, ...]
+    extractor_version: str  # the model and prompt that extracted the candidates
 
     def __post_init__(self) -> None:
         if not self.candidates:
@@ -272,7 +249,8 @@ class JudgedCandidate:
 class Judged:
     """A record whose candidates were judged at base_release_id, with those a proposal is made of: a candidate that
     only repeated a revision has joined that revision's sources and is not among them. The record stays collected
-    until the proposal is made, which writes with lease."""
+    until the proposal is made, which writes with lease. extractor_version names the model and prompt that extracted
+    the candidates, hmac_key_id the key their quote HMACs were made with."""
 
     lease: Lease
     scope: ScopeRef
@@ -280,6 +258,8 @@ class Judged:
     judge_version: str
     candidates: tuple[JudgedCandidate, ...]
     unclaimed_sentences: tuple[str, ...]
+    extractor_version: str
+    hmac_key_id: str
 
     @property
     def record_id(self) -> int:
@@ -457,8 +437,16 @@ class IngestService:
                     by_key[key],
                     lineage=[LineageInput("record", str(lease.record_id))],
                 )
-        candidates = tuple(_with_duplicate_targets([one for one, _ in left]))
-        return Judged(renewed, scope, release_id, self._llm.version_tag, candidates, admitted.unclaimed_sentences)
+        return Judged(
+            renewed,
+            scope,
+            release_id,
+            self._llm.version_tag,
+            tuple(_with_duplicate_targets([one for one, _ in left])),
+            admitted.unclaimed_sentences,
+            admitted.extractor_version,
+            self._key.key_id,
+        )
 
     async def _wait(self, caller: CallerPrincipal, lease: Lease, reason: LlmFailureReason) -> RecordOutcome:
         """Leave the record waiting for judging after a model call failed, and answer queued_for_judging."""
@@ -548,7 +536,7 @@ class IngestService:
                 )
             existing = await uow.records.lock_live(record.scope, record.content_hmac)
             if existing is not None and not existing.lease_expired:
-                return _answer_for(existing)
+                return await _answer_for(uow, existing)
             # A new record, or one whose lease holder stopped or is too slow: this request carries on in its place.
             lease = await uow.records.add(record) if existing is None else await uow.records.take_over(existing.record_id)
             hold.note(lease)
@@ -579,13 +567,12 @@ class IngestService:
         if not held:
             return _taken_over(record_id)
         if renewed is not None:
-            return Admitted(renewed, scope, text, tuple(kept), extraction.unclaimed_sentences)
+            version = extraction.meta.model_version
+            return Admitted(renewed, scope, text, tuple(kept), extraction.unclaimed_sentences, version)
         return RecordOutcome("no_change", record_id, reasons=reasons)
 
     async def _target(self, caller: CallerPrincipal, scope_type: str) -> ScopeRef:
-        if not _is_scope_type(scope_type):
-            raise DureError("INVALID_ARGUMENT", f"scope must be one of {get_args(ScopeType)}", field="scope")
-        kind = scope_type
+        kind = scope_type_arg(scope_type)
         refusal = _write_refusal(caller, kind)
         if refusal is not None:
             await self._audit(caller, TOOL, refusal)
@@ -728,10 +715,6 @@ def _not_enough_time(purpose: str) -> str:
     )
 
 
-def _is_scope_type(value: str) -> TypeIs[ScopeType]:
-    return value in get_args(ScopeType)
-
-
 def _checked_text(text: str, external_doc_id: str | None) -> str:
     """The text as stored (NFC), or INVALID_ARGUMENT for a text that is blank or too long, or for NUL in either
     argument: Postgres text cannot hold NUL, so the insert would fail as a server error rather than a refusal."""
@@ -753,7 +736,40 @@ def _taken_over(record_id: int) -> RecordOutcome:
     return RecordOutcome("queued_for_judging", record_id)
 
 
-def _answer_for(existing: LiveRecord) -> RecordOutcome:
+def _is_decision_reason(reason: str) -> TypeIs[DecisionReason]:
+    return reason in get_args(DecisionReason)
+
+
+def decision_answer(proposal: Proposal, quotes: Mapping[int, str]) -> RecordOutcome:
+    """The needs_decision answer for a stored proposal, the same for the request that made it and for the same text
+    sent again: every value but the quotes of its targets is the one the store holds. No threshold is named: a
+    stored proposal keeps none."""
+    if not _is_decision_reason(proposal.reason):
+        raise ValueError(f"{proposal.reason!r} is not a reason a recorded text's proposal waits for")
+    return RecordOutcome(
+        "needs_decision",
+        proposal.record_id,
+        reason=proposal.reason,
+        reasons=proposal.reasons,
+        change_set_id=proposal.change_set_id,
+        diff_hash=diff_hash_text(proposal.diff_hmac),
+        effective_confidence=proposal.effective_confidence,
+        candidates=tuple(candidate_view(item, quotes) for item in proposal.items),
+    )
+
+
+def waiting_answer(record_id: int, waiting: Waiting | None) -> RecordOutcome:
+    """The answer for a record that a proposal was made of, from what the store's waiting_of read for it: the
+    proposal while it waits, with the quotes of its targets as the store holds them now."""
+    if waiting is None:
+        # No proposal of the record waits: another request is still making it, or it was closed. The text is
+        # answered as one that waits to be judged, so whatever closes a proposal must put its record back to be
+        # judged, or answer for it another way.
+        return RecordOutcome("queued_for_judging", record_id)
+    return decision_answer(waiting.proposal, waiting.target_quotes)
+
+
+async def _answer_for(uow: UnitOfWork, existing: LiveRecord) -> RecordOutcome:
     """The answer to a text this scope already holds: the record's own state, not a second record."""
     match existing.status:
         case "judging_pending":
@@ -768,4 +784,6 @@ def _answer_for(existing: LiveRecord) -> RecordOutcome:
         case "judged":
             if existing.dedup_attached:
                 return RecordOutcome("dedup_attached", existing.record_id)
+            if existing.proposed:
+                return waiting_answer(existing.record_id, await uow.proposals.waiting_of(existing.record_id))
             return RecordOutcome("no_change", existing.record_id, reasons=existing.no_change_reasons)

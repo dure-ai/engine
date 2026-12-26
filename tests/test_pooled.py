@@ -2,17 +2,15 @@
 directly as the token lookup and the ledger sink use it: outside a Session, with nothing else rolling back.
 """
 
-from collections.abc import AsyncIterator
-
 import anyio
 import psycopg
 import pytest
 
 from dure_mem.errors import ConnectionLostError, StoreError, StoreUnavailableError
 from dure_mem.infra.postgres.connection_type import AsyncConnection
-from dure_mem.infra.postgres.pool import AsyncPool, close_pool
+from dure_mem.infra.postgres.pool import AsyncPool
 from dure_mem.infra.postgres.session import TxMode, begin, pooled
-from tests.store_db import ONE_CONNECTION, Seeded, open_test_pool, terminate_backend
+from tests.store_db import Seeded, terminate_backend
 
 pytestmark = pytest.mark.anyio
 
@@ -22,16 +20,6 @@ _INSERT = (
     " error_code) VALUES ('acme-org', 'bob', 'member', 'memory_policy', 'query', '-', 'rejected_scope',"
     " 'INSUFFICIENT_SCOPE')"
 )
-
-
-@pytest.fixture
-async def pool(seeded: Seeded) -> AsyncIterator[AsyncPool]:
-    """One connection, so the next checkout gets the connection the last block used, or waits for it."""
-    opened = await open_test_pool(seeded.db.app_url, ONE_CONNECTION)
-    try:
-        yield opened
-    finally:
-        await close_pool(opened)
 
 
 async def _next_connection_is_idle(pool: AsyncPool) -> bool:

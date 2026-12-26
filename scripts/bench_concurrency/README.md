@@ -94,7 +94,22 @@ The matrix is in `combos.py`:
 
 ## Running it
 
-Use a Postgres of its own: the seed sets the cluster-wide `dure_app` role's password. Check the port is free first.
+Use a Postgres of its own: the seed drops and recreates the `dure_bench` database and sets the cluster-wide
+`dure_app` role's password. Check the port is free first.
+
+Three things limit what a mistaken `--admin-url` can do:
+
+- **The seed refuses a URL that is not local**, before it connects. Every `host` and `hostaddr` entry has to be a
+  loopback address (`127.0.0.1`, `::1`), `localhost` or a socket directory, and the URL has to name its host.
+- **Each connection is checked again before any statement.** `PGHOSTADDR` or a service file can send a URL that
+  names a local host to another server, so the seed also refuses a connection whose own address is not loopback
+  and not a socket.
+- **The password is made for the run** and written into `<out-dir>/app_url`, which the runner reads. It is not in
+  the repository, and seeding again replaces it, so the runs after a new seed need the new `app_url`. `app_url`
+  and `token` are written as new files readable by their owner only.
+
+A tunnel or a forwarded port to another server looks local to both checks, so they do not replace pointing the seed
+at the bench's own Postgres.
 
 ```bash
 COMPOSE_PROJECT_NAME=dure-bench DURE_PG_PORT=55530 docker compose up -d --wait --renew-anon-volumes

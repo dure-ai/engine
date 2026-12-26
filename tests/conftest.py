@@ -20,12 +20,13 @@ import pytest
 from psycopg import sql
 
 from dure_mem.infra.postgres.migrate import apply_migrations
+from dure_mem.infra.postgres.pool import AsyncPool, close_pool
 from dure_mem.infra.postgres.uow import PgStore
 from tests.async_barrier import Barrier
 from tests.auth_world import World
 from tests.db import SQL_DIR, DbUnderTest, temporary_database, with_db
 from tests.recall_db import RecallSeed, open_seed
-from tests.store_db import Seeded, open_store, seed
+from tests.store_db import ONE_CONNECTION, Seeded, open_store, open_test_pool, seed
 
 APP_PASSWORD = "dure-app-test-password"
 
@@ -98,6 +99,17 @@ async def store(seeded: Seeded) -> AsyncIterator[PgStore]:
     """An app-role store on the seeded database, with the short test timeouts."""
     async with open_store(seeded.db.app_url) as (pg_store, _):
         yield pg_store
+
+
+@pytest.fixture
+async def pool(seeded: Seeded) -> AsyncIterator[AsyncPool]:
+    """The app role's pool on the seeded database, with one connection, so the next checkout gets the connection the
+    last block used, or waits for it."""
+    opened = await open_test_pool(seeded.db.app_url, ONE_CONNECTION)
+    try:
+        yield opened
+    finally:
+        await close_pool(opened)
 
 
 @pytest.fixture

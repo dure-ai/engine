@@ -409,7 +409,7 @@ async def test_with_equal_timeouts_no_free_connection_is_still_retryable(fresh_d
         await pool.putconn(held)
         await close_pool(pool)
 
-    assert (str(caught.value), caught.value.retryable) == ("no database connection became free in time", True)
+    assert (str(caught.value), caught.value.retryable) == ("no database connection became free in time (PoolTimeout)", True)
 
 
 # A statement may run until statement_timeout without waiting on any lock. With SETTLE_S cut to 0.1 s, a bound of

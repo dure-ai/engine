@@ -7,7 +7,7 @@ import logging
 import pytest
 
 from dure_mem.config import LlmSettings
-from dure_mem.errors import LlmUnavailableError, LockTimeoutError, StoreError, StoreUnavailableError
+from dure_mem.errors import DriverDiag, LlmUnavailableError, LockTimeoutError, StoreError, StoreUnavailableError
 from dure_mem.infra.upstage.budget import BudgetGuard, MemoryBudgetStore
 from tests.solar_doubles import DigestKeeping, FailingHold, FailingSettle, StalledSettle, cancel_when_blocked
 
@@ -93,7 +93,11 @@ async def test_the_store_is_given_the_keys_digest_and_not_the_key():
 
 GONE = StoreUnavailableError("no database connection became free in time", retryable=True)
 # One of each kind a budget transaction can raise: no connection, a lock wait that ran out, a statement refused.
-STORE_FAILURES = [GONE, LockTimeoutError("a lock wait passed lock_timeout", sqlstate="55P03"), StoreError("refused")]
+STORE_FAILURES = [
+    GONE,
+    LockTimeoutError("a lock wait passed lock_timeout", driver=DriverDiag("LockNotAvailable", "55P03")),
+    StoreError("refused"),
+]
 
 
 @pytest.mark.parametrize("cap", [None, 1.0], ids=["no-cap", "cap"])

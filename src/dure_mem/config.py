@@ -4,6 +4,7 @@ import ipaddress
 import math
 import os
 import re
+import unicodedata
 import urllib.parse
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -419,8 +420,10 @@ LLM_BUDGET_ENV = "DURE_LLM_BUDGET_USD"
 class UpstageEndpoint:
     """An Upstage API key and the base URL it is sent to. It cannot exist with a key that cannot go in a header, or
     with a URL the key must not be sent to: the key goes out as a Bearer header, so the URL must be https; plain http
-    is allowed only to a loopback host, for a test server on the same machine. The settings of each model client hold
-    one."""
+    is allowed only to a loopback host, for a test server on the same machine. The URL has no whitespace, no character
+    that is not printable and no @ in any spelling, so it holds no user info. It may still hold a secret written
+    another way, such as a key in the query, so a message about a refused URL never shows the URL: at most which
+    scheme it has, its host, and where a bad character stands. The settings of each model client hold one."""
 
     api_key: str = field(repr=False)
     base_url: str = "https://api.upstage.ai/v1"
@@ -443,35 +446,70 @@ class UpstageEndpoint:
         return None
 
     def _base_url_problem(self) -> str | None:
+        """Why base_url is refused, or None. The text is checked before it is parsed, because a parser reads a URL
+        with such characters in its own way."""
+        return self._base_url_text_problem() or self._base_url_parts_problem()
+
+    def _base_url_text_problem(self) -> str | None:
+        """Why base_url has a character no base URL may have, anywhere in it, or None."""
         base_url = self.base_url
+        # Checked on the text, so it does not matter where a URL parser would end the host. httpx2 would send user
+        # info as Basic auth in place of the Bearer header, so the key would not be sent at all. %40 and a character
+        # that normalizes to @, such as the fullwidth one, are no user info to a parser, but they are refused too: a
+        # later message shows the host, and what a parser takes for the host of such a URL may be a user name.
+        spelled_out = unicodedata.normalize("NFKC", base_url)
+        if "@" in spelled_out or "%40" in spelled_out:
+            return (
+                "base_url has an @ (as written, as %40, or as a character that reads as one), which a URL reader takes "
+                "as the end of user info; the URL is not shown because user info may hold a secret"
+            )
         # httpx2 would percent-encode whitespace and unprintable characters into another URL and send the key there
         # without a word; refuse them where they are read.
-        if base_url != base_url.strip():
-            return f"base_url has spaces or other whitespace around it, got {base_url!r}"
-        if not base_url.isprintable():
-            return (
-                "base_url has a character that is not printable, such as a control or zero-width character, "
-                f"got {base_url!r}"
-            )
+        for position, character in enumerate(base_url, start=1):
+            where = f"at character {position} of {len(base_url)}"
+            if character.isspace():
+                return f"base_url has whitespace in it, {where}"
+            if not character.isprintable():
+                return (
+                    "base_url has a character that is not printable, such as a control or zero-width character: "
+                    f"U+{ord(character):04X} {where}"
+                )
+        return None
+
+    def _base_url_parts_problem(self) -> str | None:
+        """Why base_url, once split, does not name a place the key may go, or None."""
         try:
-            parts = urllib.parse.urlsplit(base_url)
+            parts = urllib.parse.urlsplit(self.base_url)
         except ValueError:  # brackets that hold no IPv6 address, such as https://[::1
-            return f"base_url cannot be read as a URL, got {base_url!r}"
+            return "base_url cannot be read as a URL: check the host and any brackets around it"
+        host = parts.hostname or ""
         try:
             _ = parts.port  # a bad port raises here, not at the first call
         except ValueError:
             written = self._written_port(parts)
             problem = "is out of the range 0 to 65535" if written.isdigit() else "is not a number"
-            return f"base_url has a port that {problem}, got {base_url!r}"
-        host = parts.hostname or ""
+            return f"base_url has a port that {problem}, after the host {host!r}"
         if host == "" or not (parts.scheme == "https" or (parts.scheme == "http" and _is_loopback_spelling(host))):
-            return f"base_url must be an https URL (http only to a loopback host), got {base_url!r}"
+            return (
+                "base_url must be an https URL (http only to a loopback host), "
+                f"got {self._scheme_kind(parts.scheme)} and the host {host!r}"
+            )
         return None
 
     @staticmethod
+    def _scheme_kind(scheme: str) -> str:
+        """The scheme in words. One that is not http or https is not quoted: what a parser takes for the scheme of
+        a mistyped URL is whatever stands before its first colon."""
+        if scheme in ("https", "http"):
+            return f"the scheme {scheme}"
+        return "no scheme" if scheme == "" else "another scheme"
+
+    @staticmethod
     def _written_port(parts: urllib.parse.SplitResult) -> str:
-        """The port as written in the URL, after the host (or after the brackets of an IPv6 host), or "" for none."""
-        host_and_port = parts.netloc.rpartition("@")[2]
+        """The port as written in the URL, after the host (or after the brackets of an IPv6 host), or "" for none.
+        It reads the whole netloc as host and port, which holds only because _base_url_text_problem runs first and
+        refuses a URL with an @, so there is no user info to skip."""
+        host_and_port = parts.netloc
         if host_and_port.startswith("["):
             host_and_port = host_and_port.partition("]")[2]
         return host_and_port.partition(":")[2]

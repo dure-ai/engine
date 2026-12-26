@@ -144,7 +144,7 @@ class BearerAuthMiddleware:
         if store_failure_error(error) is None:
             await cls._failed(error, scope, receive, send)
             return
-        security_log.warning("auth check unavailable: %s sqlstate=%s path=%r", error, error.sqlstate, scope["path"])
+        security_log.warning("auth check unavailable: %s path=%r", error, scope["path"])
         await send_unavailable(scope, receive, send)
 
     @staticmethod

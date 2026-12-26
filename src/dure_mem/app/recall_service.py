@@ -11,8 +11,8 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import get_args
 
+from dure_mem.app.scope_arg import scope_type_arg
 from dure_mem.domain.access import can_see_scope, own_scope
 from dure_mem.domain.models import CallerPrincipal, ScopeType
 from dure_mem.domain.ranking import fuse
@@ -104,7 +104,8 @@ class RecallService:
         request's time limit leaves the query embedding too little time; EMBEDDING_UNAVAILABLE when the embedding
         fails."""
         text = _checked_query(query)
-        _check_scope_type(scope_type)
+        if scope_type is not None:
+            _ = scope_type_arg(scope_type)
         _check_k(k)
         vector = await self._embed(caller, text)
         terms = tuple(index_terms(text))
@@ -154,11 +155,6 @@ def _checked_query(query: str) -> str:
     if len(text) > MAX_QUERY_CHARS:
         raise DureError("INVALID_ARGUMENT", f"the query is longer than {MAX_QUERY_CHARS} characters", field="query")
     return text
-
-
-def _check_scope_type(scope_type: str | None) -> None:
-    if scope_type is not None and scope_type not in get_args(ScopeType):
-        raise DureError("INVALID_ARGUMENT", f"scope must be one of {get_args(ScopeType)}", field="scope")
 
 
 def _check_k(k: int) -> None:
