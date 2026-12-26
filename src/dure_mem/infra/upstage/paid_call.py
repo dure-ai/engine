@@ -5,11 +5,14 @@ PaidCalls.run takes a request that a client has built and returns what the provi
 1. the request's time limit is checked, so a call with too little time left spends nothing;
 2. the org slot, then a key slot, are taken (CallSlots), and the time limit is checked again;
 3. the price band in force now is read, and the request's estimate is reserved at it (BudgetGuard). The band is read
-   only once the slots are held: a call can wait for them across a price change;
+   only once the slots are held: a call can wait for them across a price change. A call whose estimate would pass the
+   cap, or whose budget cannot be read, goes no further. The time limit is checked once more, since the budget is
+   kept in a store that can be slow;
 4. the request is sent, with 429 retries (transport.send), and what it came to is settled: the answer or the error,
    and what it may have cost. A 429 is retried only if the wait before the retry still leaves the call its minimum
    time;
-5. the reservation is charged with that cost, or released when nothing was billed;
+5. the reservation is charged with that cost, or released when nothing was billed. The slots are still held, so the
+   next call on them finds this one counted at its cost, not at its estimate;
 6. the slots are released, then the call's ledger row is written, so a slow ledger holds no slot;
 7. every outcome but an answer raises LlmUnavailableError, except running short of time, which raises
    NoTimeForCallError: the provider did not fail, and that call is not charged.
@@ -17,8 +20,8 @@ PaidCalls.run takes a request that a client has built and returns what the provi
 A cancel (the request's time limit, a client that went away) follows the same rule, and so does an error nobody
 foresaw: while the call waits for a slot, sleeps between 429s, connects or writes its request, nothing can have been
 billed, so it holds nothing and writes no row. Once its request is written whole, the provider may bill it, so the
-reservation is charged and the row written, and the cancel or the error goes on after that. The ledger sink finishes
-its row under a cancel itself; no LLM call is shielded.
+reservation is charged and the row written, and the cancel or the error goes on after that. The budget's store and the
+ledger sink finish their writes under a cancel themselves; no LLM call is shielded.
 
 The time limit is the request's (ports.deadline), as the HTTP entry set it, or the enclosing cancel scope's, whichever
 ends first.
@@ -29,7 +32,7 @@ import logging
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from functools import partial
 from typing import Protocol, Self, assert_never
 
@@ -38,7 +41,7 @@ import anyio
 from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import LlmFailureReason, LlmUnavailableError, NoTimeForCallError, StoreError
-from dure_mem.infra.upstage.budget import BudgetGuard, Reservation
+from dure_mem.infra.upstage.budget import BudgetGuard, Reservation, utc_now
 from dure_mem.infra.upstage.pricing import PriceBand, cost_usd, estimated_usage, price_at
 from dure_mem.infra.upstage.slots import CallSlots
 from dure_mem.infra.upstage.transport import (
@@ -57,6 +60,7 @@ from dure_mem.infra.upstage.transport import (
     Unreadable,
     send,
 )
+from dure_mem.ports.budget import BudgetStore
 from dure_mem.ports.deadline import REQUEST_DEADLINE
 from dure_mem.ports.ledger import LedgerPurpose, LedgerRow, LedgerSink, TokenUsage
 
@@ -149,17 +153,13 @@ class Paid[A]:
     row: LedgerRow
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
 class PaidCalls:
     """Runs every paid call on one API key: the order of a call's steps, and the billing and cancellation rules.
 
     It holds the key and adds it to every request, so a client cannot send another key's calls through it. It owns
     no state of its own beyond that: the slots, the budget and the ledger each own theirs, and this decides when each
-    is asked. Build one per API key (from_settings) and pass it to every client on that key, so they count against
-    one cap and one per-key limit.
+    is asked. Build one per API key (from_settings) and pass it to every client on that key, so they share one per-key
+    limit. The cap is shared further, by every process whose budget is on the same store.
     """
 
     def __init__(  # noqa: PLR0913 - each is a collaborator a test can replace
@@ -170,7 +170,7 @@ class PaidCalls:
         slots: CallSlots,
         ledger: LedgerSink,
         transport: Transport,
-        clock: Callable[[], datetime] = _utc_now,
+        clock: Callable[[], datetime] = utc_now,
         sleep: Sleep = anyio.sleep,
     ) -> None:
         """api_key is one that config.UpstageEndpoint has checked, so it can go in a header."""
@@ -186,13 +186,19 @@ class PaidCalls:
 
     @classmethod
     def from_settings(
-        cls, settings: LlmSettings, *, ledger: LedgerSink, transport: Transport, clock: Callable[[], datetime] = _utc_now
+        cls,
+        settings: LlmSettings,
+        *,
+        budget_store: BudgetStore,
+        ledger: LedgerSink,
+        transport: Transport,
+        clock: Callable[[], datetime] = utc_now,
     ) -> Self:
         """The PaidCalls of settings' API key, with its cost cap and its concurrency limits: the one place that reads
-        them."""
+        them. budget_store keeps what counts against the cap."""
         return cls(
             api_key=settings.endpoint.api_key,
-            budget=BudgetGuard(settings.budget_usd),
+            budget=BudgetGuard(settings.budget_usd, api_key=settings.endpoint.api_key, store=budget_store),
             slots=CallSlots(per_org=settings.max_concurrent_per_org, per_key=settings.max_concurrent_per_key),
             ledger=ledger,
             transport=transport,
@@ -239,7 +245,8 @@ class PaidCalls:
         async with self._slots.hold(request.scope.org_id):
             _refuse_if_short(request)
             band = self._band_now(request.endpoint.prices)
-            with self._budget.reserve(cost_usd(band, request.estimate)) as reservation:
+            async with self._budget.reserve(cost_usd(band, request.estimate)) as reservation:
+                _refuse_if_short(request)
                 yield band, reservation
 
     async def _attempt[A: Answer](

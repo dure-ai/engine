@@ -29,6 +29,7 @@ REGISTRY: tuple[Entry, ...] = (
                 "infra/postgres/server_limits.py",
                 "infra/postgres/entry_audit.py",
                 "infra/postgres/usage_ledger.py",
+                "infra/postgres/llm_budget.py",
                 "adapters/cli.py",
                 "adapters/mcp/server.py",
                 "infra/upstage/embedder.py",
@@ -93,6 +94,18 @@ REGISTRY: tuple[Entry, ...] = (
         ),
         allowed_callers=frozenset(),
         tests=("tests/test_usage_ledger.py",),
+    ),
+    Entry(
+        path="infra/postgres/llm_budget.py",
+        allows=frozenset({"raw_sql"}),
+        reason=(
+            "The LLM cost cap's counts, shared by every process on one API key. A model adapter asks before a call and"
+            " settles after it, with no caller in hand, and the cap is over all orgs, so it cannot be a unit of work"
+            " bound to a caller. It reads and writes only llm_budget_spent and llm_budget_holds, which hold amounts and"
+            " the key's digest, and no org's data."
+        ),
+        allowed_callers=frozenset(),
+        tests=("tests/test_llm_budget.py",),
     ),
     Entry(
         path="infra/postgres/server_limits.py",

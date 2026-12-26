@@ -10,6 +10,7 @@ before a slot, what a cancel at each point of a call charges and writes, and tha
 | the body written whole, waiting for the response  | yes   | charged     | written    |
 """
 
+import hashlib
 import inspect
 import logging
 import re
@@ -19,6 +20,7 @@ from collections.abc import Callable, Coroutine, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import override
 
 import anyio
 import httpx2
@@ -27,7 +29,8 @@ from anyio import wait_all_tasks_blocked
 
 from dure_mem.config import EmbedSettings, LlmSettings, UpstageEndpoint
 from dure_mem.domain.models import ScopeRef
-from dure_mem.errors import DriverDiag, LlmUnavailableError, LockTimeoutError, NoTimeForCallError
+from dure_mem.errors import DriverDiag, LlmUnavailableError, LockTimeoutError, NoTimeForCallError, StoreUnavailableError
+from dure_mem.infra.upstage.budget import MemoryBudgetStore
 from dure_mem.infra.upstage.embedder import SolarEmbedder
 from dure_mem.infra.upstage.llm_client import SolarLlm
 from dure_mem.infra.upstage.paid_call import Endpoint, Paid, PaidCalls, PaidRequest, paid_request
@@ -40,6 +43,7 @@ from dure_mem.infra.upstage.transport import (
     Transport,
     Unreadable,
 )
+from dure_mem.ports.budget import BudgetHold, OverCap
 from dure_mem.ports.deadline import REQUEST_DEADLINE
 from dure_mem.ports.ledger import LedgerRow, TokenUsage
 from tests.solar_doubles import (
@@ -47,10 +51,14 @@ from tests.solar_doubles import (
     PROMPT_HMAC,
     SCOPE,
     BlockingLedger,
+    DigestKeeping,
+    FailingHold,
+    FailingSettle,
     Gate,
     Hang,
     Rig,
     Script,
+    StalledSettle,
     Unsent,
     cancel_when_blocked,
     rig,
@@ -156,6 +164,12 @@ async def test_a_clock_without_a_timezone_is_refused():
         rig(Script(), now=datetime(2026, 12, 20))  # naive on purpose
 
 
+async def test_paid_calls_has_no_default_budget_store():
+    """Pins that a wiring cannot leave it out and count in memory, where every process and restart has a cap of its
+    own."""
+    assert inspect.signature(PaidCalls.from_settings).parameters["budget_store"].default is inspect.Parameter.empty
+
+
 async def test_paid_calls_has_no_default_ledger():
     """Pins that the ledger has no default, so a wiring that leaves it out fails to type-check and to run instead of
     writing no rows."""
@@ -181,12 +195,14 @@ async def test_from_settings_takes_the_key_the_cap_and_the_limits_from_the_setti
 
     endpoint = UpstageEndpoint("settings-key")
     settings = LlmSettings(endpoint, budget_usd=0.0, max_concurrent_per_org=1, max_concurrent_per_key=1)
-    calls = PaidCalls.from_settings(settings, ledger=keep, transport=script, clock=lambda: NOW)
+    store = DigestKeeping()
+    calls = PaidCalls.from_settings(settings, budget_store=store, ledger=keep, transport=script, clock=lambda: NOW)
 
     with pytest.raises(LlmUnavailableError) as e:
         await calls.run(request(), read)
 
     assert e.value.reason == "budget_exceeded"  # the cap of 0.0 came from the settings
+    assert store.digests == [hashlib.sha256(b"settings-key").digest()]  # the budget counts for the settings' key
     calls.check_key("settings-key")
 
 
@@ -451,6 +467,63 @@ async def test_a_ledger_write_that_a_cancel_cuts_off_is_logged_and_the_cancel_go
     (message,) = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
     assert message.startswith("Test ledger write cancelled before it was confirmed, the row may be lost: LedgerRow(")
     assert PROMPT_HMAC(PAYLOAD.encode()).hex() not in message
+
+
+# The budget's store
+
+
+async def test_a_call_whose_budget_cannot_be_read_is_not_sent():
+    script = Script(ANSWER)
+    gone = StoreUnavailableError("no database connection became free in time", retryable=True)
+    r = rig(script, now=NOW, budget=FailingHold(gone))
+
+    with pytest.raises(LlmUnavailableError) as e:
+        await r.calls.run(request(), read)
+
+    assert e.value.reason == "llm_error"
+    assert script.sent == []
+    assert_nothing_spent(r)
+
+
+async def test_an_answer_whose_cost_cannot_be_counted_is_kept_with_its_row():
+    lost = StoreUnavailableError("the database connection was lost", retryable=False)
+    r = rig(Script(ANSWER), now=NOW, budget=FailingSettle(lost))
+
+    paid = await r.calls.run(request(), read)
+
+    assert paid.answer == Reply()
+    assert r.rows == [row_of(FIVE_EACH, FIVE_EACH_USD)]
+
+
+async def test_a_call_whose_settle_is_cut_off_by_a_cancel_still_writes_its_row():
+    """PgBudgetStore lets a pending cancel win once its bound runs out, as the ledger sink does."""
+    r = rig(Hang(written=True), now=NOW, budget=StalledSettle())
+
+    await cancel_when_blocked(lambda: r.calls.run(request(), read))
+
+    assert r.rows == [row_of(RESERVED, RESERVED_USD)]
+
+
+async def test_a_call_that_runs_short_while_its_budget_is_read_is_not_sent():
+    """A store that waits on a lock can use up the time the call needs."""
+
+    class Slow(MemoryBudgetStore):
+        @override
+        async def hold(self, key_digest: bytes, estimate_usd: float, cap_usd: float | None) -> BudgetHold | OverCap:
+            REQUEST_DEADLINE.set(anyio.current_time() + 2)  # as if the wait had taken the rest
+            return await super().hold(key_digest, estimate_usd, cap_usd)
+
+    script = Script(ANSWER)
+    r = rig(script, now=NOW, budget=Slow())
+    token = REQUEST_DEADLINE.set(anyio.current_time() + 60)
+    try:
+        with pytest.raises(NoTimeForCallError):
+            await r.calls.run(request(endpoint(min_seconds_left=5.0)), read)
+    finally:
+        REQUEST_DEADLINE.reset(token)
+
+    assert script.sent == []
+    assert_nothing_spent(r)
 
 
 # The time limit before a slot

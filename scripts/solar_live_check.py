@@ -22,6 +22,7 @@ from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import LlmUnavailableError
+from dure_mem.infra.upstage.budget import MemoryBudgetStore
 from dure_mem.infra.upstage.llm_client import PINNED_MODEL_ID, SolarLlm
 from dure_mem.infra.upstage.paid_call import PaidCalls
 from dure_mem.infra.upstage.pricing import PRICES
@@ -79,7 +80,8 @@ async def run(out_path: str, settings: LlmSettings, transport: HttpTransport) ->
     if settings.budget_usd is None:
         print("set DURE_LLM_BUDGET_USD for a live run", file=sys.stderr)
         return 2
-    calls = PaidCalls.from_settings(settings, ledger=keep, transport=recording)
+    # In memory: the script has no database, so the cap covers this run alone.
+    calls = PaidCalls.from_settings(settings, budget_store=MemoryBudgetStore(), ledger=keep, transport=recording)
     llm = SolarLlm(settings, calls=calls, prompt_hmac=hmac_sha256(run_key))
 
     # Open the report before any paid call, so a bad path fails for free.

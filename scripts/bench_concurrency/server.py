@@ -46,6 +46,7 @@ from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import DbConnectError, DbRoleError, LlmUnavailableError, NoTimeForCallError
 from dure_mem.infra.postgres.entry_audit import pg_entry_audit
+from dure_mem.infra.postgres.llm_budget import PgBudgetStore
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool, open_pool
 from dure_mem.infra.postgres.role_check import check_app_role
 from dure_mem.infra.postgres.token_store import pg_token_lookup
@@ -226,7 +227,9 @@ def build_app(pool: AsyncPool, pool_settings: PoolSettings, transport: HttpTrans
     settings = llm_settings(options)
     calls = PaidCalls(
         api_key=settings.endpoint.api_key,
-        budget=BudgetGuard(settings.budget_usd),
+        budget=BudgetGuard(
+            settings.budget_usd, api_key=settings.endpoint.api_key, store=PgBudgetStore(pool, pool_settings)
+        ),
         slots=CountedCallSlots(per_org=options.per_org, per_key=options.per_key, probes=probes),
         ledger=marking_ledger(pg_ledger_sink(pool, pool_settings), probes),
         transport=TimedTransport(transport, probes),

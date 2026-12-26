@@ -48,10 +48,11 @@ loopback address the MCP SDK accepts only loopback `Host` headers, to protect ag
   and a commit already under way finishes, so what it committed stays committed. `memory_record` ends its hold on a
   text it has stored, so the same text sent again picks it up at once. Two rows are written even after the cancel,
   because the attempt they record has already happened: the audit row of a refused call and the ledger row of a paid
-  model call. Each write is shielded, within a limit derived from the pool's settings: the checkout timeout, the
-  statement timeout of each statement it runs, and 5 seconds for its commit, so 40 seconds for an audit row and 70
-  seconds for a ledger row with the defaults. A slow but healthy write is kept; only one that stalls past all of
-  that is dropped, and the engine logs it.
+  model call. So is a paid call's cost in [the cost cap](#the-llm-cost-cap), just before its ledger row. Each write is
+  shielded, within a limit derived from the pool's settings: the checkout timeout, the statement timeout of each
+  statement it runs, and 5 seconds for its commit, so 40 seconds for an audit row or a cost and 70 seconds for a ledger
+  row with the defaults. A slow but healthy write is kept; only one that stalls past all of that is dropped, and the
+  engine logs it.
 - A model call is cancelled with its request. Once its request body has been sent whole, the provider may bill it,
   so it is charged its reservation, as an estimate, and its ledger row is written; a call cancelled before that,
   while it waits for a slot, connects or between 429 retries, is not charged.
@@ -65,9 +66,8 @@ loopback address the MCP SDK accepts only loopback `Host` headers, to protect ag
 - When its query embedding fails for another reason, `memory_recall` answers `EMBEDDING_UNAVAILABLE`, again before
   it has read anything. It is retryable after a rate limit or any other provider error, including a 4xx such as a
   revoked key, which a retry does not fix. It is not retryable when the embedding was refused by the cost cap or the
-  provider's answer was unusable. The cost cap counts what this process has spent since it started, so once spending
-  reaches it, every recall fails this way until the engine restarts; `memory_record` meanwhile answers
-  `queued_for_judging`.
+  provider's answer was unusable. Once a day's spending reaches [the cost cap](#the-llm-cost-cap), every recall fails
+  this way until the next UTC day; `memory_record` meanwhile answers `queued_for_judging`.
 - A slow token lookup is cancelled at the limit too. The 504 is sent once its database connection is rolled back,
   or closed, within 5 seconds, and given back to the pool.
 
@@ -105,9 +105,8 @@ its locks and a connection until then.
 
 It reads the bind address from no setting, so a deployment cannot open it to the network by mistake.
 
-It runs a single process on purpose, with no worker option. The LLM cost budget and the per-key concurrency limit
-are kept in process memory, so a second process would double both, and each process would open its own database
-pool. Restarting it is the host's job, for example with systemd. Exit status 2 means a setting or the database
+It runs a single process on purpose, with no worker option. The per-key concurrency limit is kept in process memory, so
+a second process would double it, and each process would open its own database pool. Restarting it is the host's job, for example with systemd. Exit status 2 means a setting or the database
 role is wrong, or the port is taken, which a restart cannot fix: the unit does not restart on it, and an operator has
 to look at the journal. Exit status 5 is a database that is not reachable yet, as after a reboot where Postgres starts later than
 the engine, or during a short outage: the unit restarts on it, every 5 seconds. A wrong password, database name or
@@ -145,6 +144,36 @@ unless-stopped` does the same job.
 
 `dure-serve` does not write an access log; the proxy keeps one. It does not trust `X-Forwarded-*` headers either:
 identity comes from the token, and the proxy does not send them.
+
+## The LLM cost cap
+
+`DURE_LLM_BUDGET_USD` caps what model calls, embeddings included, may cost in one **UTC day**. It stops a runaway
+caller; it is not billing. The cost is the engine's own estimate from its price table. Unset, there is no cap, and the
+engine logs a warning when it sets up its model client.
+
+- **What counts.** The cost of every call made that day, and an estimate for each call still in flight. A call whose
+  estimate would pass the cap is not sent. A call that costs more than its estimate can end above the cap; the next one
+  is refused. A call that ends after midnight counts on the day it was sent.
+- **It is kept in the database**, in `llm_budget_spent` and `llm_budget_holds`, so a restart does not reset it, and all
+  processes that use one API key on one database share one cap. Give them the same value: each compares the shared
+  count with its own. The key itself is not stored, only its SHA-256, so a new API key starts the day from zero.
+  `sql/004_llm_budget.sql` creates the tables: apply it before the new version of the engine starts, because without
+  them every model call is refused.
+- **When it is reached**, model calls start again at 00:00 UTC. To go on sooner, raise `DURE_LLM_BUDGET_USD` and restart
+  the engine.
+- **When the database cannot be reached, no model call is sent**, with or without a cap: a call that cannot be counted
+  could pass it, and without the database its answer could not be stored either. `memory_recall` then answers a
+  retryable `EMBEDDING_UNAVAILABLE`, `memory_record` queues its text for judging if the database is back by then, and the
+  engine logs `LLM call not sent: the budget could not be read`.
+- **When the database fails while a call is in flight**, the call's answer is kept and its cost may be missing from the
+  day's count. The engine logs the amount. That is at most the calls in flight at that moment.
+- **After a crash**, the estimates of the calls that were in flight keep counting for 15 minutes, then no longer.
+
+To see the last days' cost, as the migration role:
+
+```sql
+SELECT utc_day, spent_usd FROM llm_budget_spent ORDER BY utc_day DESC LIMIT 7;
+```
 
 ## The proxy
 
