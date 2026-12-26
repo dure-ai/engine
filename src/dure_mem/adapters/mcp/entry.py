@@ -80,6 +80,7 @@ TOOL_RULES: Mapping[str, EntryRule] = MappingProxyType(
         "memory_retract": EntryRule(frozenset({"memory:retract"})),
         "memory_delete": EntryRule(frozenset({"memory:delete"}), admin_only=True),
         "memory_policy": EntryRule(frozenset({"memory:policy"}), admin_only=True),
+        "memory_admin": EntryRule(frozenset({"memory:admin"}), admin_only=True),
     }
 )
 

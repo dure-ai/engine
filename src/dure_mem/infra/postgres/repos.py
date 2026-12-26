@@ -51,8 +51,11 @@ from dure_mem.infra.postgres.vector_ops import check_model, parse_vector, vector
 from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRefusal
 from dure_mem.ports.embedder import Vector
 from dure_mem.ports.llm import Inconsistency
+from dure_mem.ports.retry import TIMED_WAITS
 from dure_mem.ports.store import (
+    LEASE_LENGTH,
     DecisionMode,
+    DiscardReason,
     HeldRevision,
     HoldReason,
     Lease,
@@ -69,6 +72,7 @@ from dure_mem.ports.store import (
     RecalledRevision,
     ReviewQueue,
     Waiting,
+    WaitingRecord,
 )
 
 # Each method guards its whole body, not only rows and run (which guard themselves), so that a failure in its own
@@ -499,15 +503,22 @@ def _content_lock_key(scope: ScopeRef, content_hmac: bytes) -> str:
 
 # While a request works on a collected record, next_retry_at holds the end of its lease. A cancelled request ends its
 # lease itself (release), but one that crashed, or whose last write failed, leaves it running, and nothing ends a
-# request's work when its lease runs out. So a record whose lease has run out was left by a request
-# that either stopped or is still running slowly, and the next request for the same text takes it over. Every state
-# write compares the lease, so after a takeover the slow request writes nothing; the length only sets how long an
-# abandoned record waits for that next request.
-_LEASE_END = sql.SQL("now() + interval '10 minutes'")
+# request's work when its lease runs out. So a record whose lease has run out was left by a request that either
+# stopped or is still running slowly. The next request for the same text takes it over, or the judging retry job moves
+# it to wait, whichever comes first. Every state write compares the lease, so from then on the slow request writes
+# nothing; the length only sets how long an abandoned record waits for one of the two.
+LEASE_END = sql.SQL("now() + {}").format(LEASE_LENGTH)
+# A record with no lease, or one that has run out. Requests and the judging retry job both go by this one condition, so
+# they agree on which records are free.
+LEASE_RAN_OUT = sql.SQL("ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())")
 
-# A failure other than invalid_response is due for a retry a minute later. Nothing retries it yet: the judging retry
-# job comes with #19, and until then the record waits in judging_pending.
-_FIRST_RETRY = sql.SQL("now() + interval '1 minute'")
+# When a record whose model call failed is due again, by the timed retries made so far (retry_count): after the wait of
+# ports.retry.TIMED_WAITS in that place, and for an admin (NULL) once they are spent. The judging retry job counts a
+# retry when it claims the record, so a failed first attempt takes the first wait, and a failed last retry waits for an
+# admin.
+NEXT_RETRY = sql.SQL("CASE retry_count {} END").format(
+    sql.SQL(" ").join(sql.SQL("WHEN {} THEN now() + {}").format(made, wait) for made, wait in enumerate(TIMED_WAITS))
+)
 
 
 def _strings(value: object) -> tuple[str, ...]:
@@ -599,7 +610,7 @@ class PgRecords:
             _require_own_scope(self._admission, scope)
             query = sql.SQL(
                 "SELECT record_id, ingest_status, last_error_code,"
-                " (ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())) AS expired,"
+                " ({ran_out}) AS expired,"
                 " provenance -> 'no_change_reasons' AS no_change_reasons,"
                 " provenance @> {attached} AS dedup_attached,"
                 " EXISTS (SELECT 1 FROM change_sets"
@@ -607,6 +618,7 @@ class PgRecords:
                 " FROM raw_records WHERE {scope}"
                 " AND ingest_status IN ('collected', 'judging_pending', 'judged') ORDER BY record_id LIMIT 1{lock}"
             ).format(
+                ran_out=LEASE_RAN_OUT,
                 attached=_ATTACHED,
                 judged=_JUDGED,
                 scope=_SAME_CONTENT,
@@ -636,7 +648,7 @@ class PgRecords:
                     " author_principal_id, content_hmac, hmac_key_id, next_retry_at)"
                     " VALUES (%(org)s, %(scope_type)s, %(owner)s, 'mcp_record', %(external_doc_id)s,"
                     " %(author)s, %(content_hmac)s, %(key_id)s, {lease}) RETURNING {columns}"
-                ).format(lease=_LEASE_END, columns=_LEASE_COLUMNS),
+                ).format(lease=LEASE_END, columns=_LEASE_COLUMNS),
                 params,
                 Lease,
             )
@@ -654,9 +666,8 @@ class PgRecords:
             scope, params = own_scope_filter(self._admission)
             query = sql.SQL(
                 "UPDATE raw_records SET next_retry_at = {lease} WHERE record_id = %(record_id)s AND {scope}"
-                " AND ingest_status = 'collected' AND (next_retry_at IS NULL OR next_retry_at <= now())"
-                " RETURNING {columns}"
-            ).format(lease=_LEASE_END, scope=scope, columns=_LEASE_COLUMNS)
+                " AND {ran_out} RETURNING {columns}"
+            ).format(lease=LEASE_END, scope=scope, ran_out=LEASE_RAN_OUT, columns=_LEASE_COLUMNS)
             match await self._session.rows(query, {**params, "record_id": record_id}, Lease):
                 case [lease]:
                     return lease
@@ -664,14 +675,14 @@ class PgRecords:
                     raise StoreError("no collected record with an expired lease and this id is visible to the caller")
 
     async def renew(self, lease: Lease) -> Lease | None:
-        match await self._update_leased(lease, sql.SQL("next_retry_at = {}").format(_LEASE_END), {}):
+        match await self._update_leased(lease, sql.SQL("next_retry_at = {}").format(LEASE_END), {}):
             case [renewed]:
                 return renewed
             case _:
                 return None
 
     async def mark_judging_pending(self, lease: Lease, reason: LlmFailureReason) -> bool:
-        retry_at = sql.SQL("NULL") if reason == "invalid_response" else _FIRST_RETRY
+        retry_at = sql.SQL("NULL") if reason == "invalid_response" else NEXT_RETRY
         assignments = sql.SQL(
             "ingest_status = 'judging_pending', last_error_code = %(reason)s, next_retry_at = {}"
         ).format(retry_at)
@@ -1198,3 +1209,76 @@ class PgSuppressions:
             ).format(SAME_SCOPE)
             rows = await self._session.rows(query, {**scope_params(scope), "hmacs": wanted}, _QuoteHmac)
             return frozenset(row.quote_norm_hmac for row in rows)
+
+
+# The rows WaitingRecords reaches: memory_record records that wait for judging. A record a request or the retry job
+# holds is collected, so an admin's write never races a lease.
+_WAITING = sql.SQL("source_kind = 'mcp_record' AND ingest_status = 'judging_pending'")
+
+
+@dataclass(frozen=True)
+class _WaitingRow:
+    record_id: int
+    scope_type: ScopeType
+    owner_id: str
+    org_id: str
+    code: str | None
+    retry_count: int
+    due_at: datetime | None
+
+    def to_waiting_record(self) -> WaitingRecord:
+        scope = ScopeRef(self.org_id, self.scope_type, self.owner_id)
+        return WaitingRecord(self.record_id, scope, self.code, self.retry_count, self.due_at)
+
+
+@dataclass(frozen=True)
+class PgWaitingRecords:
+    """raw_records in judging_pending, for an admin under admin review: the whole org, never another one."""
+
+    _session: Session
+    _admission: Admission
+
+    def _visible(self) -> tuple[sql.SQL, dict[str, str]]:
+        if not self._admission.admin_review:
+            raise StoreAccessError("records that wait for judging are reviewed under admin review only")
+        return scope_filter(self._admission)
+
+    async def waiting(self, *, limit: int) -> list[WaitingRecord]:
+        with self._session.guarded():
+            scope, params = self._visible()
+            query = sql.SQL(
+                "SELECT record_id, scope_type, owner_id, org_id, last_error_code AS code, retry_count,"
+                " next_retry_at AS due_at FROM raw_records WHERE {scope} AND {waiting}"
+                " ORDER BY next_retry_at IS NOT NULL, next_retry_at, record_id LIMIT %(limit)s"
+            ).format(scope=scope, waiting=_WAITING)
+            rows = await self._session.rows(query, {**params, "limit": limit}, _WaitingRow)
+            return [row.to_waiting_record() for row in rows]
+
+    async def retry_now(self, record_id: int) -> ScopeRef | None:
+        return await self._update(
+            record_id,
+            sql.SQL("next_retry_at = now(), retry_count = 0, provenance = provenance - 'admin_notified_at'"),
+            {},
+        )
+
+    async def discard(self, record_id: int, reason: DiscardReason) -> ScopeRef | None:
+        assignments = sql.SQL(
+            "ingest_status = 'discarded', next_retry_at = NULL, provenance = provenance || jsonb_build_object("
+            "'discard_reason', %(reason)s::text, 'discarded_by', %(admin)s::text, 'discarded_at', now())"
+        )
+        return await self._update(
+            record_id, assignments, {"reason": reason, "admin": self._admission.caller.principal_id}
+        )
+
+    async def _update(self, record_id: int, assignments: Query, extra: dict[str, object]) -> ScopeRef | None:
+        with self._session.guarded():
+            scope, params = self._visible()
+            query = sql.SQL(
+                "UPDATE raw_records SET {assignments} WHERE record_id = %(record_id)s AND {scope} AND {waiting}"
+                " RETURNING org_id, scope_type, owner_id"
+            ).format(assignments=assignments, scope=scope, waiting=_WAITING)
+            match await self._session.rows(query, {**params, **extra, "record_id": record_id}, _RecordScope):
+                case [record]:
+                    return record.to_scope()
+                case _:
+                    return None

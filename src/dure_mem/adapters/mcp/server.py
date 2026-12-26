@@ -13,7 +13,7 @@ import argparse
 import asyncio
 import logging
 import sys
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
 from contextlib import asynccontextmanager
 
 import anyio
@@ -28,14 +28,18 @@ from dure_mem.adapters.mcp.call_writes import note_write_committed
 from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.request_cap import RequestCapMiddleware
 from dure_mem.adapters.mcp.time_limit import RequestTimeLimitMiddleware
+from dure_mem.app.ingest_service import IngestService, LeaseHold, Propose, RecordOutcome
+from dure_mem.app.judging_retry import JudgingRetry, Rerun, RetrySettings, log_admin_notice
 from dure_mem.config import APP_URL_ENV, DbSettings, PoolSettings, ServerSettings
 from dure_mem.errors import DbConnectError, DbRoleError
 from dure_mem.infra.postgres.entry_audit import pg_entry_audit
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool, open_pool
+from dure_mem.infra.postgres.retry_queue import PgRetryQueue
 from dure_mem.infra.postgres.role_check import check_app_role
 from dure_mem.infra.postgres.token_store import pg_token_lookup
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.audit import AuditPort
+from dure_mem.ports.retry import DueRecord
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +47,16 @@ PUBLIC_PATHS = frozenset({"/healthz"})
 MCP_PATH = "/mcp"
 
 
-def create_app(verifier: TokenVerifier, mcp: DureMCPServer, settings: ServerSettings | None = None) -> FastAPI:
-    """mcp is a DureMCPServer, not any MCPServer: the scope, role and argument checks live in its call_tool."""
+# Work the server runs beside its routes, from startup until it stops, such as the judging retry job. It runs until it
+# is cancelled at shutdown, and must not raise: a job that raised would stop the server.
+type Job = Callable[[], Coroutine[object, object, None]]
+
+
+def create_app(
+    verifier: TokenVerifier, mcp: DureMCPServer, settings: ServerSettings | None = None, jobs: Sequence[Job] = ()
+) -> FastAPI:
+    """mcp is a DureMCPServer, not any MCPServer: the scope, role and argument checks live in its call_tool. jobs start
+    once the server has started and are cancelled when it stops, before the MCP session manager stops."""
     if settings is None:
         settings = ServerSettings()
     mcp_app = mcp.streamable_http_app(
@@ -58,8 +70,11 @@ def create_app(verifier: TokenVerifier, mcp: DureMCPServer, settings: ServerSett
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
-        async with mcp.session_manager.run():
+        async with mcp.session_manager.run(), anyio.create_task_group() as background:
+            for job in jobs:
+                background.start_soon(job)
             yield
+            background.cancel_scope.cancel()
 
     # No docs or schema pages: the service is called through MCP, and these pages would only list the routes.
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -155,10 +170,9 @@ async def _serve(url: str, pool_settings: PoolSettings, settings: ServerSettings
     except DbConnectError as e:
         return _stop(db_connect_status(e), str(e))
     try:
-        # One process. The LLM adapter keeps the cost budget and the per-key concurrency slots in process memory,
-        # so a second worker would double the budget cap and the per-key call limit, and each process would open
-        # its own pool. Server.serve runs this one process on this loop, which the pool above is bound to, and starts
-        # no workers. Restarts are the host's job (systemd, a container restart policy).
+        # One process. The LLM adapter keeps the per-key concurrency slots in process memory, so a second worker would
+        # double the per-key call limit, and each process would open its own pool. Server.serve runs this one process on
+        # this loop, which the pool above is bound to, and starts no workers. Restarts are the host's job (systemd, a container restart policy).
         # The proxy keeps the access log; uvicorn's would show query strings. No proxy headers are trusted:
         # identity comes from the token, and the proxy sends none.
         config = uvicorn.Config(
@@ -204,16 +218,46 @@ async def _close_out_of_reach_of_ctrl_c(pool: AsyncPool) -> None:
 # Registers tools on the server, built on the app's store and entry audit.
 type RegisterTools = Callable[[DureMCPServer, PgStore, AuditPort], None]
 
+# The jobs the server runs beside its routes, built on the app's pool and store.
+type BuildJobs = Callable[[AsyncPool, PgStore], Sequence[Job]]
+
 
 def _no_tools(mcp: DureMCPServer, store: PgStore, audit: AuditPort) -> None:
     """dure-serve registers no tool until the tools' own work wires them here."""
 
 
+def _no_jobs(pool: AsyncPool, store: PgStore) -> Sequence[Job]:
+    """dure-serve runs no job until memory_record and its judging are wired here: the judging retry job runs records
+    through the same steps (judging_retry_job)."""
+    return ()
+
+
+def rerun_with(ingest: IngestService, propose: Propose) -> Rerun:
+    """A retry's run of one record: ingest's own steps, with propose as the last."""
+
+    async def rerun(record: DueRecord, hold: LeaseHold) -> RecordOutcome:
+        return await ingest.resume(record.caller, record.lease, record.scope, record.text, propose=propose, hold=hold)
+
+    return rerun
+
+
+def judging_retry_job(
+    pool: AsyncPool, ingest: IngestService, propose: Propose, settings: RetrySettings | None = None
+) -> Job:
+    """The judging retry job on pool, running each record that waits through ingest's steps and propose as memory_record
+    does, and reporting a record that waits for an admin to the dure_mem.admin log."""
+    return JudgingRetry(PgRetryQueue(pool), rerun_with(ingest, propose), log_admin_notice, settings).run
+
+
 def build_app(
-    pool: AsyncPool, pool_settings: PoolSettings, settings: ServerSettings, register_tools: RegisterTools = _no_tools
+    pool: AsyncPool,
+    pool_settings: PoolSettings,
+    settings: ServerSettings,
+    register_tools: RegisterTools = _no_tools,
+    build_jobs: BuildJobs = _no_jobs,
 ) -> FastAPI:
     """The app on the Postgres store, the token lookup and the entry audit, all on pool, with the tools register_tools
-    adds."""
+    adds and the jobs build_jobs builds."""
     # The store reports each committed write to the entry, which then does not invite the caller to resend.
     store = PgStore(
         pool, transaction_timeout_s=pool_settings.transaction_timeout_s, write_committed=note_write_committed
@@ -221,4 +265,4 @@ def build_app(
     audit = pg_entry_audit(store, pool_settings)
     mcp = DureMCPServer(audit)
     register_tools(mcp, store, audit)
-    return create_app(TokenVerifier(pg_token_lookup(pool)), mcp, settings)
+    return create_app(TokenVerifier(pg_token_lookup(pool)), mcp, settings, build_jobs(pool, store))

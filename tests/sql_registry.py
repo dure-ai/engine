@@ -29,6 +29,7 @@ REGISTRY: tuple[Entry, ...] = (
                 "infra/postgres/server_limits.py",
                 "infra/postgres/entry_audit.py",
                 "infra/postgres/usage_ledger.py",
+                "infra/postgres/llm_budget.py",
                 "adapters/cli.py",
                 "adapters/mcp/server.py",
                 "infra/upstage/embedder.py",
@@ -95,6 +96,18 @@ REGISTRY: tuple[Entry, ...] = (
         tests=("tests/test_usage_ledger.py",),
     ),
     Entry(
+        path="infra/postgres/llm_budget.py",
+        allows=frozenset({"raw_sql"}),
+        reason=(
+            "The LLM cost cap's counts, shared by every process on one API key. A model adapter asks before a call and"
+            " settles after it, with no caller in hand, and the cap is over all orgs, so it cannot be a unit of work"
+            " bound to a caller. It reads and writes only llm_budget_spent and llm_budget_holds, which hold amounts and"
+            " the key's digest, and no org's data."
+        ),
+        allowed_callers=frozenset(),
+        tests=("tests/test_llm_budget.py",),
+    ),
+    Entry(
         path="infra/postgres/server_limits.py",
         allows=frozenset({"raw_sql"}),
         reason=(
@@ -141,8 +154,15 @@ REGISTRY: tuple[Entry, ...] = (
             " a revision that already says the same. Its org is the caller's; the store checks it against the caller"
             " again, and attaches only through the record's lease and within the record's own scope."
         ),
-        allowed_callers=frozenset({"adapters/mcp/record_tool.py", "app/proposal_service.py"}),
-        tests=("tests/test_judging.py", "tests/test_dedup_attach.py"),
+        allowed_callers=frozenset(
+            {
+                "adapters/mcp/record_tool.py",
+                "adapters/mcp/server.py",
+                "app/judging_retry.py",
+                "app/proposal_service.py",
+            }
+        ),
+        tests=("tests/test_judging.py", "tests/test_dedup_attach.py", "tests/test_judging_retry.py"),
     ),
     Entry(
         path="infra/postgres/embedding_check.py",
@@ -154,5 +174,29 @@ REGISTRY: tuple[Entry, ...] = (
         ),
         allowed_callers=frozenset(),
         tests=("tests/test_embed_index.py",),
+    ),
+    Entry(
+        path="infra/postgres/retry_queue.py",
+        allows=frozenset({"raw_sql", "construct:CallerPrincipal"}),
+        reason=(
+            "The judging retry job's queue. The job acts for no request, so there is no caller whose scopes could"
+            " filter its rows: each method takes the job's judging_retry capability and touches only that org's"
+            " memory_record rows (raw_records, record_blobs, and principals to rebuild the author). It builds the"
+            " record's author as a CallerPrincipal from the principals registry, with only the write scope the"
+            " record's scope needs and only while the author still writes to that scope, so the record's own work"
+            " runs through the store as the author's request would."
+        ),
+        allowed_callers=frozenset({"adapters/mcp/server.py"}),
+        tests=("tests/test_judging_retry.py",),
+    ),
+    Entry(
+        path="app/judging_retry.py",
+        allows=frozenset({"construct:InternalCapability"}),
+        reason=(
+            "The judging retry job builds its judging_retry capability for the org it visits, from the org ids the"
+            " queue lists. No request reaches it: the server starts it beside its routes."
+        ),
+        allowed_callers=frozenset({"adapters/mcp/server.py"}),
+        tests=("tests/test_judging_retry.py",),
     ),
 )

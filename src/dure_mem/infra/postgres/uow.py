@@ -26,6 +26,7 @@ from dure_mem.infra.postgres.repos import (
     PgRevisionIndex,
     PgRevisionSources,
     PgSuppressions,
+    PgWaitingRecords,
 )
 from dure_mem.infra.postgres.search_repo import PgRevisionSearch
 from dure_mem.infra.postgres.session import Session, TxMode, begin, pooled
@@ -58,6 +59,7 @@ class PgUnitOfWork:
         self._audit: PgAuditLog = PgAuditLog(session, admission)
         self._records: PgRecords = PgRecords(session, admission)
         self._suppressions: PgSuppressions = PgSuppressions(session, admission)
+        self._waiting_records: PgWaitingRecords = PgWaitingRecords(session, admission)
         self._embed_cache: PgEmbedCache = PgEmbedCache(session, admission)
         self._revision_index: PgRevisionIndex = PgRevisionIndex(session, admission)
         self._revision_search: PgRevisionSearch = PgRevisionSearch(session, admission)
@@ -88,6 +90,10 @@ class PgUnitOfWork:
     @property
     def suppressions(self) -> PgSuppressions:
         return self._suppressions
+
+    @property
+    def waiting_records(self) -> PgWaitingRecords:
+        return self._waiting_records
 
     @property
     def embed_cache(self) -> PgEmbedCache:

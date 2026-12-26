@@ -1,10 +1,10 @@
 """The served engine hands nothing to a worker thread or an executor: on the event loop, one blocking step would stall
 every request, not only its own.
 
-The end-to-end tests run server.build_app on Postgres with memory_record and memory_recall on the real Solar clients
-and the real ledger sink, under uvicorn on a real socket (tests/served_engine.py). The model is a local stub reached by IP address, so no
-host name is resolved: the one hand-off left in the path, getaddrinfo for the provider's host name, is the HTTP
-library's and does not occur. The stub and the client run on the same loop, so a hand-off of theirs would count too.
+The end-to-end tests run server.build_app on Postgres with memory_record and memory_recall on the real Solar clients,
+the real budget store and the real ledger sink, under uvicorn on a real socket (tests/served_engine.py). The model is a
+local stub reached by IP address, so no host name is resolved: the one hand-off left in the path, getaddrinfo for the
+provider's host name, is the HTTP library's and does not occur. The stub and the client run on the same loop, so a hand-off of theirs would count too.
 """
 
 import asyncio
@@ -58,6 +58,16 @@ def ledger_rows(db: DbUnderTest) -> int:
     return count
 
 
+def budget_counts(db: DbUnderTest) -> tuple[int, int]:
+    """How many keys and days have a cost counted against the cap, and how many calls still hold an estimate."""
+    [(costs, holds)] = db.query(
+        "SELECT (SELECT count(*) FROM llm_budget_spent WHERE spent_usd > 0), (SELECT count(*) FROM llm_budget_holds)"
+    )
+    assert isinstance(costs, int)
+    assert isinstance(holds, int)
+    return costs, holds
+
+
 def audit_rows(db: DbUnderTest) -> list[tuple[str, str]]:
     return [(str(tool), str(result)) for tool, result in db.query("SELECT tool, result FROM decision_audit_log")]
 
@@ -65,8 +75,8 @@ def audit_rows(db: DbUnderTest) -> list[tuple[str, str]]:
 async def test_a_paid_tool_call_end_to_end_hands_nothing_to_a_thread(
     fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The token lookup, the record's claim, the model call over a socket, its ledger row and the record's gate
-    writes, all on the event loop."""
+    """The token lookup, the record's claim, the budget's hold, the model call over a socket, the budget's settle, its
+    ledger row and the record's gate writes, all on the event loop."""
     writer, _ = issued_tokens(fresh_db, monkeypatch, capsys)
     stub = SolarStub()
     async with served_engine(fresh_db, ServerSettings(), stub) as client:
@@ -79,6 +89,7 @@ async def test_a_paid_tool_call_end_to_end_hands_nothing_to_a_thread(
         "needs_decision",
     )
     assert (len(stub.sent), ledger_rows(fresh_db)) == (1, 1)
+    assert budget_counts(fresh_db) == (1, 0)
     assert handoffs == Handoffs()
 
 
@@ -129,8 +140,8 @@ async def test_a_call_over_the_request_cap_end_to_end_hands_nothing_to_a_thread_
 async def test_a_recall_end_to_end_hands_nothing_to_a_thread(
     fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The token lookup, the query embedding over a socket, its ledger row and the read at one release, all on the
-    event loop."""
+    """The token lookup, the budget's hold and settle around the query embedding over a socket, its ledger row and the
+    read at one release, all on the event loop."""
     _, reader = issued_tokens(fresh_db, monkeypatch, capsys)
     team = ScopeRef("acme", "team", "core")
     async with open_seed(fresh_db) as seed:
@@ -145,4 +156,5 @@ async def test_a_recall_end_to_end_hands_nothing_to_a_thread(
     assert (response.status_code, result["isError"]) == (200, False)
     assert [item["revision_id"] for item in result["structuredContent"]["items"]] == [revision]
     assert ledger_rows(fresh_db) == 1
+    assert budget_counts(fresh_db) == (1, 0)
     assert handoffs == Handoffs()
