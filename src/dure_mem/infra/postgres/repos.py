@@ -21,7 +21,7 @@ from typing import TypeIs, get_args
 from psycopg import sql
 
 from dure_mem.domain.access import Admission
-from dure_mem.domain.models import Condition, HmacKey, KnowledgeRevision, ScopeRef, ScopeType
+from dure_mem.domain.models import HmacKey, KnowledgeRevision, ScopeRef, ScopeType
 from dure_mem.domain.proposals import (
     CONFIDENCE_FORMULA_VERSION,
     REVIEW_ORDER,
@@ -47,6 +47,7 @@ from dure_mem.infra.postgres.scope_sql import (
     scope_params,
 )
 from dure_mem.infra.postgres.session import Query, Session
+from dure_mem.infra.postgres.stored_conditions import stored_conditions
 from dure_mem.infra.postgres.vector_ops import check_model, parse_vector, vector_literal
 from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRefusal
 from dure_mem.ports.embedder import Vector
@@ -153,24 +154,14 @@ class _RecalledRow:
             scope=ScopeRef(self.org_id, self.scope_type, self.owner_id),
             claim_text=self.claim_text,
             quote_text=self.quote_text,
-            conditions=self._conditions(),
+            conditions=stored_conditions(
+                self.conditions,
+                f"the conditions of revision {self.revision_id} are not a list of key, value and quote_text",
+            ),
             source_record_ids=tuple(self.source_record_ids),
             external_source_ids=tuple(self.external_source_ids),
             decision_mode=self.decision_mode,
         )
-
-    def _conditions(self) -> tuple[Condition, ...]:
-        if not isinstance(self.conditions, list):
-            raise StoreError(f"the conditions of revision {self.revision_id} are not a list")
-        items: list[object] = self.conditions  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
-        return tuple(_condition(self.revision_id, item) for item in items)
-
-
-def _condition(revision_id: int, item: object) -> Condition:
-    try:
-        return Condition.from_json(item)
-    except ValueError as e:
-        raise StoreError(f"revision {revision_id}: {e}") from e
 
 
 # The final read of a recall: the revision columns every read returns, the ones only recall answers with, and the
@@ -798,20 +789,6 @@ def _items_json(items: Sequence[ProposalItem]) -> str:
     )
 
 
-def _item_conditions(stored: object) -> tuple[Condition, ...]:
-    """The conditions of a candidate in a change set as values. They are a JSON array of objects with a key, a value
-    and a quote_text; anything else is damaged data, and a reviewer shown part of them would read something the row
-    does not say."""
-    damaged = StoreError("a change set's stored conditions are not a list of key, value and quote_text")
-    if not isinstance(stored, list):
-        raise damaged
-    conditions: list[object] = stored  # pyright: ignore[reportUnknownVariableType]
-    try:
-        return tuple(Condition.from_json(item) for item in conditions)
-    except ValueError:
-        raise damaged from None
-
-
 def _items(stored: object) -> tuple[ProposalItem, ...]:
     """The items column of a change set as values. Anything but the candidates a proposal was stored with is damaged
     data: a reviewer shown part of a proposal would decide on something other than what a decision applies."""
@@ -845,7 +822,9 @@ def _items(stored: object) -> tuple[ProposalItem, ...]:
                         claim_id=claim_id,
                         claim_text=claim_text,
                         quote_text=quote_text,
-                        conditions=_item_conditions(conditions),
+                        conditions=stored_conditions(
+                            conditions, "a change set's stored conditions are not a list of key, value and quote_text"
+                        ),
                         verdict=verdict,
                         confidence=float(confidence),
                         inconsistency=inconsistency,

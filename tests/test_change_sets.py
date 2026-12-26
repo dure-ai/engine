@@ -18,16 +18,18 @@ from dure_mem.errors import StoreAccessError, StoreError
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.llm import Inconsistency
 from dure_mem.ports.store import Lease, LiveRecord, NewClaim, NewProposal, Proposal, ProposalItem, Waiting
-from tests.proposal_db import DIFF_HMAC, KEY, TEAM_A, TEAM_B, TEXT, base, change_sets, leased, seed_change_set
+from tests.proposal_db import DIFF_HMAC, base, change_sets, seed_change_set
+from tests.record_db import FREEZE, FREEZE_CLAIM, HOTFIX, LUNCH, LUNCH_CLAIM, TEAM_A, TEAM_B, TEXT, leased, raw_records
+from tests.record_world import KEY
 from tests.store_db import Seeded, add_release, add_revision, caller, current_release, with_role
 
 pytestmark = pytest.mark.anyio
 
 QUOTE_HMAC = bytes(range(32))
-EXCEPT = Condition("except", "hotfix", "Hotfixes are the exception.")
-FREEZE = NewClaim(
-    claim_text="Deploys freeze on Fridays",
-    quote_text="Deploys freeze on Fridays.",
+EXCEPT = Condition("except", "hotfix", HOTFIX)
+NEW_FREEZE = NewClaim(
+    claim_text=FREEZE_CLAIM,
+    quote_text=FREEZE,
     quote_norm_hmac=QUOTE_HMAC,
     hmac_key_id="test-key-1",
     quote_start=0,
@@ -35,9 +37,9 @@ FREEZE = NewClaim(
     conditions=(EXCEPT,),
     extractor_version="fake@x1",
 )
-LUNCH = NewClaim(
-    claim_text="Lunch is at noon",
-    quote_text="Lunch is at noon.",
+NEW_LUNCH = NewClaim(
+    claim_text=LUNCH_CLAIM,
+    quote_text=LUNCH,
     quote_norm_hmac=bytes(32),
     hmac_key_id="test-key-1",
     quote_start=27,
@@ -99,7 +101,7 @@ async def add(store: PgStore, lease: Lease, new: NewProposal, by: CallerPrincipa
 async def proposed(store: PgStore, seeded: Seeded) -> tuple[Lease, Proposal]:
     """A leased record with one stored claim and the pending change set made of it."""
     lease = await leased(store)
-    ids = await add_claims(store, lease, [LUNCH])
+    ids = await add_claims(store, lease, [NEW_LUNCH])
     assert ids is not None
     stored = await add(store, lease, proposal(seeded, [item(ids[0])]))
     assert stored is not None
@@ -117,7 +119,7 @@ async def end_judging(store: PgStore, lease: Lease) -> None:
 async def test_a_claim_is_stored_as_a_candidate_of_the_record_in_its_scope(store: PgStore, seeded: Seeded) -> None:
     lease = await leased(store)
 
-    ids = await add_claims(store, lease, [FREEZE])
+    ids = await add_claims(store, lease, [NEW_FREEZE])
 
     assert ids is not None
     assert seeded.db.query(
@@ -146,7 +148,7 @@ async def test_a_claim_is_stored_as_a_candidate_of_the_record_in_its_scope(store
 async def test_claim_ids_come_back_in_the_order_the_claims_were_given(store: PgStore, seeded: Seeded) -> None:
     lease = await leased(store)
 
-    ids = await add_claims(store, lease, [LUNCH, FREEZE])
+    ids = await add_claims(store, lease, [NEW_LUNCH, NEW_FREEZE])
 
     stored = seeded.db.query("SELECT claim_id, claim_text FROM candidate_claims ORDER BY claim_id")
     assert ids is not None
@@ -157,7 +159,7 @@ async def test_claims_of_a_lease_that_is_no_longer_held_are_not_stored(store: Pg
     lease = await leased(store)
     await end_judging(store, lease)
 
-    ids = await add_claims(store, lease, [FREEZE])
+    ids = await add_claims(store, lease, [NEW_FREEZE])
 
     assert (ids, seeded.db.query("SELECT count(*) FROM candidate_claims")) == (None, [(0,)])
 
@@ -165,7 +167,7 @@ async def test_claims_of_a_lease_that_is_no_longer_held_are_not_stored(store: Pg
 async def test_a_caller_of_another_team_stores_no_claims_for_the_record(store: PgStore, seeded: Seeded) -> None:
     lease = await leased(store)
 
-    ids = await add_claims(store, lease, [FREEZE], by=caller(principal="carol"))
+    ids = await add_claims(store, lease, [NEW_FREEZE], by=caller(principal="carol"))
 
     assert (ids, seeded.db.query("SELECT count(*) FROM candidate_claims")) == (None, [(0,)])
 
@@ -191,7 +193,7 @@ async def test_the_record_stays_locked_while_its_claims_wait_for_the_proposal(st
     assert not is_locked(seeded, lease.record_id)
 
     async with store.write_tx(caller()) as uow:
-        _ = await uow.proposals.add_claims(lease, [FREEZE])
+        _ = await uow.proposals.add_claims(lease, [NEW_FREEZE])
 
         assert is_locked(seeded, lease.record_id)
 
@@ -349,6 +351,12 @@ async def test_the_confidence_of_a_proposal_is_never_kept_above_that_of_its_leas
     assert change_sets(seeded, "verbalized_confidence, effective_confidence") == [(Decimal("0.899"), Decimal("0.899"))]
 
 
+async def test_a_stored_item_keeps_the_confidence_its_change_set_keeps(store: PgStore, seeded: Seeded) -> None:
+    _ = await add(store, await leased(store), proposal(seeded, [item(1, confidence=0.8996)]))
+
+    assert change_sets(seeded, "items -> 0 -> 'confidence', effective_confidence") == [(0.899, Decimal("0.899"))]
+
+
 async def test_a_proposal_lists_each_revision_it_read_and_each_it_names_once(store: PgStore, seeded: Seeded) -> None:
     with psycopg.connect(seeded.db.migrator_url) as conn:
         other = add_revision(conn, TEAM_A, from_release=current_release(conn, "acme-org"))
@@ -467,7 +475,7 @@ async def test_a_caller_outside_the_scope_finds_no_change_set_of_the_record(
     store: PgStore, seeded: Seeded, admin_review: bool
 ) -> None:
     lease = await leased(store, by=caller(principal="carol"), scope=TEAM_B)
-    ids = await add_claims(store, lease, [LUNCH], by=caller(principal="carol"))
+    ids = await add_claims(store, lease, [NEW_LUNCH], by=caller(principal="carol"))
     assert ids is not None
     assert await add(store, lease, proposal(seeded, [item(ids[0])]), by=caller(principal="carol")) is not None
 
@@ -669,16 +677,12 @@ async def test_admin_review_does_not_open_the_quotes_of_another_teams_targets(st
 # The reasons a change set waits for, and what the record remembers
 
 
-def record_states(seeded: Seeded) -> list[tuple[object, ...]]:
-    return seeded.db.query("SELECT ingest_status, next_retry_at IS NULL FROM raw_records")
-
-
 async def test_storing_a_proposal_ends_the_records_judging(store: PgStore, seeded: Seeded) -> None:
     lease = await leased(store)
 
     _ = await add(store, lease, proposal(seeded, [item(1)]))
 
-    assert record_states(seeded) == [("judged", True)]
+    assert raw_records(seeded, "ingest_status, next_retry_at IS NULL") == [("judged", True)]
 
 
 async def test_a_change_set_keeps_every_reason_it_waits_for_under_the_first(store: PgStore, seeded: Seeded) -> None:
@@ -808,10 +812,14 @@ async def test_a_proposal_that_is_not_stored_leaves_its_record_to_be_judged(stor
 
     _ = await add(store, lease, proposal(seeded, [item(1)]))
 
-    assert record_states(seeded) == [("collected", False)]
+    assert raw_records(seeded, "ingest_status, next_retry_at IS NULL") == [("collected", False)]
 
 
 # What a proposal to store must be
+
+
+def test_an_item_keeps_its_confidence_to_three_decimals_and_never_above_the_one_stated() -> None:
+    assert item(1, confidence=0.8996).confidence == 0.899
 
 
 def test_a_proposal_of_no_candidate_is_refused(seeded: Seeded) -> None:

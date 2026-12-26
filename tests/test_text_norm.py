@@ -11,9 +11,9 @@ from collections.abc import Callable
 import pytest
 
 from dure_mem.domain.gates import quote_span
+from dure_mem.domain.models import Condition
 from dure_mem.domain.text_norm import (
     BlankQuoteError,
-    DiffCondition,
     DiffItem,
     DiffSubject,
     JsonValue,
@@ -637,12 +637,12 @@ def test_diff_hmac_refuses_names_that_become_equal_in_nfc() -> None:
         _ = diff_hmac(b"k", {HANGUL_DECOMPOSED: 1, HANGUL_COMPOSED: 2})
 
 
-HOTFIX = DiffCondition("예외", "핫픽스", "장애 대응 핫픽스는 예외로 한다")
+HOTFIX = Condition("예외", "핫픽스", "장애 대응 핫픽스는 예외로 한다")
 FRIDAY = DiffItem(40, "update", "금요일에는 배포하지 않는다", "금요일에는 배포하지 않는다", (HOTFIX,), 7, "목요일에는 배포하지 않는다")
 SUBJECT = DiffSubject(12, 3, "team", "team-a", None, (FRIDAY,))
 
 
-def _new_item(claim_id: int, conditions: tuple[DiffCondition, ...] = ()) -> DiffItem:
+def _new_item(claim_id: int, conditions: tuple[Condition, ...] = ()) -> DiffItem:
     return DiffItem(claim_id, "new", "claim", "quote", conditions, None, None)
 
 
@@ -695,15 +695,15 @@ def test_diff_payload_refuses_two_items_with_one_claim_id() -> None:
 
 
 def test_diff_payload_orders_conditions_by_key() -> None:
-    conditions = (DiffCondition("team", "b", "q2"), DiffCondition("role", "a", "q1"))
+    conditions = (Condition("team", "b", "q2"), Condition("role", "a", "q1"))
     assert _condition_keys(diff_payload(_subject(_new_item(1, conditions)))) == ["role", "team"]
 
 
 def test_diff_payload_orders_conditions_with_one_key_by_value_then_quote() -> None:
     conditions = (
-        DiffCondition("team", "b", "q1"),
-        DiffCondition("team", "a", "q2"),
-        DiffCondition("team", "a", "q1"),
+        Condition("team", "b", "q1"),
+        Condition("team", "a", "q2"),
+        Condition("team", "a", "q1"),
     )
     payload = diff_payload(_subject(_new_item(1, conditions)))
     assert payload == diff_payload(_subject(_new_item(1, tuple(reversed(conditions)))))
@@ -721,13 +721,13 @@ def test_diff_payload_orders_conditions_with_one_key_by_value_then_quote() -> No
 def test_diff_payload_orders_condition_keys_as_canonical_json_orders_names() -> None:
     # U+1F600 is the code units D83D DE00, which come before U+FF5E although the code point comes after it.
     above_bmp, in_bmp = chr(0x1F600), chr(0xFF5E)
-    conditions = (DiffCondition(in_bmp, "v", "q"), DiffCondition(above_bmp, "v", "q"))
+    conditions = (Condition(in_bmp, "v", "q"), Condition(above_bmp, "v", "q"))
     assert _condition_keys(diff_payload(_subject(_new_item(1, conditions)))) == [above_bmp, in_bmp]
 
 
 def test_diff_payload_orders_condition_keys_in_nfc() -> None:
     # Decomposed, the key starts with U+1112 and would come before "가" (U+AC00); composed, it is U+D55C and comes after.
-    conditions = (DiffCondition(HANGUL_DECOMPOSED, "v", "q"), DiffCondition("가", "v", "q"))
+    conditions = (Condition(HANGUL_DECOMPOSED, "v", "q"), Condition("가", "v", "q"))
     assert _condition_keys(diff_payload(_subject(_new_item(1, conditions)))) == ["가", HANGUL_COMPOSED]
 
 

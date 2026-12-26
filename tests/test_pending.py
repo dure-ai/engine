@@ -17,16 +17,15 @@ from dure_mem.errors import DureError, StoreError
 from dure_mem.infra.postgres.uow import PgStore, PgUnitOfWork
 from dure_mem.ports.store import HeldRevision, Proposal, ReviewQueue, StorePort, UnitOfWork, Waiting
 from tests.auth_world import MemoryAudit
-from tests.proposal_db import TEAM_A, TEAM_B, everywhere, hold, requote, waiting
+from tests.proposal_db import everywhere, requote, waiting
+from tests.record_db import GLOBEX_TEAM_A, ORG, TEAM_A, TEAM_B, hold
 from tests.store_db import Seeded, buckets, caller, callers
 from tests.untyped import json_list, json_object
 
 pytestmark = pytest.mark.anyio
 
-ORG = ScopeRef("acme-org", "org", "*")
 PERSONAL = {name: ScopeRef("acme-org", "personal", name) for name in ("alice", "bob", "carol", "dave")}
 
-GLOBEX_TEAM_A = ScopeRef("globex-org", "team", "team-a")
 
 # The diff_hash of proposal_db.DIFF_HMAC, written out.
 DIFF_HASH = "hmac-sha256:202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"

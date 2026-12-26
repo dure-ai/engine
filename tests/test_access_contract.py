@@ -12,7 +12,7 @@ from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.uow import PgStore
 from tests.recall_db import RecallSeed
-from tests.store_db import Seeded, buckets, caller, caller_id, callers
+from tests.store_db import Seeded, bucket_name, buckets, caller, caller_id, callers
 
 pytestmark = pytest.mark.anyio
 
@@ -33,7 +33,7 @@ async def test_a_member_sees_exactly_their_personal_their_team_and_the_org(store
     async with store.read_tx(caller()) as uow:
         rows = await uow.knowledge.list_visible(await uow.releases.current_id(), limit=100)
 
-    assert sorted(_name(row.scope) for row in rows) == [
+    assert sorted(bucket_name(row.scope) for row in rows) == [
         "acme-org/org/*",
         "acme-org/personal/bob",
         "acme-org/team/team-a",
@@ -59,7 +59,7 @@ async def test_list_visible_matches_the_oracle(
         rows = await uow.knowledge.list_visible(await uow.releases.current_id(), limit=100)
 
     expected = {b for b in buckets() if can_see_scope(caller, b, admin_review=admin_review)}
-    assert sorted(map(_name, {row.scope for row in rows} ^ expected)) == []
+    assert sorted(map(bucket_name, {row.scope for row in rows} ^ expected)) == []
     assert len(rows) == count
 
 
@@ -72,7 +72,7 @@ async def test_get_matches_the_oracle(
         found = {scope for scope, rev in seeded.revisions.items() if await uow.knowledge.get(rev, release) is not None}
 
     expected = {b for b in buckets() if can_see_scope(caller, b, admin_review=admin_review)}
-    assert sorted(map(_name, found ^ expected)) == []
+    assert sorted(map(bucket_name, found ^ expected)) == []
 
 
 # memory_recall never opens admin review, so each caller is compared with what it sees without it.
@@ -89,8 +89,4 @@ async def test_recall_matches_the_oracle(store: PgStore, indexed: dict[int, Scop
     recall = await RecallService(store, HashEmbedder()).recall(who, "shared rollout plan", k=50)
 
     expected = {b for b in buckets() if can_see_scope(who, b)}
-    assert sorted(map(_name, {item.scope for item in recall.items} ^ expected)) == []
-
-
-def _name(scope: ScopeRef) -> str:
-    return f"{scope.org_id}/{scope.scope_type}/{scope.owner_id}"
+    assert sorted(map(bucket_name, {item.scope for item in recall.items} ^ expected)) == []

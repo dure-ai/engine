@@ -6,33 +6,18 @@ from collections.abc import Callable, Collection
 import psycopg
 import pytest
 
-from dure_mem.domain.models import CallerPrincipal, HmacKey, InternalCapability, ScopeRef
+from dure_mem.domain.models import CallerPrincipal, InternalCapability, ScopeRef
 from dure_mem.domain.text_norm import content_hmac
 from dure_mem.errors import StoreAccessError
 from dure_mem.infra.postgres.uow import PgStore
-from dure_mem.ports.store import Lease, NewRecord
+from dure_mem.ports.store import Lease
+from tests.record_db import BOB, GLOBEX_TEAM_A, ORG, TEAM_A, TEAM_B, TEXT, hold, leased, retract, sources
+from tests.record_world import KEY
 from tests.store_db import Seeded, add_release, add_revision, caller, current_release
 
 pytestmark = pytest.mark.anyio
 
-KEY = HmacKey("test-key-1", b"k" * 32)
-TEXT = "Deploys stop on Thursdays."
-
-TEAM_A = ScopeRef("acme-org", "team", "team-a")
-TEAM_B = ScopeRef("acme-org", "team", "team-b")
-BOB = ScopeRef("acme-org", "personal", "bob")
-ORG = ScopeRef("acme-org", "org", "*")
-GLOBEX_TEAM_A = ScopeRef("globex-org", "team", "team-a")
-
 ATTACH = InternalCapability("dedup_attach", "acme-org", "identical_quote")
-
-
-async def leased(store: PgStore, by: CallerPrincipal | None = None, scope: ScopeRef = TEAM_A) -> Lease:
-    """A collected record of TEXT in scope, leased to the request that stored it."""
-    author = by or caller()
-    record = NewRecord(scope, author.principal_id, content_hmac(KEY.secret, TEXT), KEY.key_id, TEXT, None)
-    async with store.write_tx(author) as uow:
-        return await uow.records.add(record)
 
 
 async def attach(  # noqa: PLR0913 - the transaction's arguments and the call's
@@ -46,13 +31,6 @@ async def attach(  # noqa: PLR0913 - the transaction's arguments and the call's
 ) -> frozenset[int]:
     async with store.write_tx(by or caller(), admin_review=admin_review, internal_capability=capability) as uow:
         return await uow.revision_sources.attach(lease, revision_ids)
-
-
-def sources(seeded: Seeded, revision_id: int) -> object:
-    [(found,)] = seeded.db.query(
-        "SELECT source_record_ids FROM knowledge_revisions WHERE revision_id = %s", revision_id
-    )
-    return found
 
 
 # Attaching
@@ -111,17 +89,6 @@ def close_at_a_new_release(seeded: Seeded, revision: int) -> None:
     with psycopg.connect(seeded.db.migrator_url) as conn:
         later = add_release(conn, "acme-org")
         _ = conn.execute("UPDATE knowledge_revisions SET to_release_id = %s WHERE revision_id = %s", (later, revision))
-
-
-def hold(seeded: Seeded, revision: int) -> None:
-    seeded.db.execute(
-        "UPDATE knowledge_revisions SET status = 'held', hold_reason = 'quote_lost' WHERE revision_id = %s",
-        revision,
-    )
-
-
-def retract(seeded: Seeded, revision: int) -> None:
-    seeded.db.execute("UPDATE knowledge_revisions SET status = 'retracted' WHERE revision_id = %s", revision)
 
 
 @pytest.mark.parametrize("no_longer_current", [close_at_a_new_release, hold, retract])

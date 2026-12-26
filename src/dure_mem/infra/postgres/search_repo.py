@@ -17,10 +17,10 @@ from typing import get_args
 from psycopg import sql
 
 from dure_mem.domain.access import Admission
-from dure_mem.domain.models import Condition, ScopeRef, ScopeType
-from dure_mem.errors import StoreError
+from dure_mem.domain.models import ScopeRef, ScopeType
 from dure_mem.infra.postgres.scope_sql import LIVE_AT, SAME_SCOPE, check_visible, own_scope_filter, scope_params
 from dure_mem.infra.postgres.session import Session
+from dure_mem.infra.postgres.stored_conditions import stored_conditions
 from dure_mem.infra.postgres.vector_ops import check_model, vector_literal
 from dure_mem.ports.embedder import Vector
 from dure_mem.ports.llm import ExistingKnowledgeBrief
@@ -92,24 +92,6 @@ def _distinct_terms(terms: Collection[str]) -> list[str]:
     return wanted
 
 
-def _conditions(stored: object) -> tuple[Condition, ...]:
-    """The conditions column of a revision as values. The column is a JSON array of objects with a key, a value and
-    a quote_text; anything else is damaged data, and a judge shown part of a revision's conditions would compare a
-    candidate with something the revision does not say."""
-    damaged = StoreError("a revision's stored conditions are not a list of key, value and quote_text")
-    if not isinstance(stored, list):
-        raise damaged
-    items: list[object] = stored  # pyright: ignore[reportUnknownVariableType]
-    conditions: list[Condition] = []
-    for item in items:
-        match item:
-            case {"key": str() as key, "value": str() as value, "quote_text": str() as quote}:
-                conditions.append(Condition(key, value, quote))
-            case _:
-                raise damaged
-    return tuple(conditions)
-
-
 @dataclass(frozen=True)
 class _ScopeNeighbourRow:
     query_no: int  # the query's place in the list given, from 1
@@ -119,7 +101,12 @@ class _ScopeNeighbourRow:
     conditions: object  # the decoded JSON of the conditions column
 
     def to_brief(self) -> ExistingKnowledgeBrief:
-        return ExistingKnowledgeBrief(self.revision_id, self.claim_text, self.quote_text, _conditions(self.conditions))
+        # A judge shown part of a revision's conditions would compare a candidate with something the revision does
+        # not say.
+        conditions = stored_conditions(
+            self.conditions, "a revision's stored conditions are not a list of key, value and quote_text"
+        )
+        return ExistingKnowledgeBrief(self.revision_id, self.claim_text, self.quote_text, conditions)
 
 
 @dataclass(frozen=True)

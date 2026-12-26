@@ -17,7 +17,6 @@ from dure_mem.app.record_outcome import RecordOutcome, decision_answer
 from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, ScopeRef
 from dure_mem.domain.proposals import Verdict
 from dure_mem.domain.text_norm import (
-    DiffCondition,
     DiffItem,
     DiffSubject,
     JsonValue,
@@ -26,7 +25,6 @@ from dure_mem.domain.text_norm import (
     diff_payload,
     quote_norm_hmac,
 )
-from dure_mem.domain.tokens import Scope
 from dure_mem.errors import LockTimeoutError
 from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.repos import PgProposals
@@ -41,29 +39,36 @@ from dure_mem.ports.llm import (
 from dure_mem.ports.store import Lease, NewProposal, Proposal, Waiting
 from tests.auth_world import MemoryAudit
 from tests.knowledge_db import add_knowledge, index_seeded
-from tests.proposal_db import DIFF_HMAC, KEY, TEAM_A, TEXT, base, change_sets, leased, seed_change_set
+from tests.proposal_db import DIFF_HMAC, base, change_sets, seed_change_set
+from tests.record_db import (
+    FREEZE,
+    FREEZE_CLAIM,
+    HOTFIX,
+    LUNCH,
+    LUNCH_CLAIM,
+    TEAM_A,
+    TEXT,
+    leased,
+    raw_records,
+    retract,
+)
+from tests.record_world import KEY
 from tests.store_db import (
+    ALL_WRITES,
     MEMBERS,
     Seeded,
     app_backends_waiting_on_a_lock,
+    bucket_name,
     buckets,
     caller,
     table_locked,
     wait_for,
+    writer,
 )
 
 pytestmark = pytest.mark.anyio
 
 DIFF_KEY = HmacKey("test-diff-key-1", b"d" * 32)
-ALL_WRITES: frozenset[Scope] = frozenset(
-    {"memory:read", "memory:write:personal", "memory:write:team", "memory:write:org"}
-)
-
-FREEZE = "Deploys freeze on Fridays."
-LUNCH = "Lunch is at noon."
-HOTFIX = "Hotfixes are the exception."
-FREEZE_CLAIM = "Deploys freeze on Fridays"
-LUNCH_CLAIM = "Lunch is at noon"
 EXCEPT = Condition("except", "hotfix", HOTFIX)
 
 THURSDAYS = "Deploys freeze on Thursdays."  # what a revision of the scope says
@@ -120,12 +125,17 @@ def only_change_set(seeded: Seeded) -> tuple[int, bytes]:
     return change_set_id, digest
 
 
-def record_states(seeded: Seeded) -> list[tuple[object, ...]]:
-    return seeded.db.query("SELECT ingest_status, next_retry_at FROM raw_records")
-
-
-def retract(seeded: Seeded, revision_id: int) -> None:
-    seeded.db.execute("UPDATE knowledge_revisions SET status = 'retracted' WHERE revision_id = %s", revision_id)
+def payload_of(record: Judged, seeded: Seeded, items: list[JsonValue]) -> JsonValue:
+    """What the hash of the proposal of record is taken over, for a record of team-a that follows no closed change
+    set."""
+    return {
+        "record_id": record.record_id,
+        "base_release_id": base(seeded),
+        "scope_type": "team",
+        "owner_id": "team-a",
+        "previous_change_set_id": None,
+        "items": items,
+    }
 
 
 # The answer
@@ -307,7 +317,7 @@ async def test_the_change_set_keeps_every_reason_and_the_record_ends_judged(stor
     _ = await proposed(store, await judged(store, seeded, [unquoted]))
 
     assert change_sets(seeded, "reasons") == [(["gate_failed", "auto_mode_off"],)]
-    assert record_states(seeded) == [("judged", None)]
+    assert raw_records(seeded, "ingest_status, next_retry_at") == [("judged", None)]
 
 
 async def test_a_confidence_is_answered_and_kept_no_higher_than_the_judge_stated_it(
@@ -330,7 +340,7 @@ async def test_a_proposal_that_cannot_be_stored_keeps_none_of_its_claims(store: 
         _ = await proposed(store, record)
 
     assert (claim_ids(seeded), change_sets(seeded, "change_set_id")) == ([], [])
-    assert record_states(seeded) == [("collected", record.lease.until)]
+    assert raw_records(seeded, "ingest_status, next_retry_at") == [("collected", record.lease.until)]
 
 
 # The hash
@@ -344,13 +354,10 @@ async def test_the_diff_hash_is_taken_over_the_proposal_a_person_reads(store: Pg
     answer = await proposed(store, record)
 
     first, second = claim_ids(seeded)
-    payload: JsonValue = {
-        "record_id": record.record_id,
-        "base_release_id": base(seeded),
-        "scope_type": "team",
-        "owner_id": "team-a",
-        "previous_change_set_id": None,
-        "items": [
+    payload = payload_of(
+        record,
+        seeded,
+        [
             {
                 "claim_id": first,
                 "verdict": "update",
@@ -370,7 +377,7 @@ async def test_the_diff_hash_is_taken_over_the_proposal_a_person_reads(store: Pg
                 "target_quote_text": None,
             },
         ],
-    }
+    )
     assert answer.diff_hash == diff_hash_text(diff_hmac(DIFF_KEY.secret, payload))
 
 
@@ -397,7 +404,7 @@ async def test_the_hash_of_a_stored_proposal_can_be_taken_again_from_what_the_st
                 one.verdict,
                 one.claim_text,
                 one.quote_text,
-                tuple(DiffCondition(c.key, c.value, c.quote_text) for c in one.conditions),
+                one.conditions,
                 one.target_revision_id,
                 None if one.target_revision_id is None else quotes.get(one.target_revision_id),
             )
@@ -418,13 +425,10 @@ async def test_a_target_retracted_since_judging_is_shown_and_hashed_without_its_
     answer = await proposed(store, record)
 
     [claim_id] = claim_ids(seeded)
-    payload: JsonValue = {
-        "record_id": record.record_id,
-        "base_release_id": base(seeded),
-        "scope_type": "team",
-        "owner_id": "team-a",
-        "previous_change_set_id": None,
-        "items": [
+    payload = payload_of(
+        record,
+        seeded,
+        [
             {
                 "claim_id": claim_id,
                 "verdict": "update",
@@ -435,7 +439,7 @@ async def test_a_target_retracted_since_judging_is_shown_and_hashed_without_its_
                 "target_quote_text": None,
             }
         ],
-    }
+    )
     assert [view.target_quote_text for view in answer.candidates] == [None]
     assert answer.diff_hash == diff_hash_text(diff_hmac(DIFF_KEY.secret, payload))
 
@@ -533,18 +537,16 @@ async def test_a_record_that_already_has_a_proposal_waiting_gets_no_second_one(s
 # The same text again
 
 
-def writer(principal: str = "bob") -> CallerPrincipal:
-    return replace(caller(principal=principal), scopes=ALL_WRITES)
-
-
 def ingest(store: PgStore, claims: Sequence[ExtractedClaimDraft]) -> IngestService:
     return IngestService(store, FakeLlm(claims=claims), HashEmbedder(), MemoryAudit(), KEY)
 
 
-async def recorded(store: PgStore, service: IngestService, by: CallerPrincipal | None = None) -> RecordOutcome:
-    """TEXT recorded the way the tool does it: stored, judged and proposed while the request holds its lease."""
+async def recorded(
+    store: PgStore, service: IngestService, by: CallerPrincipal | None = None, text: str = TEXT, scope_type: str = "team"
+) -> RecordOutcome:
+    """text recorded the way the tool does it: stored, judged and proposed while the request holds its lease."""
     by = by or writer()
-    admitted = await service.record(by, TEXT)
+    admitted = await service.record(by, text, scope_type=scope_type)
     assert isinstance(admitted, Admitted), admitted
     async with service.holding(by, admitted.lease) as hold:
         result = await service.judge(by, admitted, hold)
@@ -690,11 +692,6 @@ async def test_the_same_text_again_waits_to_be_judged_once_its_proposal_is_close
 # Nothing of another scope
 
 
-def bucket_name(bucket: ScopeRef) -> str:
-    """What the seeded revision of bucket says and quotes."""
-    return f"{bucket.org_id}/{bucket.scope_type}/{bucket.owner_id}"
-
-
 def author_in(bucket: ScopeRef) -> CallerPrincipal:
     """A caller whose own scope of bucket's type is bucket: its owner, a member of its team, or the org's admin."""
     match bucket.scope_type:
@@ -723,12 +720,7 @@ async def test_a_text_recorded_in_a_bucket_is_answered_with_nothing_of_another_b
         answer_of_the_judge = LlmComparisonResult("update", seeded.revisions[named], 0.9, None, True, "unrelated")
         llm = FakeLlm(claims=[ExtractedClaimDraft(FREEZE_CLAIM, FREEZE, ())], comparison=answer_of_the_judge)
         service = IngestService(store, llm, HashEmbedder(), MemoryAudit(), KEY)
-        admitted = await service.record(by, text, scope_type=bucket.scope_type)
-        assert isinstance(admitted, Admitted), admitted
-        async with service.holding(by, admitted.lease) as hold:
-            judged_record = await service.judge(by, admitted, hold)
-            assert isinstance(judged_record, Judged), judged_record
-            answer = await proposed(store, judged_record, by)
+        answer = await recorded(store, service, by, text, bucket.scope_type)
         again = await service.record(by, text, scope_type=bucket.scope_type)
 
         shown = [(view.target_revision_id, view.target_quote_text) for view in answer.candidates]

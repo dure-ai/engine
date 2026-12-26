@@ -19,7 +19,7 @@ from psycopg import sql
 from dure_mem.adapters.mcp.call_writes import note_write_committed
 from dure_mem.config import PoolSettings
 from dure_mem.domain.models import CallerPrincipal, ScopeRef
-from dure_mem.domain.tokens import Role
+from dure_mem.domain.tokens import Role, Scope
 from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool, open_pool
 from dure_mem.infra.postgres.uow import PgStore
@@ -94,6 +94,21 @@ def with_role(base: CallerPrincipal, role: Role) -> CallerPrincipal:
     return replace(base, role=role)
 
 
+ALL_WRITES: frozenset[Scope] = frozenset(
+    {"memory:read", "memory:write:personal", "memory:write:team", "memory:write:org"}
+)
+
+
+def writer(principal: str = "bob", scopes: frozenset[Scope] = ALL_WRITES) -> CallerPrincipal:
+    """A caller of acme-org whose token may write, to every scope type unless scopes says otherwise."""
+    return replace(caller(principal=principal), scopes=scopes)
+
+
+def bucket_name(bucket: ScopeRef) -> str:
+    """What the seeded revision of bucket says and quotes."""
+    return f"{bucket.org_id}/{bucket.scope_type}/{bucket.owner_id}"
+
+
 def seed(migrator_url: str) -> dict[ScopeRef, int]:
     """Principals, the releases and pointer of each org, and one live revision per bucket.
     Returns the revision id of each bucket.
@@ -165,7 +180,7 @@ def add_revision(
     to_release: int | None = None,
     status: str = "active",
 ) -> int:
-    text = f"{scope.org_id}/{scope.scope_type}/{scope.owner_id}"
+    text = bucket_name(scope)
     row = conn.execute(
         "INSERT INTO knowledge_revisions (knowledge_id, rev_no, org_id, scope_type, owner_id, claim_text,"
         " quote_text, quote_norm_hmac, status, from_release_id, to_release_id)"

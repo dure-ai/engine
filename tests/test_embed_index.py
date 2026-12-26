@@ -24,15 +24,13 @@ from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.embedder import EMBEDDING_DIM, Vector
 from dure_mem.ports.store import LineageInput
 from tests.db import DbUnderTest
+from tests.record_db import BOB, ORG, TEAM_A
 from tests.store_db import TEST_SETTINGS, Seeded, add_release, add_revision, caller, current_release, open_store
 
 pytestmark = pytest.mark.anyio
 
 KEY = HmacKey("test-key", b"k" * 32)
 OTHER_MODEL = "other-embedding-1024"
-BOB = ScopeRef("acme-org", "personal", "bob")
-TEAM_A = ScopeRef("acme-org", "team", "team-a")
-ORG = ScopeRef("acme-org", "org", "*")
 CAROL = ScopeRef("acme-org", "personal", "carol")  # bob's org, not visible to bob
 GLOBEX_BOB = ScopeRef("globex-org", "personal", "bob")
 FROM_RECORD = (LineageInput("record", "1"),)
