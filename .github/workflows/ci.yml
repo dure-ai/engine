@@ -34,7 +34,8 @@ jobs:
         pg: ["0.8.7-pg17", "0.8.7-pg18"]
     env:
       # conftest fails instead of skipping the database tests when CI is set and this is missing. The user,
-      # password and database repeat compose.yaml's; 127.0.0.1 is the address compose binds the port to.
+      # password and database repeat compose.yaml's; 127.0.0.1 is the address compose binds the port to. It is a
+      # loopback address, so conftest's check that the server is local passes without DURE_TEST_DB_ALLOW_REMOTE.
       DURE_TEST_DB_URL: postgresql://dure_migrator:dure_migrator@127.0.0.1:5432/dure
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -8,6 +8,9 @@ from pathlib import Path
 import psycopg
 from psycopg import conninfo, sql
 
+from dure_mem.infra.postgres.migrate import apply_migrations
+from tests.admin_server import AdminServer
+
 SQL_DIR = Path(__file__).resolve().parents[1] / "sql"
 
 # A statement a test runs: text it wrote or built, or one composed with psycopg.sql.
@@ -47,18 +50,29 @@ def with_db(url: str, dbname: str, **override: str) -> str:
 
 
 @contextmanager
-def temporary_database(admin_url: str, name: str, template: str | None = None) -> Generator[str]:
-    """Create the database and drop it on the way out, also when the body raised."""
+def temporary_database(server: AdminServer, name: str, template: str | None = None) -> Generator[str]:
+    """Create the database and drop it on the way out, also when the body raised. Both statements run on
+    connections the server has checked, so nothing is created or dropped on a server it does not allow. A drop
+    refused that way leaves the database where it was created, and its failure is the one reported, also when
+    the body had raised."""
     create = sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name))
     if template is not None:
         create = sql.SQL("{} TEMPLATE {}").format(create, sql.Identifier(template))
-    with psycopg.connect(admin_url, autocommit=True) as conn:
+    with server.connection() as conn:
         _ = conn.execute(create)
     try:
         yield name
     finally:
-        with psycopg.connect(admin_url, autocommit=True) as conn:
+        with server.connection() as conn:
             _ = conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+def build_template(server: AdminServer, name: str, app_password: str) -> None:
+    """Applies sql/ to the database and sets dure_app's password, which changes the role for the whole server. So
+    it runs on a connection the server has checked."""
+    with server.connection(name) as conn:
+        apply_migrations(conn, SQL_DIR)
+        _ = conn.execute(sql.SQL("ALTER ROLE dure_app PASSWORD {}").format(sql.Literal(app_password)))
 
 
 def principal_insert(role: str) -> sql.Composed:
