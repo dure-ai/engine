@@ -943,6 +943,16 @@ class PgProposals:
     _session: Session
     _admission: Admission
 
+    async def end_with_waiting(self, lease: Lease) -> Waiting | None:
+        with self._session.guarded():
+            if await _lock_held(self._session, self._admission, lease) is None:
+                return None
+            # Read once the row is locked: a statement of its own sees what was committed while the lock waited.
+            waiting = await self.waiting_of(lease.record_id)
+            if waiting is not None:
+                await self._end_judging(lease)
+            return waiting
+
     async def add_claims(self, lease: Lease, claims: Sequence[NewClaim]) -> tuple[int, ...] | None:
         with self._session.guarded():
             scope = await _lock_held(self._session, self._admission, lease)
@@ -1028,14 +1038,19 @@ class PgProposals:
                     stored = row.to_proposal()
                 case _:
                     return None
-            held, held_params = _held(self._admission, lease)
-            ended = await self._session.run(
-                sql.SQL("UPDATE raw_records SET ingest_status = 'judged', next_retry_at = NULL WHERE {}").format(held),
-                held_params,
-            )
-            if ended != 1:
-                raise StoreError("a record whose row is locked for its lease could not be ended with its proposal")
+            await self._end_judging(lease)
             return stored
+
+    async def _end_judging(self, lease: Lease) -> None:
+        """The record is judged and its lease ends, for a record whose row this transaction locked for lease and
+        that has a proposal waiting."""
+        held, held_params = _held(self._admission, lease)
+        ended = await self._session.run(
+            sql.SQL("UPDATE raw_records SET ingest_status = 'judged', next_retry_at = NULL WHERE {}").format(held),
+            held_params,
+        )
+        if ended != 1:
+            raise StoreError("a record whose row is locked for its lease could not be ended with its proposal")
 
     async def waiting_of(self, record_id: int) -> Waiting | None:
         with self._session.guarded():

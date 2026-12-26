@@ -8,13 +8,16 @@ of the judge that contradicts itself, and that nothing is confirmed without a pe
 scope's policy are not looked at here.
 """
 
+import logging
 from collections.abc import Callable, Mapping, Sequence
 
-from dure_mem.app.ingest_service import Judged, JudgedCandidate, RecordOutcome, decision_answer, waiting_answer
+from dure_mem.app.ingest_service import TOOL, Judged, JudgedCandidate, RecordOutcome, decision_answer, waiting_answer
 from dure_mem.domain.models import CallerPrincipal, HmacKey
 from dure_mem.domain.proposals import PendingReason, kept_confidence, ordered_reasons
 from dure_mem.domain.text_norm import DiffCondition, DiffItem, DiffSubject, diff_hmac, diff_payload
-from dure_mem.ports.store import NewClaim, NewProposal, Proposal, ProposalItem, StorePort
+from dure_mem.ports.store import Lease, NewClaim, NewProposal, Proposal, ProposalItem, StorePort, Waiting
+
+logger = logging.getLogger(__name__)
 
 
 class _NotProposed(Exception):
@@ -46,16 +49,39 @@ async def propose(store: StorePort, diff_key: HmacKey, caller: CallerPrincipal, 
     """Store judged's candidates and the change set made of them, end the record's judging, and answer
     needs_decision with the proposal as stored. The change set's diff_hash is made with diff_key.
 
-    Everything is written through judged's lease in one transaction. A request that no longer holds the record,
-    or whose record already has a proposal waiting, keeps nothing of its own and answers with the proposal the
-    record has, as the same text sent again would be answered; queued_for_judging while it has none yet."""
+    Everything is written through judged's lease in one transaction. A request whose proposal is not stored keeps
+    nothing of its own and answers with the proposal the record has, as the same text sent again would be answered;
+    queued_for_judging while it has none yet. When it still holds the record, it ends the record's judging with
+    that proposal."""
     try:
         stored, quotes = await _stored(store, diff_key, caller, judged)
     except _NotProposed:
-        record_id = judged.record_id
-        waiting = await store.read(caller, lambda uow: uow.proposals.waiting_of(record_id))
-        return waiting_answer(record_id, waiting)
+        return waiting_answer(judged.record_id, await _given_way(store, caller, judged.lease))
     return decision_answer(stored, quotes)
+
+
+async def _given_way(store: StorePort, caller: CallerPrincipal, lease: Lease) -> Waiting | None:
+    """For a request whose proposal was not stored: the proposal the record has, or None while it has none.
+
+    A request that no longer holds the record changes nothing: the request that took the record over ends it. One
+    that still holds it lost to a change set of the record that already waits. No request leaves a leased record
+    with one, since a change set and the end of its record's judging are one write, so something else stored it.
+    This request then ends the record with that change set rather than fail: left collected, the record would be
+    taken over, extracted and judged again each time its lease ran out, and lose to the same change set each time.
+    Ended, it is in the state a stored proposal leaves it in, and the same text sent again is answered with the
+    proposal that waits."""
+    async with store.write_tx(caller) as uow:
+        ended_with = await uow.proposals.end_with_waiting(lease)
+        if ended_with is None:
+            return await uow.proposals.waiting_of(lease.record_id)
+    # Once the record's end is committed. The line holds no text of the record.
+    logger.warning(
+        "%s ended leased record %d with change set %d, which already waited",
+        TOOL,
+        lease.record_id,
+        ended_with.proposal.change_set_id,
+    )
+    return ended_with
 
 
 async def _stored(

@@ -2,6 +2,7 @@
 answer the same text gets when it is sent again. On the database."""
 
 import json
+import logging
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -325,14 +326,26 @@ async def test_a_confidence_is_answered_and_kept_no_higher_than_the_judge_stated
     assert [view.confidence for view in answer.candidates] == [0.95, 0.899]
 
 
+def last_claim_id_given(seeded: Seeded) -> object:
+    """The last claim id the table gave out, also to a transaction that rolled back: a sequence keeps what it gave.
+    None while it gave none."""
+    [(last,)] = seeded.db.query(
+        "SELECT last_value FROM pg_sequences WHERE sequencename = 'candidate_claims_claim_id_seq'"
+    )
+    return last
+
+
 async def test_a_proposal_that_cannot_be_stored_keeps_none_of_its_claims(store: PgStore, seeded: Seeded) -> None:
     """The claims and the change set are one transaction: a request that fails between the two leaves the record as
     it was, for the next request to take over."""
     record = await judged(store, seeded, [candidate()])
+    assert last_claim_id_given(seeded) is None
 
     with table_locked(seeded.db, "change_sets"), pytest.raises(LockTimeoutError):
         _ = await proposed(store, record)
 
+    # The request failed once its claims were written, not before.
+    assert last_claim_id_given(seeded) is not None
     assert (claim_ids(seeded), change_sets(seeded, "change_set_id")) == ([], [])
     assert record_states(seeded) == [("collected", record.lease.until)]
 
@@ -503,8 +516,9 @@ async def test_a_request_another_took_the_record_over_from_answers_with_the_othe
     assert (len(claim_ids(seeded)), change_sets(seeded, "change_set_id")) == (1, [(first.change_set_id,)])
 
 
-async def test_a_record_that_already_has_a_proposal_waiting_gets_no_second_one(store: PgStore, seeded: Seeded) -> None:
-    record = await judged(store, seeded, [candidate()])
+def seed_waiting(seeded: Seeded, record_id: int) -> int:
+    """A change set of the record that waits for a decision, made of a candidate about lunch, next to whatever state
+    the record is in."""
     lunch: JsonValue = {
         "claim_id": 41,
         "claim_text": LUNCH_CLAIM,
@@ -517,7 +531,12 @@ async def test_a_record_that_already_has_a_proposal_waiting_gets_no_second_one(s
         "conditions_quoted": True,
         "value_changed": False,
     }
-    waiting = seed_change_set(seeded, record.record_id, status="pending", items=json.dumps([lunch]))
+    return seed_change_set(seeded, record_id, status="pending", items=json.dumps([lunch]))
+
+
+async def test_a_record_that_already_has_a_proposal_waiting_gets_no_second_one(store: PgStore, seeded: Seeded) -> None:
+    record = await judged(store, seeded, [candidate()])
+    waiting = seed_waiting(seeded, record.record_id)
 
     answer = await proposed(store, record)
 
@@ -532,6 +551,46 @@ async def test_a_record_that_already_has_a_proposal_waiting_gets_no_second_one(s
         candidates=(CandidateView(41, LUNCH_CLAIM, LUNCH, (), "new", 0.5, None, None, None),),
     )
     assert (claim_ids(seeded), change_sets(seeded, "change_set_id")) == ([], [(waiting,)])
+
+
+async def test_a_record_that_already_has_a_proposal_waiting_ends_judged(store: PgStore, seeded: Seeded) -> None:
+    """The request still holds the record. Left collected, the record would be taken over, extracted and judged
+    again each time its lease ran out, and lose to the same proposal each time."""
+    record = await judged(store, seeded, [candidate()])
+    _ = seed_waiting(seeded, record.record_id)
+
+    _ = await proposed(store, record)
+
+    assert record_states(seeded) == [("judged", None)]
+
+
+async def test_the_same_text_again_gets_the_proposal_that_already_waited(store: PgStore, seeded: Seeded) -> None:
+    record = await judged(store, seeded, [candidate()])
+    waiting = seed_waiting(seeded, record.record_id)
+    first = await proposed(store, record)
+
+    second = await again(ingest(store, []))
+
+    assert (second.outcome, second.change_set_id) == ("needs_decision", waiting)
+    assert second == first
+
+
+def warning_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+
+async def test_a_record_ended_with_a_proposal_that_already_waited_is_logged(
+    store: PgStore, seeded: Seeded, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A leased record has no proposal waiting unless something stored one without ending the record."""
+    record = await judged(store, seeded, [candidate()])
+    waiting = seed_waiting(seeded, record.record_id)
+
+    _ = await proposed(store, record)
+
+    assert warning_lines(caplog) == [
+        f"memory_record ended leased record {record.record_id} with change set {waiting}, which already waited"
+    ]
 
 
 # The same text again
