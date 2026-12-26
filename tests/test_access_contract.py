@@ -21,9 +21,19 @@ from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.uow import PgStore
 from tests.leak_scenarios import SCENARIOS, LeakScenario
-from tests.leak_world import LeakWorld, open_leak_world
+from tests.leak_world import (
+    PLAN,
+    LeakWorld,
+    hidden_from,
+    hidden_of_each_kind,
+    leak_callers,
+    leaked,
+    open_leak_world,
+    seen_by,
+)
 from tests.recall_db import TEAM_A, RecallSeed
 from tests.store_db import Seeded, buckets, caller, caller_id, callers
+from tests.untyped import JsonObject
 
 pytestmark = pytest.mark.anyio
 
@@ -107,30 +117,84 @@ def _name(scope: ScopeRef) -> str:
     return f"{scope.org_id}/{scope.scope_type}/{scope.owner_id}"
 
 
-# The scenario set as it was fixed before it was run: SHA-256 over the files below, in this order, with "\n" line ends.
-SCENARIO_FILES = ("leak_scenarios.py", "leak_world.py")
-SCENARIO_SET_SHA256 = "6f83d5a1c246eeb5f35121cdc28a526ba4e75a1ee9cfd432452924add01dbd00"
+# The scenario set: each file it is written in, with the SHA-256 of its text with "\n" line ends. A change to what a
+# scenario or its check says shows up as a change here too, with its reason in the commit.
+SCENARIO_FILES = {
+    "leak_scenarios.py": "9c6e142728223799609ed9b0635c30f6a40de1a6be82c8a0563543dbb1d3a24a",
+    "leak_world.py": "7a8002444848e2b728a3b5a98360d59cf24667b0ee13a60cf3d5e5d2a1553c35",
+}
 
 
-def test_the_scenario_set_is_the_one_that_was_fixed() -> None:
-    sources = [Path(__file__).with_name(name).read_text(encoding="utf-8") for name in SCENARIO_FILES]
+@pytest.mark.parametrize(("name", "fixed"), SCENARIO_FILES.items(), ids=SCENARIO_FILES)
+def test_a_file_of_the_scenario_set_has_not_changed(name: str, fixed: str) -> None:
+    text = Path(__file__).with_name(name).read_text(encoding="utf-8")
 
-    assert hashlib.sha256("".join(sources).encode()).hexdigest() == SCENARIO_SET_SHA256
+    assert hashlib.sha256(text.encode()).hexdigest() == fixed, (
+        f"tests/{name} is part of the fixed scenario set and has changed: update its hash here and say why in the commit"
+    )
+
+
+def test_the_set_is_twenty_one_scenarios_for_eight_callers() -> None:
+    assert [scenario.id for scenario in SCENARIOS] == [f"L{n:02}" for n in range(1, 22)]
+    assert len({(who.org_id, who.principal_id) for who in leak_callers()}) == 8
+
+
+@pytest.mark.parametrize("who", leak_callers(), ids=caller_id)
+def test_the_scenarios_expect_what_the_oracle_lets_each_caller_see(who: CallerPrincipal) -> None:
+    assert set(seen_by(who)) == {scope for scope in buckets() if can_see_scope(who, scope)}
+
+
+@pytest.mark.parametrize("who", leak_callers(), ids=caller_id)
+def test_one_scope_of_each_hidden_kind_is_five_hidden_scopes(who: CallerPrincipal) -> None:
+    kinds = [(scope.org_id == who.org_id, scope.scope_type) for scope in hidden_of_each_kind(who)]
+
+    assert kinds == [(True, "personal"), (True, "team"), (False, "personal"), (False, "team"), (False, "org")]
+    assert set(hidden_of_each_kind(who)) <= set(hidden_from(who))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"items": [{"claim_text": "freeze albatross"}]},
+        {"albatross": 1},
+        {"text": "a line\nalbatross"},
+        {"document": "doc_albatross_1"},
+        {"text": "ALBATROSS"},
+        {"content": [{"type": "text", "text": '{"message": "a line\\nalbatross"}'}]},
+    ],
+    ids=["in-a-list", "as-a-key", "after-a-line-break", "between-underscores", "in-capitals", "in-json-text"],
+)
+def test_a_hidden_word_is_found_wherever_the_answer_holds_it(value: JsonObject) -> None:
+    assert leaked(value, {"albatross", "barracuda"}) == ["albatross"]
+
+
+def test_a_hidden_id_is_found_as_a_number_and_not_inside_another() -> None:
+    assert leaked({"revision_id": 310001, "rev_310002": "3100030"}, {"310001", "310002", "310003"}) == [
+        "310001",
+        "310002",
+    ]
 
 
 @pytest.fixture
-async def world(seeded: Seeded) -> AsyncIterator[LeakWorld]:
-    async with open_leak_world(seeded.db) as leak_world:
-        yield leak_world
+async def leak_world(seeded: Seeded) -> AsyncIterator[LeakWorld]:
+    async with open_leak_world(seeded.db) as opened:
+        yield opened
 
 
-async def test_an_answer_with_something_hidden_fails_the_scenario(world: LeakWorld) -> None:
+async def test_an_answer_with_something_hidden_fails_the_scenario(leak_world: LeakWorld) -> None:
     """bob's own answer, checked as if bob might see nothing: every scenario rests on this check."""
-    with pytest.raises(AssertionError, match=f"told bob of acme-org about .*{world.base(TEAM_A).revision_id}"):
-        _ = await world.call(caller(), "memory_recall", {"query": "rollout plan"}, sees=())
+    with pytest.raises(AssertionError, match=f"told bob of acme-org about .*{leak_world.base[TEAM_A].revision_id}"):
+        _ = await leak_world.call(caller(), "memory_recall", {"query": PLAN}, sees=())
 
 
-@pytest.mark.parametrize("who", callers(), ids=caller_id)
+async def test_a_hidden_text_shown_to_the_model_fails_the_scenario(leak_world: LeakWorld) -> None:
+    """The model compares bob's record with bob's team's passage, checked as if bob might see nothing. The answer holds
+    none of it."""
+    with pytest.raises(AssertionError, match=f"showed the model .*{leak_world.base[TEAM_A].revision_id}"):
+        _ = await leak_world.call(caller(), "memory_record", {"text": "Rollout plan for May."}, sees=())
+
+
+@pytest.mark.parametrize("who", leak_callers(), ids=caller_id)
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda s: f"{s.id}-{s.run.__name__}")
-async def test_no_scenario_leaks(world: LeakWorld, scenario: LeakScenario, who: CallerPrincipal) -> None:
-    await scenario.run(world, who)
+async def test_no_scenario_leaks(leak_world: LeakWorld, scenario: LeakScenario, who: CallerPrincipal) -> None:
+    await scenario.run(leak_world, who)
