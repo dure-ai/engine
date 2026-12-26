@@ -423,6 +423,7 @@ SERVER_ENV = (
     "DURE_MAX_REQUEST_BODY_BYTES",
     "DURE_REQUEST_TIME_LIMIT_S",
     "DURE_MAX_CONCURRENT_REQUESTS",
+    "DURE_LOG_LEVEL",
 )
 
 
@@ -449,6 +450,7 @@ def test_server_settings_default_to_loopback_no_deployment_host_4_mib_120_second
     assert (settings.host, settings.port, settings.allowed_hosts, settings.allowed_origins) == ("127.0.0.1", 8000, (), ())
     assert (settings.max_request_body_bytes, settings.request_time_limit_s) == (4_194_304, 120.0)
     assert settings.max_concurrent_requests == 128
+    assert settings.log_level == "INFO"
 
 
 @pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
@@ -459,6 +461,39 @@ def test_server_from_env_without_the_variables_keeps_the_defaults(
         for name in SERVER_ENV:
             server_env.setenv(name, value)
     assert ServerSettings.from_env() == ServerSettings()
+
+
+@pytest.mark.parametrize(
+    ("text", "level"),
+    [("DEBUG", "DEBUG"), ("warning", "WARNING"), ("Error", "ERROR"), ("CRITICAL", "CRITICAL"), ("info", "INFO")],
+    ids=["debug", "lowercase", "mixed-case", "critical", "info"],
+)
+def test_server_from_env_reads_the_log_level_in_any_case(server_env: pytest.MonkeyPatch, text: str, level: str) -> None:
+    server_env.setenv("DURE_LOG_LEVEL", text)
+    assert ServerSettings.from_env().log_level == level
+
+
+@pytest.mark.parametrize(
+    "text", ["LOUD", "10", "WARN", "NOTSET", "TRACE", " INFO", "INFO,DEBUG"], ids=["word", "number", "alias", "notset", "trace", "space", "two"]
+)
+def test_server_from_env_refuses_a_log_level_that_is_not_one_of_the_five_names(
+    server_env: pytest.MonkeyPatch, text: str
+) -> None:
+    server_env.setenv("DURE_LOG_LEVEL", text)
+    with pytest.raises(ValueError, match="DURE_LOG_LEVEL must be one of DEBUG, INFO, WARNING, ERROR, CRITICAL, got "):
+        _ = ServerSettings.from_env()
+
+
+def test_a_refused_log_level_is_reported_as_the_operator_wrote_it(server_env: pytest.MonkeyPatch) -> None:
+    server_env.setenv("DURE_LOG_LEVEL", "Loud")
+    with pytest.raises(ValueError, match=r"DURE_LOG_LEVEL must be one of .*, got 'Loud'$"):
+        _ = ServerSettings.from_env()
+
+
+@pytest.mark.parametrize("level", ["info", "NOTSET", "", 20], ids=["lowercase", "notset", "empty", "number"])
+def test_server_settings_built_in_code_refuse_a_log_level_that_is_not_one_of_the_five_names(level: object) -> None:
+    with pytest.raises(ValueError, match="DURE_LOG_LEVEL must be one of"):
+        _ = ServerSettings(log_level=level)  # pyright: ignore[reportArgumentType] - a caller outside the type checker
 
 
 def test_server_from_env_reads_the_deployment_hosts(deployed_env: pytest.MonkeyPatch) -> None:

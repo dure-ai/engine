@@ -12,7 +12,7 @@ in compose.yaml and CI). Without it the database tests are skipped, except in CI
 import fcntl
 import os
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Generator, Iterator
 from functools import partial
 
 import psycopg
@@ -24,10 +24,21 @@ from dure_mem.infra.postgres.uow import PgStore
 from tests.async_barrier import Barrier
 from tests.auth_world import World
 from tests.db import SQL_DIR, DbUnderTest, temporary_database, with_db
+from tests.logging_state import engine_logging_undone
 from tests.recall_db import RecallSeed, open_seed
 from tests.store_db import Seeded, open_store, seed
 
 APP_PASSWORD = "dure-app-test-password"
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol() -> Generator[None, object, object]:
+    """dure-serve configures logging for the whole process, also when it only prints its help or stops on a bad
+    setting, so every test ends with that undone, whichever test ran the command. It is done around the whole test
+    and not in a fixture, because a fixture is set up and torn down inside two of the test's phases, and pytest has
+    different handlers of its own on the root logger in each."""
+    with engine_logging_undone():
+        return (yield)
 
 
 @pytest.fixture(scope="session")

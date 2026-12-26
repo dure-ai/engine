@@ -115,6 +115,6 @@ def test_dure_and_dure_serve_exit_alike_for_the_same_failed_connection(
     codes = (cli.main(["token", "list", "--org", "acme"]), server.main([]))
 
     assert codes == (code, code)
-    assert capsys.readouterr().err == (
-        "dure: cannot connect to someone@db.example\ndure-serve: cannot connect to someone@db.example\n"
-    )
+    # dure-serve logs its reason before it prints it; the printed lines are the ones the two commands share.
+    printed = [line for line in capsys.readouterr().err.splitlines() if line.startswith("dure")]
+    assert printed == ["dure: cannot connect to someone@db.example", "dure-serve: cannot connect to someone@db.example"]

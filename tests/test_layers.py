@@ -8,6 +8,7 @@ import ast
 import importlib.util
 import subprocess
 import sys
+import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -285,3 +286,41 @@ def test_an_insecure_pattern_is_reported_in_tests_too(source: str, rule: str) ->
     result = _ruff_on("tests/test_new.py", source)
 
     assert rule in result.stdout
+
+
+# flake8-print (T20) in pyproject.toml: the package logs; only the two commands print.
+PRINT = 'print("done")\n'
+PPRINT = "from pprint import pprint\n\npprint({})\n"
+
+
+@pytest.mark.parametrize(("source", "rule"), [(PRINT, "T201"), (PPRINT, "T203")], ids=["print", "pprint"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/dure_mem/app/new_service.py",
+        "src/dure_mem/infra/postgres/new_repo.py",
+        "src/dure_mem/adapters/mcp/new_tool.py",
+        "src/dure_mem/config.py",
+        "tests/test_new.py",
+    ],
+)
+def test_a_print_is_reported_outside_the_two_commands(path: str, source: str, rule: str) -> None:
+    result = _ruff_on(path, source)
+
+    assert rule in result.stdout
+
+
+def test_the_print_rule_is_off_for_the_two_commands_and_the_scripts_alone() -> None:
+    """A new entry, for a package directory say, would let that code print without any test above noticing."""
+    lint = tomllib.loads((SRC.parents[1] / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["ruff"]["lint"]
+    off = {path for path, rules in lint["per-file-ignores"].items() if any(rule.startswith("T2") for rule in rules)}
+
+    assert off == {"src/dure_mem/adapters/cli.py", "src/dure_mem/adapters/mcp/server.py", "scripts/**"}
+    assert not [rule for rule in lint.get("ignore", []) if rule.startswith("T2")]
+
+
+@pytest.mark.parametrize("path", ["src/dure_mem/adapters/cli.py", "src/dure_mem/adapters/mcp/server.py"])
+def test_a_print_is_allowed_in_the_two_commands(path: str) -> None:
+    result = _ruff_on(path, PRINT)
+
+    assert result.stdout == "All checks passed!\n"

@@ -14,7 +14,8 @@ client ──https──▶ nginx (TLS, :443) ──http──▶ engine (127.0.
   that follows a redirect has already sent its token in clear.
 - **Identity comes from the bearer token alone.** The proxy forwards a fixed list of headers and drops every other
   one, so `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `X-Remote-User` and cookies never reach the engine. The engine
-  does not read them either.
+  does not read them either. The one header the proxy adds, `X-Request-Id`, is used only to name the request in the
+  logs (see [Logs](#logs)).
 - **Token text stays out of the logs** when the token is sent the supported way, in the `Authorization` header. See
   [Logs](#logs) for the one case the proxy cannot cover.
 - **A token proves who holds it, not that a person approved anything.** A person who puts their token into an agent
@@ -34,6 +35,7 @@ The engine reads these from the environment. An empty variable counts as unset.
 | `DURE_MAX_REQUEST_BODY_BYTES` | `4194304` (4 MiB) | Keep `client_max_body_size` in the proxy the same. Above it: 413. |
 | `DURE_REQUEST_TIME_LIMIT_S` | `120` | Keep `proxy_read_timeout` in the proxy above it. After it: 504 `{"error": "timeout"}`. Keep it well above 5: a model call is not started with less than 5 seconds (chat) or 2 seconds (embedding) left before the limit, and `dure-serve` logs a warning at startup for a limit of 5 or less, which would refuse every chat call. |
 | `DURE_MAX_CONCURRENT_REQUESTS` | `128` | The requests the engine admits at once. Above it a request is answered 503 `{"error": "unavailable"}` with `Retry-After: 1` at once, before its token is checked. Keep it above the team's busiest burst (the default is sized for about 10 people with 2 agents each, bursting to 80 requests). `/healthz` is never counted or refused. |
+| `DURE_LOG_LEVEL` | `INFO` | The level of the engine's own log lines and the HTTP server's: `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`, in any case. Any other value stops `dure-serve` at startup. Libraries always log at `WARNING`. See [Logs](#logs). |
 
 Neither `DURE_ALLOWED_HOSTS` nor `DURE_ALLOWED_ORIGINS` takes `:*`. The MCP SDK matches an entry ending in `:*`
 only when the header carries a port, so it would refuse the usual portless request; `dure-serve` refuses such a
@@ -152,6 +154,12 @@ identity comes from the token, and the proxy does not send them.
 proxies because it can forward a fixed allowlist of request headers (`proxy_pass_request_headers off` plus one
 `proxy_set_header` per header); other proxies remove headers by name, and a header nobody thought of passes through.
 
+On `/mcp` the allowlist is `Host`, `Authorization`, `Content-Type`, `Accept`, `Origin`, `Mcp-Protocol-Version`,
+`Mcp-Session-Id` and `X-Request-Id`; on `/healthz` it is `Host` and `X-Request-Id`. The last is not passed on from
+the client: the proxy sets it to nginx's own
+`$request_id`, 32 hex characters it makes for each request. A proxy other than nginx must do the same: set the header
+itself, to 32 hex characters, and drop the client's.
+
 The template needs nginx 1.25.1 or later, for `http2 on;`. A distribution's own package may be older: Ubuntu 24.04
 ships 1.24.0, on which `nginx -t` fails at that line. In that case install nginx from nginx.org's packages
 ([installation instructions](https://nginx.org/en/linux_packages.html)).
@@ -168,8 +176,9 @@ ships 1.24.0, on which `nginx -t` fails at that line. In that case install nginx
    not work with it.
 3. Keep `client_max_body_size` equal to `DURE_MAX_REQUEST_BODY_BYTES` and `proxy_read_timeout` above
    `DURE_REQUEST_TIME_LIMIT_S`.
-4. Check the syntax: `deploy/nginx/check.sh` runs `nginx -t` on the template in a container laid out this way, with
-   a throwaway certificate. On the host itself, run `nginx -t` after installing the file.
+4. Check the template: `deploy/nginx/check.sh` runs `nginx -t` on it in a container laid out this way, with a
+   throwaway certificate, and then sends one request through that proxy to see that the upstream gets nginx's own
+   request id and not the one the client sent. On the host itself, run `nginx -t` after installing the file.
 5. Open only 443 (and 80, which the template refuses) in the host firewall. Port 8000 stays closed: it listens on
    loopback anyway.
 
@@ -258,16 +267,43 @@ journalctl -u dure-mem | grep -cFf <(printf '%s\n' "$TOKEN")
 
 ## Logs
 
-- **nginx access log**: the `dure_mem` format writes the method, the path without its query string, the status and
-  the timing. No header value.
+- **nginx access log**: the `dure_mem` format writes the method, the path without its query string, the status, the
+  timing and the request id. No header value.
 - **nginx error log**: at `warn`, never `debug`; the debug log writes every request header. Some errors write the
   whole request line, query string included, for example when the engine is down or a body is too large. The
   template refuses a request with a query string on every path at the server level, before the body size check and
   before any location, so no error line holds one. The path itself is still logged, in both logs. The engine never
   reads a token from the URL; tell clients to send it only in the `Authorization` header.
-- **The engine**: `dure-serve` logs to standard error, which systemd keeps in the journal. Authentication failures go
-  to the `dure_mem.security` log with a reason code and a token id, never the token. The engine does not write an
-  access log of its own; the proxy keeps one.
+- **The engine**: `dure-serve` logs to standard error, which systemd keeps in the journal. It does not write an
+  access log of its own; the proxy keeps one. Every log line, the HTTP server's and a library's included, starts the
+  same way:
+
+  ```text
+  2000-01-01 00:00:00,000 WARNING dure_mem.security [0123456789abcdef0123456789abcdef]: auth rejected: TOKEN_INVALID token_id=None path='/mcp'
+  ```
+
+  the time, the level, the logger, the request id in brackets, and the message. The later lines of a traceback, or of
+  a message of several lines, follow without that start.
+  - **Levels.** `DURE_LOG_LEVEL` (default `INFO`) sets the level of the engine's loggers (`dure_mem` and below) and
+    the HTTP server's (`uvicorn`). Every library logs at `WARNING` whatever the setting, because at `INFO` the MCP SDK
+    and the HTTP client write a line for every request. The engine writes no line for a request that succeeds. A setting above `WARNING` drops lines an operator needs:
+    at `ERROR` the authentication failures and the requests refused by the request cap or cut off by the time limit
+    are no longer logged, and at `CRITICAL` neither is the line about a startup failure, which is then only printed.
+  - **Named logs.** Authentication failures go to `dure_mem.security` with a reason code and a token id, never the
+    token, and so does a token check that could not run. Requests refused by the request cap or cut off by the time
+    limit go to `dure_mem.http`.
+  - **The request id.** It is the proxy's `$request_id`, which the access log has too, so
+    `journalctl -u dure-mem | grep <id>` and a grep of the access log find the same request. The engine uses the
+    header only when it is 32 hex characters. Otherwise, and for a request that did not come through the proxy, it
+    makes an id of its own, which is in no access log. Every line logged while the engine handles a request has
+    that request's id. A line written outside any request has `-`: at startup, or when the HTTP server refuses a
+    request it cannot parse. That last line can instead have the id of an earlier request on the same connection,
+    when that request had a large body; the proxy does not pass such bytes on. When the request cap refuses many requests in a short time, one line stands for all of
+    them (`refused=N`) and has the id of one. The id is not sent back to the client in 0.1.
+  - **A startup failure** is logged at `ERROR` (`dure-serve stopped before serving: exit_status=2 reason=...`) and then
+    printed as `dure-serve: <reason>`, so the journal has the reason twice, once with a time and a level. A wrong
+    command-line argument is the exception: the argument parser prints the usage and the reason and ends the process
+    itself, with its own exit status 2, before `dure-serve` reads any setting, so nothing is logged.
 
 ## Issuing and handing over tokens
 

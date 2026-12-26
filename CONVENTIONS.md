@@ -45,7 +45,7 @@ Allowed imports inside `dure_mem`:
 - **Missing and hidden look the same.** A caller who may not see a record gets the same answer as for a record that does not exist.
 - **Tokens are stored as digests only.** The plaintext is shown once when it is issued and is never logged or kept.
 - **No secrets in output.** Tokens, passwords and connection strings with credentials stay out of logs, reprs, error messages and tracebacks. Mark such fields `field(repr=False)`.
-- **Authentication failures are generic to the caller.** The caller gets a plain 401. The reason goes to the security log in the message text, not only in `extra`, so the default log format keeps it.
+- **Authentication failures are generic to the caller.** The caller gets a plain 401. The reason goes to the security log (see [Logging](#logging)) in the message text.
 
 ## Functions and classes
 
@@ -171,12 +171,84 @@ When an abstraction stays:
 
 - **Catch by class.** When failures differ by exception class, use one `try` with several `except` clauses. Do not tell them apart by message text.
 - **Catch the documented base class** for a failure, not the one subclass you happened to see. For example, a transport failure in `httpx2` is any `httpx2.RequestError`, not only the `ConnectError` a test happened to raise.
-- **Never send raw exception text to a caller.** An unexpected exception becomes a generic message to the caller and a full traceback in the server log.
+- **Never send raw exception text to a caller.** An unexpected exception becomes a generic message to the caller and a line in the server log; [Logging](#logging) says when that line may carry a traceback.
 - **Keep caller errors and server bugs apart.** A bug in our code must not come back as `INVALID_ARGUMENT`.
 - **No secrets in messages.** When a library's message can contain one, drop it with `raise ... from None` and keep the useful fields (such as `sqlstate`) on our own exception. Do not redact by replacing the secret in the text; it misses copies and garbles the rest.
 - **Do not swallow errors.** Log or re-raise. A failure that cannot be handled reaches the caller as an error, not as a default value.
 - **Bound every wait and retry.** A server-provided delay such as `Retry-After` is clamped to a maximum.
 - **Command-line tools catch expected errors** and exit with a short message and a documented exit code. A traceback is for bugs only.
+
+## Logging
+
+### Print or log
+
+- **Only the two commands print**: `adapters/cli.py` and `adapters/mcp/server.py`. Standard output is a command's result; standard error is the one-line reason before it stops with a documented exit status. Everything else in the package logs. ruff's `T20` enforces it, in `tests/` as well, with a per-file ignore for those two files. `scripts/` is exempt as well: a script is a command, and what it prints is its result.
+- **`dure-serve` also logs the reason it prints** when it stops before serving, at ERROR, so the line has a time and a level in the journal. It is the same text on the same stream, so the log holds nothing the printed line does not. The reason is text the command wrote for the operator: a setting that cannot be read, a role the database check refused, a failed connection, or a fixed sentence when the HTTP server could not start. Two of these need an exemption from the rules under [Content](#content), because the line logs their message: the settings' `ValueError`, and `DbConnectError`, whose message can end with the driver's text about the host. Neither can quote a row. A new reason passed to `_stop` must meet the same test.
+
+### Setup
+
+- **One function configures logging**, `configure_logging` in `adapters/mcp/server.py`, and `dure-serve` calls it before anything else, so every line it writes has the one format. Left to the server's construction, the root logger would be configured by the MCP SDK, which does so when it finds no handler there.
+- **One handler, on the root logger, writing to standard error.** No file or network handler: the host keeps the stream (systemd's journal, a container's log).
+- **Libraries log at WARNING; the engine at the `DURE_LOG_LEVEL` setting** (default INFO). `dure_mem` and `uvicorn` follow the setting. The root logger is at WARNING, and no other logger is given a level.
+- **Nothing else configures logging**: no handler, level or `basicConfig` in a module, and the `dure` operator commands configure none.
+
+### Naming
+
+- **`logger = logging.getLogger(__name__)`** at the top of the module.
+- **A named channel** is a logger with a fixed name that an operator can select or route on its own. These are all of them:
+
+  | Channel | Variable | What it carries |
+  |---|---|---|
+  | `dure_mem.security` | `security_log` | Authentication failures, with the reason code and the token id, and token checks that could not run. |
+  | `dure_mem.http` | `http_log` | Requests the entry refuses or cuts off: the request cap and the time limit. |
+
+  A new channel is added to this table and to the deployment guide in the same change.
+
+### Levels
+
+| Level | Meaning |
+|---|---|
+| DEBUG | Detail for someone reading the code. Off by default. |
+| INFO | Lifecycle: the server started or stopped, the pool closed. |
+| WARNING | A failure the engine handled, or a degraded mode: a retry, a refused request, a setting that turns a protection off. |
+| ERROR | A row that could not be written, an outcome that is unknown, or a bug. |
+
+- **No line per request on the success path.** The proxy keeps the access log.
+
+### Content
+
+- **Fields go in the message text as `key=value`**, never only in `extra`: the format writes the message, and `extra` would be dropped.
+- **Pass arguments, do not format**: `logger.warning("... limit=%s", limit)`, not an f-string.
+- **`%r` for any string a client or a provider chose**, such as a path or a model id, so a newline in it cannot start a second line.
+- **Never log** recorded text, a prompt or a model's answer, a token, a connection string, or a database driver's message. A driver's message about a statement can quote the values of a row. The one exception is the driver's text about a failed connection in the reason `dure-serve` logs when it stops before serving (see [Print or log](#print-or-log)).
+- **For an exception, log its class name and, when it has one, its sqlstate; not `str(e)`.** This rule does not apply to an error type whose message every raiser builds only from fixed text plus codes and identifiers (an error code, a role or table name, a purpose, a number the engine measured). Such a type derives from `errors.LogSafeError`, and its message may be logged. To add a type, derive it from that class and add it to the list in `tests/test_log_safe_errors.py`; this document does not list them.
+- **A store error is not such a type.** Nothing holds every place that raises one to that test, so log its class and sqlstate. The driver's error can also be its cause, which matters for the next rule.
+- **A traceback (`exc_info`, `logger.exception`) only where no exception in the chain can carry recorded text**: the chain includes each `__cause__` and `__context__`. Where one can, log the class name and say what failed.
+
+### Request id
+
+Every line logged while the app handles a request carries that request's id, and one logged in a run of work that has no request carries the run's. A line has `-` in the id's place when it is written outside both: at startup, or by the HTTP server before the app has the request (a request it cannot parse) or after the app has answered it. Such a line of the HTTP server's can instead carry the id of an earlier request on the same connection, when that request had a body larger than the server's read buffer; no line of the engine's own does. When the request cap refuses many requests in a short time it writes one line for all of them, with their count, under the id of the request that caused the line.
+
+- **The proxy makes the id** (nginx's `$request_id`) and sends it in `X-Request-Id`; it never passes on a value from the client. The outermost of the app's middlewares puts it in the context variable `ports.request_id.REQUEST_ID`.
+- **The engine accepts only 32 hex characters.** A missing header, two headers, or any other value is replaced with an id the engine makes. So the engine does not rely on the proxy: whatever sent the request, nothing but 32 hex characters reaches a log line through the id.
+- **The id stays set when the app raises**, so the line the HTTP server then writes about the exception carries it.
+- **A filter on the handler adds the id to each line**, not a filter on a logger: a logger's filter does not see a record that propagates up from a child logger.
+- **Work outside a request sets an id of its own at its start**, with `ports.request_id.run_id`, replacing any it inherited: an asyncio task copies the context it was created in, so a run started from inside a request would otherwise log under that request's id. The id has the kind of work as a prefix (`retry-...`, `job-...`), which a request's id never has.
+- **The id is not sent back to the caller in 0.1**, with an answer of any status.
+- **The id does not replace the fields of a line.** A line about a record still names the record id, the org and the purpose: a record can be worked on long after its request ended, and the record id is what joins those lines.
+
+### Records and logs
+
+- **Audit, decision and ledger rows are the record.** A log line does not repeat what a row holds.
+- **Log when a row could not be written**, at ERROR, with the fields the row would have held that are safe to log.
+- **A log line cannot be deleted by a targeted delete**, which is why recorded text stays out of it.
+
+### Testing log lines
+
+- **Read log lines with `caplog`, filtered by logger name**, and check `getMessage()` and `exc_text`.
+- **Each ERROR line has a test** that reaches it.
+- **A test that nothing leaks first shows that its input would have leaked**, as the Tests section below asks of every such test.
+- **The tests of the setup itself read standard error with `capsys`**: configuring replaces the root's handlers, pytest's among them. `tests/conftest.py` undoes the configuration after every test.
 
 ## Configuration
 

@@ -3,6 +3,7 @@
 
 import logging
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -27,6 +28,7 @@ from dure_mem.domain.tokens import IssuedToken
 from dure_mem.errors import DbConnectError
 from dure_mem.infra.postgres import connection, role_check
 from tests.db import DbUnderTest
+from tests.logging_state import ENGINE_FORMAT, LOG_TIME, root_handler_formats, root_without_handlers
 from tests.mcp_http_client import HEADERS, INITIALIZE, apost, serving
 
 SERVE_ENV = (
@@ -37,8 +39,11 @@ SERVE_ENV = (
     "DURE_MAX_REQUEST_BODY_BYTES",
     "DURE_REQUEST_TIME_LIMIT_S",
     "DURE_MAX_CONCURRENT_REQUESTS",
+    "DURE_LOG_LEVEL",
     "WEB_CONCURRENCY",
 )
+# The start of a line the engine's handler writes: the time, then the level, the logger and the request id.
+SERVER_LOGGER = "dure_mem.adapters.mcp.server"
 # The dure_app password the test databases use.
 APP_PASSWORD = "dure-app-test-password"
 
@@ -127,6 +132,8 @@ def test_serve_serves_one_process_on_the_loopback_bind_with_the_settings(
         False,
         False,
     )
+    # No logging configuration of uvicorn's own: its lines go through the engine's handler.
+    assert config.log_config is None
     assert statuses == {"token": 200, "no token": 401, "other host": 421}
     # One worker whatever WEB_CONCURRENCY says, and the server got this far for each value.
     assert config.workers == 1
@@ -210,15 +217,125 @@ def test_serve_stops_with_exit_2_on_a_bad_setting_and_names_it(
 
 
 def test_serve_warns_at_startup_of_a_request_time_limit_that_leaves_a_chat_call_no_time(
-    env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, caplog: pytest.LogCaptureFixture
+    env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The warning comes before the database is reached, so an unreachable one is enough here."""
     env.setenv("DURE_DB_URL", "postgresql://dure_app@127.0.0.1:1/dure?connect_timeout=1")
     env.setenv("DURE_REQUEST_TIME_LIMIT_S", "4")
-    with caplog.at_level(logging.WARNING, logger="dure_mem.adapters.mcp.server"):
-        assert server.main([]) == 5
-    (warning,) = [r.getMessage() for r in caplog.records if r.name == "dure_mem.adapters.mcp.server"]
-    assert warning.startswith("DURE_REQUEST_TIME_LIMIT_S=4.0 is not above the 5.0 s a chat call needs")
+    assert server.main([]) == 5
+    (warning,) = [line for line in capsys.readouterr().err.splitlines() if f" WARNING {SERVER_LOGGER} " in line]
+    assert re.match(
+        LOG_TIME + rf" WARNING {SERVER_LOGGER} \[-\]: DURE_REQUEST_TIME_LIMIT_S=4\.0 is not above the 5\.0 s a chat call"
+        " needs",
+        warning,
+    )
+
+
+BAD_LOG_LEVEL = "invalid server settings: DURE_LOG_LEVEL must be one of DEBUG, INFO, WARNING, ERROR, CRITICAL, got 'LOUD'"
+
+
+def logged_before_printed(err: str, status: int, reason: str) -> bool:
+    """Standard error has one log record of the stop, with this status and a reason that starts so, and after it
+    the one printed line with that reason."""
+    lines = err.splitlines()
+    start = re.escape(f" ERROR {SERVER_LOGGER} [-]: dure-serve stopped before serving: exit_status={status} reason=")
+    (logged,) = [n for n, line in enumerate(lines) if re.match(LOG_TIME + start + re.escape(reason), line)]
+    (printed,) = [n for n, line in enumerate(lines) if line.startswith(f"dure-serve: {reason}")]
+    return logged < printed
+
+
+@pytest.mark.parametrize(
+    ("setting", "status", "reason"),
+    [
+        (("DURE_PORT", "0"), 2, "invalid server settings: DURE_PORT must be between 1 and 65535, got 0"),
+        (("DURE_LOG_LEVEL", "LOUD"), 2, BAD_LOG_LEVEL),
+        (("DURE_PORT", "8000"), 5, "cannot connect to dure_app@127.0.0.1:1/dure: "),
+    ],
+    ids=["bad-setting", "bad-log-level", "no-database"],
+)
+@pytest.mark.usefixtures("fake_uvicorn")
+def test_a_startup_failure_is_a_log_record_before_it_is_the_printed_reason(
+    env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], setting: tuple[str, str], status: int, reason: str
+) -> None:
+    env.setenv("DURE_DB_URL", "postgresql://dure_app@127.0.0.1:1/dure?connect_timeout=1")
+    env.setenv(*setting)
+    assert server.main([]) == status
+    assert logged_before_printed(capsys.readouterr().err, status, reason)
+
+
+def test_serve_configures_logging_before_it_builds_the_server(
+    fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn
+) -> None:
+    """The MCP SDK configures a root logger that has no handler when its server is built."""
+    formats: list[list[str | None]] = []
+    build_app = server.build_app
+
+    def noting(*args: object, **kwargs: object) -> FastAPI:
+        formats.append(root_handler_formats())
+        return build_app(*args, **kwargs)  # pyright: ignore[reportArgumentType] - passed on as given
+
+    env.setenv("DURE_DB_URL", fresh_db.app_url)
+    env.setattr(server, "build_app", noting)
+    assert server.main([]) == 0
+    assert formats == [[ENGINE_FORMAT]]
+
+
+@pytest.mark.parametrize("argv", [["--help"], ["--workers", "2"]], ids=["help", "wrong-argument"])
+def test_serve_configures_logging_before_it_reads_its_arguments(argv: list[str]) -> None:
+    with root_without_handlers():
+        with pytest.raises(SystemExit):
+            _ = server.main(argv)
+        formats = root_handler_formats()
+    assert formats == [ENGINE_FORMAT]
+
+
+@pytest.mark.parametrize(
+    ("value", "engine_level"),
+    [(None, logging.INFO), ("", logging.INFO), ("debug", logging.DEBUG), ("ERROR", logging.ERROR)],
+    ids=["unset", "empty", "debug", "error"],
+)
+def test_serve_logs_the_engine_at_the_level_setting_and_libraries_at_warning(
+    fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, value: str | None, engine_level: int
+) -> None:
+    levels: list[tuple[int, int]] = []
+
+    async def note(_app: FastAPI) -> None:
+        levels.append((logging.getLogger().level, logging.getLogger("dure_mem").level))
+
+    fake_uvicorn.exercise = note
+    env.setenv("DURE_DB_URL", fresh_db.app_url)
+    if value is not None:
+        env.setenv("DURE_LOG_LEVEL", value)
+    assert server.main([]) == 0
+    assert levels == [(logging.WARNING, engine_level)]
+
+
+@pytest.mark.parametrize(("libraries_at_info", "session_lines"), [(False, 0), (True, 1)], ids=["as-served", "at-info"])
+def test_a_served_request_writes_no_library_info_line(  # noqa: PLR0913, PLR0917 - four fixtures and the case
+    fresh_db: DbUnderTest,
+    env: pytest.MonkeyPatch,
+    fake_uvicorn: FakeUvicorn,
+    capsys: pytest.CaptureFixture[str],
+    libraries_at_info: bool,
+    session_lines: int,
+) -> None:
+    """With stateless HTTP the MCP SDK logs "Terminating session: None" at INFO for every request. The at-info case
+    puts the root logger back at INFO for the same request, to show that the line is there to be left out."""
+    token = issue_admin_token(fresh_db, env, capsys)
+    env.setenv("DURE_DB_URL", fresh_db.app_url)
+    statuses: list[int] = []
+
+    async def exercise(app: FastAPI) -> None:
+        if libraries_at_info:
+            logging.getLogger().setLevel(logging.INFO)
+        async with serving(app) as client:
+            statuses.append((await apost(client, INITIALIZE, token)).status_code)
+
+    fake_uvicorn.exercise = exercise
+    assert server.main([]) == 0
+    assert statuses == [200]
+    lines = capsys.readouterr().err.splitlines()
+    assert len([line for line in lines if "Terminating session" in line]) == session_lines
 
 
 def test_serve_stops_with_exit_5_when_the_database_cannot_be_reached(
@@ -305,7 +422,14 @@ def test_serve_stops_with_exit_2_when_its_port_is_in_use(
         env.setenv("DURE_DB_URL", fresh_db.app_url)
         env.setenv("DURE_PORT", str(holder.getsockname()[1]))
         assert server.main([]) == 2
-    assert capsys.readouterr().err.endswith("dure-serve: the server could not start; the log line above says why\n")
+    err = capsys.readouterr().err
+    assert logged_before_printed(err, 2, "the server could not start; the log line above says why")
+    lines = err.splitlines()
+    printed = lines.index("dure-serve: the server could not start; the log line above says why")
+    # uvicorn's own line about the port has the engine's format: the time, the level and the logger.
+    (bind_failure,) = [n for n, line in enumerate(lines) if " ERROR uvicorn.error " in line]
+    assert re.match(LOG_TIME + r" ERROR uvicorn\.error \[-\]: \[Errno \d+\] ", lines[bind_failure])
+    assert bind_failure < printed
 
 
 @pytest.mark.parametrize("code", [0, 1, 7, "stopped by a library"], ids=["zero", "one", "seven", "text"])
@@ -328,7 +452,10 @@ def test_serve_stops_with_exit_2_on_a_role_that_is_not_dure_app(
 ) -> None:
     env.setenv("DURE_DB_URL", fresh_db.migrator_url)
     assert server.main([]) == 2
-    assert "unsafe database role" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "unsafe database role" in err
+    (reason,) = [line.removeprefix("dure-serve: ") for line in err.splitlines() if line.startswith("dure-serve: ")]
+    assert logged_before_printed(err, 2, reason)
     assert fake_uvicorn.configs == []
 
 
@@ -348,7 +475,8 @@ def test_serve_stops_with_exit_5_when_the_store_pool_cannot_open(
     env.setenv("DURE_DB_URL", fresh_db.app_url)
     env.setattr(server, "open_pool", unreachable)
     assert server.main([]) == 5
-    assert "cannot connect to dure_app@db.example" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert logged_before_printed(err, 5, "cannot connect to dure_app@db.example: no connection within 5.0 s")
     assert fake_uvicorn.configs == []
 
 

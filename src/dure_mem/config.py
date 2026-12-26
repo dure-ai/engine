@@ -9,7 +9,7 @@ import urllib.parse
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Literal, Self, override
+from typing import Literal, Self, cast, get_args, override
 
 import psycopg
 from psycopg import conninfo
@@ -259,6 +259,13 @@ ALLOWED_ORIGINS_ENV = "DURE_ALLOWED_ORIGINS"
 MAX_REQUEST_BODY_ENV = "DURE_MAX_REQUEST_BODY_BYTES"
 REQUEST_TIME_LIMIT_ENV = "DURE_REQUEST_TIME_LIMIT_S"
 MAX_CONCURRENT_REQUESTS_ENV = "DURE_MAX_CONCURRENT_REQUESTS"
+LOG_LEVEL_ENV = "DURE_LOG_LEVEL"
+
+# The level names of the standard logging module. Not its numbers, and not NOTSET, which would make the engine's
+# loggers inherit the root's WARNING.
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+_LOG_LEVELS: tuple[str, ...] = get_args(LogLevel)
+DEFAULT_LOG_LEVEL: LogLevel = "INFO"
 
 # A model call with less time than this left before its request's time limit is not sent: it would most likely be cut
 # off once sent, and be charged its whole reservation for no answer. A chat answer takes seconds; an embedding
@@ -322,6 +329,9 @@ class ServerSettings:
     a caller waits for a response to start (504 after it); it does not stop every kind of work the request started,
     see adapters/mcp/time_limit.py. max_concurrent_requests bounds the requests in flight at once (503 above it, see
     adapters/mcp/request_cap.py); the default is above the burst of 80 requests a team server is sized for.
+
+    log_level is the level the engine's own loggers and the HTTP server's log at; libraries stay at WARNING. from_env
+    reads the name in any case.
     """
 
     host: str = "127.0.0.1"
@@ -331,6 +341,7 @@ class ServerSettings:
     max_request_body_bytes: int = 4 * 1024 * 1024  # the MCP SDK's own default
     request_time_limit_s: float = 120.0
     max_concurrent_requests: int = 128
+    log_level: LogLevel = DEFAULT_LOG_LEVEL
 
     def __post_init__(self) -> None:
         _refuse(
@@ -358,6 +369,10 @@ class ServerSettings:
                 _below_one_problem(MAX_REQUEST_BODY_ENV, self.max_request_body_bytes),
                 _finite_problem(REQUEST_TIME_LIMIT_ENV, self.request_time_limit_s, ">", 0),
                 _below_one_problem(MAX_CONCURRENT_REQUESTS_ENV, self.max_concurrent_requests),
+                _unless(
+                    self.log_level in _LOG_LEVELS,
+                    f"{LOG_LEVEL_ENV} must be one of {', '.join(_LOG_LEVELS)}, got {self.log_level!r}",
+                ),
             ],
         )
 
@@ -393,6 +408,7 @@ class ServerSettings:
             max_request_body_bytes=_env_number(MAX_REQUEST_BODY_ENV, int, defaults.max_request_body_bytes),
             request_time_limit_s=_env_number(REQUEST_TIME_LIMIT_ENV, float, defaults.request_time_limit_s),
             max_concurrent_requests=_env_number(MAX_CONCURRENT_REQUESTS_ENV, int, defaults.max_concurrent_requests),
+            log_level=_env_log_level(defaults.log_level),
         )
 
 
@@ -400,6 +416,16 @@ def _env_list(name: str) -> tuple[str, ...]:
     """A comma-separated list. An empty entry stays in, so validation reports it rather than dropping a typo."""
     raw = os.environ.get(name) or None
     return () if raw is None else tuple(item.strip() for item in raw.split(","))
+
+
+def _env_log_level(default: LogLevel) -> LogLevel:
+    """The level name in upper case, as logging spells it; operators also write it in lower case, as uvicorn does.
+    Text that is not a level's name is passed on as it was written, so that ServerSettings, which refuses it, reports
+    what the operator wrote."""
+    raw = os.environ.get(LOG_LEVEL_ENV) or None
+    if raw is None:
+        return default
+    return cast(LogLevel, raw.upper() if raw.upper() in _LOG_LEVELS else raw)
 
 
 def _env_number[N: (int, float), D](name: str, parse: Callable[[str], N], default: D) -> N | D:

@@ -47,7 +47,10 @@ STARTUP_S = 10.0
 @asynccontextmanager
 async def served(app: ASGIApp) -> AsyncGenerator[int]:
     """app under uvicorn on 127.0.0.1, in this test's event loop; yields the port."""
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", access_log=False))
+    # log_config=None, as dure-serve passes it: uvicorn's own configuration would put handlers on its loggers for the
+    # rest of the test run.
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", access_log=False, log_config=None)
+    server = uvicorn.Server(config)
     async with anyio.create_task_group() as tg:
         tg.start_soon(server.serve)
         with anyio.fail_after(STARTUP_S):

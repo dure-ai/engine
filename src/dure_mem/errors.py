@@ -23,6 +23,20 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Literal, assert_never
 
+# ---- The errors whose message may be written to the log.
+
+
+class LogSafeError(Exception):
+    """An error whose message may be logged as it is (str(e)), not only its class.
+
+    A type derives from this only when every place that raises it builds the message from fixed text plus codes and
+    identifiers: an error code, a role, table or constraint name, a purpose, a number the engine measured. Never from a
+    string a client or a provider sent, recorded text, a secret, or another library's message. For any other error
+    the log gets the class name and, when there is one, the sqlstate. tests/test_log_safe_errors.py lists the types
+    that derive from it.
+    """
+
+
 # ---- Startup refusals: an exit status of dure-serve or a dure command.
 
 
@@ -52,8 +66,9 @@ class DbConnectError(Exception):
         return cls(message, retryable=not permanent, sqlstate=sqlstate)
 
 
-class DbRoleError(Exception):
-    """The runtime database role holds more power than the app may have, so startup stops."""
+class DbRoleError(LogSafeError):
+    """The runtime database role holds more power than the app may have, so startup stops. Each problem is fixed text
+    with the names of roles, privileges and tables."""
 
     def __init__(self, problems: Sequence[str]) -> None:
         # A copy, so the caller changing its list later does not change this error.
@@ -93,14 +108,15 @@ class LlmUnavailableError(Exception):
         self.reason: LlmFailureReason = reason
 
 
-class NoTimeForCallError(Exception):
+class NoTimeForCallError(LogSafeError):
     """A model call was not made, or not retried after a 429, because the request's time limit leaves less time than
     the call needs. That call is not charged: it sent nothing, or only requests answered 429. A call made before it in
     the same request, such as the extraction before a judging call, keeps its charge.
 
     Not an LlmUnavailableError: the provider did not fail, the request ran short. The pipeline does not queue the record
     for judging; it ends the record's lease, as for a cancelled request, so the same text sent again takes it over at
-    once, and the caller is told NOT_ENOUGH_TIME. purpose names the call that was not made (extract, judge, embed).
+    once, and the caller is told NOT_ENOUGH_TIME. purpose names the call that was not made (extract, judge, embed);
+    detail is fixed text, with the seconds that were left when the call was not started.
     """
 
     def __init__(self, purpose: str, detail: str) -> None:
