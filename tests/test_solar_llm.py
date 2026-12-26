@@ -5,7 +5,7 @@ import hmac
 import json
 import logging
 import math
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import cast
@@ -17,6 +17,7 @@ import pytest
 from dure_mem.config import CHAT_MIN_SECONDS_LEFT, LlmSettings, UpstageEndpoint
 from dure_mem.domain.gates import quote_span
 from dure_mem.domain.models import Condition, ScopeRef
+from dure_mem.domain.proposals import Verdict
 from dure_mem.errors import LlmUnavailableError, NoTimeForCallError
 from dure_mem.infra.upstage import pricing
 from dure_mem.infra.upstage.fake import FakeLlm
@@ -36,7 +37,6 @@ from dure_mem.ports.llm import (
     LlmComparisonResult,
     LlmPort,
     RationaleCode,
-    Verdict,
 )
 from tests.redirect_servers import RedirectServers, serving_redirects
 from tests.solar_doubles import (
@@ -126,10 +126,18 @@ def json_schema(sent: Sent) -> JsonObject:
     return json_object(json_object(sent.body["response_format"])["json_schema"])
 
 
-def solar(r: Rig, *, base_url: str = "https://api.upstage.ai/v1", **settings: object) -> SolarLlm:
-    """A SolarLlm on r's PaidCalls; settings are LlmSettings fields other than the endpoint."""
+def solar(
+    r: Rig,
+    prompt_hmac: Callable[[bytes], bytes] = PROMPT_HMAC,
+    /,
+    *,
+    base_url: str = "https://api.upstage.ai/v1",
+    **settings: object,
+) -> SolarLlm:
+    """A SolarLlm on r's PaidCalls that hashes its prompts with prompt_hmac; settings are LlmSettings fields other
+    than the endpoint."""
     defaults = LlmSettings(UpstageEndpoint(API_KEY, base_url=base_url), budget_usd=None)
-    return SolarLlm(replace(defaults, **settings), calls=r.calls, prompt_hmac=PROMPT_HMAC)
+    return SolarLlm(replace(defaults, **settings), calls=r.calls, prompt_hmac=prompt_hmac)
 
 
 def client(
@@ -696,13 +704,33 @@ async def test_a_lone_surrogate_in_the_answer_is_an_invalid_response():
     assert e.value.reason == "invalid_response"
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"claims": [{"claim_text": "no deploy \\u0000", "quote_text": "q", "conditions": []}], "unclaimed_sentences": []}',
+        '{"claims": [{"claim_text": "c", "quote_text": "q", "conditions": [{"key": "k\\u0000", "value": "v", "quote_text": "q"}]}], "unclaimed_sentences": []}',
+        '{"claims": [{"claim_text": "c", "quote_text": "q", "conditions": [{"key": "k", "value": "v\\u0000", "quote_text": "q"}]}], "unclaimed_sentences": []}',
+        '{"claims": [], "unclaimed_sentences": ["Lunch\\u0000."]}',
+        '{"claims": [], "unclaimed_sentences": [], "note\\u0000": 1}',
+    ],
+    ids=["claim", "condition-key", "condition-value", "unclaimed-sentence", "a-name"],
+)
+async def test_a_nul_in_the_answer_is_an_invalid_response(raw: str):
+    """A database text holds no NUL. A candidate stored with one would fail its record's transaction, and again
+    for every request that judges the record after it, since the model answers the same."""
+    llm, _ = client(Script(ok(None, raw_content=raw)))
+    with pytest.raises(LlmUnavailableError) as e:
+        await llm.extract_claims("text", previous_text=None, scope=SCOPE)
+    assert (e.value.reason, "content has a NUL character" in str(e.value)) == ("invalid_response", True)
+
+
 def with_failing_ledger(response: HttpResponse | Exception) -> tuple[SolarLlm, Rig]:
     async def failing_ledger(row: LedgerRow) -> None:
         # A database error can repeat the failing row, prompt_hmac included.
         raise ConnectionError(f"DETAIL: Failing row contains ({row.prompt_hmac!r})")
 
     r = rig(Script(response), now=NOW, ledger=failing_ledger)
-    return SolarLlm(LlmSettings(UpstageEndpoint("test-key"), budget_usd=None), calls=r.calls, prompt_hmac=lambda b: b"keyed-hash"), r
+    return solar(r, lambda b: b"keyed-hash"), r
 
 
 async def test_a_failing_ledger_keeps_a_paid_answer_and_logs_the_row_without_the_hmac(caplog: pytest.LogCaptureFixture):
@@ -1082,7 +1110,7 @@ async def test_calls_per_org_are_limited_and_other_orgs_are_not_held_up():
     async with anyio.create_task_group() as tg:
         await start_calls(tg, llm, ["org-a"] * 5 + ["org-b"] * 2, results)
         assert gate.in_flight == {"org-a": 2, "org-b": 2}  # the other three org-a calls wait for a slot
-        gate.release.set()
+        gate.blocker.release()
     assert not any(isinstance(result, Exception) for result in results)
     assert len(results) == 7
     assert gate.peak == {"org-a": 2, "org-b": 2}
@@ -1100,7 +1128,7 @@ async def test_a_call_waiting_for_its_org_slot_holds_no_reservation():
         assert r.budget.reserved_usd == pytest.approx(one_call)
         await start_calls(tg, llm, ["org-b"], results)
         assert gate.in_flight == {"org-a": 1, "org-b": 1}
-        gate.release.set()
+        gate.blocker.release()
     assert not any(isinstance(result, Exception) for result in results)
 
 
@@ -1111,7 +1139,7 @@ async def test_calls_across_orgs_are_limited_per_api_key():
     async with anyio.create_task_group() as tg:
         await start_calls(tg, llm, ["org-a", "org-a", "org-b", "org-b"], results)
         assert gate.total == 3  # the fourth call waits for a key slot
-        gate.release.set()
+        gate.blocker.release()
     assert not any(isinstance(result, Exception) for result in results)
     assert gate.peak_total == 3
 
@@ -1126,7 +1154,7 @@ async def test_a_call_waiting_for_its_org_slot_holds_no_key_slot():
         assert gate.total == 1  # the other org-a calls wait for org-a's slot
         await start_calls(tg, llm, ["org-b"], results)
         assert gate.in_flight == {"org-a": 1, "org-b": 1}  # org-b gets the free key slot
-        gate.release.set()
+        gate.blocker.release()
     assert not any(isinstance(result, Exception) for result in results)
 
 
@@ -1141,7 +1169,7 @@ async def test_a_call_waiting_for_a_key_slot_holds_no_reservation():
         await start_calls(tg, llm, ["org-1", "org-2"], results)
         assert gate.total == 1
         assert r.budget.reserved_usd == pytest.approx(one_call)
-        gate.release.set()
+        gate.blocker.release()
     assert not any(isinstance(result, Exception) for result in results)
 
 
@@ -1158,7 +1186,7 @@ async def test_a_call_that_waits_for_its_slot_across_a_price_change_is_priced_at
         await start_calls(tg, llm, ["org-a"], results)  # holds org-a's slot until the gate opens
         await start_calls(tg, llm, ["org-a"], results)  # has asked for org-a's slot, and waits
         now[0] = after  # the price changes while it waits
-        gate.release.set()
+        gate.blocker.release()
     assert not any(isinstance(result, Exception) for result in results)
     assert {row.price_table_id: row.estimated_usd for row in r.rows} == pytest.approx({
         "solar-mini-4-5/promo-2026-12": (1000 * 0.01 + 200 * 0.04) / 1e6,
@@ -1175,7 +1203,7 @@ async def test_budget_counts_calls_still_in_flight():
     async with anyio.create_task_group() as tg:
         await start_calls(tg, llm, ["org-1", "org-2"], results)
         assert gate.total == 1  # the second call was refused without reaching the transport
-        gate.release.set()
+        gate.blocker.release()
     refused = [result for result in results if isinstance(result, LlmUnavailableError)]
     assert [e.reason for e in refused] == ["budget_exceeded"]
     assert r.budget.spent_usd > 0
@@ -1200,7 +1228,7 @@ async def test_a_call_counts_once_while_its_ledger_row_is_written():
         assert r.budget.reserved_usd == 0
         assert r.budget.spent_usd == pytest.approx(actual)
         results.append(await judge_for(llm, "org-1"))
-        ledger.release.set()
+        ledger.blocker.release()
     assert not any(isinstance(result, Exception) for result in results)
     assert len(ledger.rows) == 2
     assert r.budget.spent_usd == pytest.approx(2 * actual)
@@ -1212,7 +1240,7 @@ async def test_a_failing_prompt_hmac_fails_before_anything_is_sent():
 
     script = Script(ok(judge()))
     r = rig(script, now=NOW, cap=1.0)
-    llm = SolarLlm(LlmSettings(UpstageEndpoint(API_KEY), budget_usd=None), calls=r.calls, prompt_hmac=failing_hmac)
+    llm = solar(r, failing_hmac)
     with pytest.raises(RuntimeError):
         await llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
     assert script.sent == []

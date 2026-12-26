@@ -2,7 +2,6 @@
 on the database."""
 
 from collections.abc import Callable, Collection
-from typing import LiteralString
 
 import psycopg
 import pytest
@@ -49,19 +48,11 @@ async def attach(  # noqa: PLR0913 - the transaction's arguments and the call's
         return await uow.revision_sources.attach(lease, revision_ids)
 
 
-def sources(seeded: Seeded, revision_id: int) -> list[int]:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        row = conn.execute(
-            "SELECT source_record_ids FROM knowledge_revisions WHERE revision_id = %s", (revision_id,)
-        ).fetchone()
-    assert row is not None
-    found: list[int] = row[0]
+def sources(seeded: Seeded, revision_id: int) -> object:
+    [(found,)] = seeded.db.query(
+        "SELECT source_record_ids FROM knowledge_revisions WHERE revision_id = %s", revision_id
+    )
     return found
-
-
-def change(seeded: Seeded, statement: LiteralString, *params: object) -> None:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        _ = conn.execute(statement, params)
 
 
 # Attaching
@@ -78,7 +69,7 @@ async def test_the_record_is_added_to_the_sources_of_the_revision(store: PgStore
 
 async def test_the_sources_a_revision_already_has_are_kept(store: PgStore, seeded: Seeded) -> None:
     revision = seeded.revisions[TEAM_A]
-    change(seeded, "UPDATE knowledge_revisions SET source_record_ids = '{901,902}' WHERE revision_id = %s", revision)
+    seeded.db.execute("UPDATE knowledge_revisions SET source_record_ids = '{901,902}' WHERE revision_id = %s", revision)
     lease = await leased(store)
 
     _ = await attach(store, lease, [revision])
@@ -123,15 +114,14 @@ def close_at_a_new_release(seeded: Seeded, revision: int) -> None:
 
 
 def hold(seeded: Seeded, revision: int) -> None:
-    change(
-        seeded,
+    seeded.db.execute(
         "UPDATE knowledge_revisions SET status = 'held', hold_reason = 'quote_lost' WHERE revision_id = %s",
         revision,
     )
 
 
 def retract(seeded: Seeded, revision: int) -> None:
-    change(seeded, "UPDATE knowledge_revisions SET status = 'retracted' WHERE revision_id = %s", revision)
+    seeded.db.execute("UPDATE knowledge_revisions SET status = 'retracted' WHERE revision_id = %s", revision)
 
 
 @pytest.mark.parametrize("no_longer_current", [close_at_a_new_release, hold, retract])
@@ -193,7 +183,7 @@ async def test_a_record_that_is_no_longer_collected_attaches_nothing(
     revision = seeded.revisions[TEAM_A]
     lease = await leased(store)
     # Only the status changes, so the lease would still match a check that read nothing else.
-    change(seeded, "UPDATE raw_records SET ingest_status = %s WHERE record_id = %s", status, lease.record_id)
+    seeded.db.execute("UPDATE raw_records SET ingest_status = %s WHERE record_id = %s", status, lease.record_id)
 
     attached = await attach(store, lease, [revision])
 
@@ -225,12 +215,10 @@ async def test_the_record_stays_locked_until_the_transaction_ends(store: PgStore
 
 
 def record_state(seeded: Seeded, record_id: int) -> tuple[object, ...]:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        row = conn.execute(
-            "SELECT ingest_status, next_retry_at, provenance FROM raw_records WHERE record_id = %s", (record_id,)
-        ).fetchone()
-    assert row is not None
-    return tuple(row)
+    [row] = seeded.db.query(
+        "SELECT ingest_status, next_retry_at, provenance FROM raw_records WHERE record_id = %s", record_id
+    )
+    return row
 
 
 async def test_an_attached_record_is_judged_and_remembered_as_attached(store: PgStore, seeded: Seeded) -> None:
@@ -244,7 +232,9 @@ async def test_an_attached_record_is_judged_and_remembered_as_attached(store: Pg
 
 async def test_marking_keeps_what_the_record_already_remembers(store: PgStore, seeded: Seeded) -> None:
     lease = await leased(store)
-    change(seeded, """UPDATE raw_records SET provenance = '{"source": "cli"}' WHERE record_id = %s""", lease.record_id)
+    seeded.db.execute(
+        """UPDATE raw_records SET provenance = '{"source": "cli"}' WHERE record_id = %s""", lease.record_id
+    )
 
     async with store.write_tx(caller()) as uow:
         _ = await uow.records.mark_attached(lease)

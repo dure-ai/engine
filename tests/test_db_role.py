@@ -54,9 +54,10 @@ def _public_tables(conn: Connection) -> list[str]:
 
 def test_migrations_apply_twice_to_an_empty_database(empty_db: DbUnderTest) -> None:
     with psycopg.connect(empty_db.migrator_url) as conn:
-        assert apply_migrations(conn, SQL_DIR) == ["001_init_v0_1.sql", "002_embedding_model.sql", "003_admin_tool.sql"]
+        names = ["001_init_v0_1.sql", "002_embedding_model.sql", "003_change_set_reasons.sql", "004_admin_tool.sql"]
+        assert apply_migrations(conn, SQL_DIR) == names
         first = _public_tables(conn)
-        assert apply_migrations(conn, SQL_DIR) == ["001_init_v0_1.sql", "002_embedding_model.sql", "003_admin_tool.sql"]
+        assert apply_migrations(conn, SQL_DIR) == names
         second = _public_tables(conn)
     assert "releases" in first
     assert second == first
@@ -82,12 +83,11 @@ def test_001_has_no_password() -> None:
 
 
 def test_dure_app_role_attributes(fresh_db: DbUnderTest) -> None:
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        row = conn.execute(
-            "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolinherit, rolbypassrls"
-            " FROM pg_roles WHERE rolname = 'dure_app'"
-        ).fetchone()
-    assert row == (True, False, False, False, False, False)
+    rows = fresh_db.query(
+        "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolinherit, rolbypassrls"
+        " FROM pg_roles WHERE rolname = 'dure_app'"
+    )
+    assert rows == [(True, False, False, False, False, False)]
 
 
 @pytest.mark.parametrize("table", APPEND_ONLY_TABLES)
@@ -194,8 +194,7 @@ def test_verify_db_role_lists_a_stray_grant_next_to_a_role_attribute(
 )
 def test_verify_db_role_stops_an_extra_privilege(fresh_db: DbUnderTest, grant: LiteralString, problem: str) -> None:
     # Table grants live in this test's database only, so they do not leak into other tests.
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        conn.execute(grant)
+    fresh_db.execute(grant)
     with psycopg.connect(fresh_db.app_url) as conn, pytest.raises(DbRoleError) as caught:
         verify_db_role(conn)
     assert problem in caught.value.problems

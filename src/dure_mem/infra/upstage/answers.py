@@ -6,6 +6,7 @@ from types import MappingProxyType
 from typing import TypeGuard, TypeIs, cast
 
 from dure_mem.domain.models import Condition
+from dure_mem.domain.proposals import Verdict
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.upstage.prompts import RATIONALE_CODES, VERDICTS
 from dure_mem.ports.llm import (
@@ -13,7 +14,6 @@ from dure_mem.ports.llm import (
     Inconsistency,
     LlmComparisonResult,
     RationaleCode,
-    Verdict,
 )
 
 # Model output quoted in an error message is cut to this length: it derives from the source text.
@@ -34,7 +34,22 @@ def content_object(content: str) -> Mapping[str, object]:
         _ = json.dumps(fields, ensure_ascii=False).encode()
     except UnicodeEncodeError:
         raise LlmUnavailableError("invalid_response", "content has a lone surrogate") from None
+    if _holds_nul(fields):
+        # A database text holds no NUL. Stored, the answer would fail its record's transaction, and again for every
+        # request that judges the record after it: the model gives the same answer.
+        raise LlmUnavailableError("invalid_response", "content has a NUL character")
     return fields
+
+
+def _holds_nul(value: object) -> bool:
+    """Whether a NUL is in any string of a JSON value, the names of its objects included."""
+    if isinstance(value, str):
+        return "\x00" in value
+    if (items := _array(value)) is not None:
+        return any(_holds_nul(item) for item in items)
+    if (fields := _fields(value)) is not None:
+        return any(_holds_nul(name) or _holds_nul(field) for name, field in fields.items())
+    return False
 
 
 def extract_result(data: Mapping[str, object]) -> tuple[tuple[ExtractedClaimDraft, ...], tuple[str, ...]]:

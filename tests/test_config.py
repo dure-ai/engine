@@ -6,7 +6,6 @@ number. ServerSettings reads the deployment host, origin and request limits, kee
 value that could never match or would turn a limit off. Each settings object names every problem in one error."""
 
 import math
-import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
@@ -23,6 +22,7 @@ from dure_mem.config import (
     ServerSettings,
     UpstageEndpoint,
 )
+from tests.redaction import SECRET, assert_hidden, error_texts
 
 # The settings called the way untyped input reaches them, so a test can pass a value of the wrong type.
 untyped_endpoint = cast(Callable[..., UpstageEndpoint], UpstageEndpoint)
@@ -34,7 +34,6 @@ SPLIT = "postgresql://app:pa@ss@db.internal:5432/dure"
 
 
 AMBIGUOUS = "<ambiguous database url: percent-encode @, / and ? anywhere in the url>"
-SECRET = "s3cret-Pa55word-xyz"
 
 
 def _db_settings(url: DbUrl) -> DbSettings:
@@ -138,7 +137,7 @@ def test_database_settings_refuse_a_password_that_is_not_utf8_without_echoing_it
         kind.build(url)
 
     assert str(caught.value) == f"{kind.env} is not a usable database url: <unparseable database url>"
-    assert SECRET not in "".join(traceback.format_exception(caught.value))
+    assert_hidden(*error_texts(caught.value))
     assert repr(url) == "DbUrl('<unparseable database url>')"
 
 
@@ -688,13 +687,165 @@ def test_an_endpoint_takes_https_or_plain_http_to_a_loopback_host(base_url: str)
 
 
 @pytest.mark.parametrize(
-    "base_url",
-    [" https://api.upstage.ai/v1", "https://api.upstage.ai/v1\n", "https://api.upstage.ai/v1\t"],
-    ids=["leading-space", "trailing-newline", "trailing-tab"],
+    ("base_url", "where"),
+    [
+        (" https://api.upstage.ai/v1", "at character 1 of 26"),
+        ("https://api.upstage.ai/v1\n", "at character 26 of 26"),
+        ("https://api.upstage.ai/v1\t", "at character 26 of 26"),
+        ("https://api .upstage.ai/v1", "at character 12 of 26"),
+        ("https://api.upstage.ai/v1 /chat", "at character 26 of 31"),
+        ("https://api.upstage.ai/\tv1", "at character 24 of 26"),
+        ("https://api.upstage.ai\n/v1", "at character 23 of 26"),
+        ("https://api\u00a0.upstage.ai/v1", "at character 12 of 26"),
+    ],
+    ids=[
+        "leading-space",
+        "trailing-newline",
+        "trailing-tab",
+        "space-in-host",
+        "space-in-path",
+        "tab-inside",
+        "newline-inside",
+        "no-break-space-in-host",
+    ],
 )
-def test_an_endpoint_refuses_a_base_url_with_whitespace_around_it(base_url: str) -> None:
-    with pytest.raises(ValueError, match="whitespace around it"):
+def test_an_endpoint_refuses_a_base_url_with_whitespace_anywhere_and_says_where(base_url: str, where: str) -> None:
+    with pytest.raises(ValueError) as caught:
         UpstageEndpoint("test-key", base_url=base_url)
+    assert str(caught.value) == f"invalid Upstage endpoint: base_url has whitespace in it, {where}"
+
+
+@pytest.mark.parametrize(
+    ("base_url", "problem"),
+    [
+        ("https://user:s3cret/v1", "base_url has a port that is not a number, after the host 'user'"),
+        (
+            "http://other.example/v1?api_key=sk-123",
+            ("base_url must be an https URL (http only to a loopback host), "
+            "got the scheme http and the host 'other.example'"),
+        ),
+        (
+            "https://api.upstage.ai:99999/v1?api_key=sk-123",
+            "base_url has a port that is out of the range 0 to 65535, after the host 'api.upstage.ai'",
+        ),
+        ("https://api.upstage.ai/v1?api_key=sk-123 ", "base_url has whitespace in it, at character 41 of 41"),
+        (
+            "https://api.upstage.ai/v1?api_key=sk-123\u200b",
+            ("base_url has a character that is not printable, such as a control or zero-width character: "
+            "U+200B at character 41 of 41"),
+        ),
+        (
+            "https://[::1/v1?api_key=sk-123",
+            "base_url cannot be read as a URL: check the host and any brackets around it",
+        ),
+        (
+            "sk-123://api.upstage.ai/v1",
+            ("base_url must be an https URL (http only to a loopback host), "
+            "got another scheme and the host 'api.upstage.ai'"),
+        ),
+        ("sk-123", "base_url must be an https URL (http only to a loopback host), got no scheme and the host ''"),
+    ],
+    ids=[
+        "after-the-host",
+        "in-query-of-plain-http",
+        "in-query-with-bad-port",
+        "in-query-with-whitespace",
+        "in-query-with-zero-width",
+        "in-query-of-unreadable",
+        "as-scheme",
+        "alone",
+    ],
+)
+def test_an_endpoint_keeps_a_secret_written_without_an_at_sign_out_of_every_message(
+    base_url: str, problem: str
+) -> None:
+    with pytest.raises(ValueError) as caught:
+        UpstageEndpoint("test-key", base_url=base_url)
+    message = str(caught.value)
+    assert message == f"invalid Upstage endpoint: {problem}"
+    assert "s3cret" not in message
+    assert "sk-123" not in message
+
+
+AT_SIGN_PROBLEM = (
+    "invalid Upstage endpoint: base_url has an @ (as written, as %40, or as a character that reads as one), "
+    "which a URL reader takes as the end of user info; the URL is not shown because user info may hold a secret"
+)
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    ["https://user:pass@host/v1", "https://user@host/v1", "https://:pass@host/v1", "https://@host/v1"],
+    ids=["name-and-password", "name-only", "password-only", "empty"],
+)
+def test_an_endpoint_refuses_a_base_url_with_user_info_and_keeps_the_url_out_of_the_message(base_url: str) -> None:
+    with pytest.raises(ValueError) as caught:
+        UpstageEndpoint("test-key", base_url=base_url)
+    message = str(caught.value)
+    assert message == AT_SIGN_PROBLEM
+    assert base_url not in message
+    assert "pass" not in message
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://user:s3cret@host /v1",
+        " https://user:s3cret@host/v1",
+        "https://user:s3cret@host/\x00v1",
+        "https://user:s3cret@[::1",
+        "https://user:s3cret@host:99999/v1",
+        "http://user:s3cret@other.example/v1",
+        "ftp://user:s3cret@host/v1",
+    ],
+    ids=["space-inside", "space-around", "control", "unreadable", "bad-port", "plain-http", "other-scheme"],
+)
+def test_an_endpoint_keeps_user_info_out_of_the_message_when_the_url_has_another_problem_too(base_url: str) -> None:
+    with pytest.raises(ValueError) as caught:
+        UpstageEndpoint("test-key", base_url=base_url)
+    assert str(caught.value) == AT_SIGN_PROBLEM
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    ["https://api.upstage.ai/v1/@team", "https://api.upstage.ai/v1?next=a@b", "https://api.upstage.ai\\@other.example/v1"],
+    ids=["in-path", "in-query", "after-a-backslash"],
+)
+def test_an_endpoint_refuses_an_at_sign_anywhere_in_a_base_url(base_url: str) -> None:
+    with pytest.raises(ValueError) as caught:
+        UpstageEndpoint("test-key", base_url=base_url)
+    assert str(caught.value) == AT_SIGN_PROBLEM
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://user:s3cret\uff20other.example/v1",
+        "https://user:s3cret\ufe6bother.example/v1",
+        "https://user:s3cret%40other.example/v1",
+        "https://user:s3cret\uff05\uff14\uff10other.example/v1",
+        "https://api.upstage.ai/v1/%40team",
+    ],
+    ids=["fullwidth", "small", "percent-encoded", "fullwidth-percent-encoded", "percent-encoded-in-path"],
+)
+def test_an_endpoint_refuses_an_at_sign_in_another_spelling_and_keeps_the_url_out_of_the_message(
+    base_url: str,
+) -> None:
+    with pytest.raises(ValueError) as caught:
+        UpstageEndpoint("test-key", base_url=base_url)
+    message = str(caught.value)
+    assert message == AT_SIGN_PROBLEM
+    assert "s3cret" not in message
+
+
+def test_an_endpoint_names_a_bad_key_together_with_user_info_and_shows_neither() -> None:
+    with pytest.raises(ValueError) as caught:
+        UpstageEndpoint("has space", base_url="https://user:s3cret@host/v1")
+    assert str(caught.value) == (
+        "invalid Upstage endpoint: the API key has whitespace, control or non-ASCII characters: "
+        "check UPSTAGE_API_KEY; base_url has an @ (as written, as %40, or as a character that reads as one), "
+        "which a URL reader takes as the end of user info; the URL is not shown because user info may hold a secret"
+    )
 
 
 @pytest.mark.parametrize(
@@ -713,7 +864,7 @@ def test_an_endpoint_names_a_url_that_cannot_be_read_together_with_a_bad_key(bas
         UpstageEndpoint("", base_url=base_url)
     assert str(caught.value) == (
         "invalid Upstage endpoint: the API key is empty: check UPSTAGE_API_KEY; "
-        f"base_url cannot be read as a URL, got {base_url!r}"
+        "base_url cannot be read as a URL: check the host and any brackets around it"
     )
 
 

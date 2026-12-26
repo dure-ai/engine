@@ -13,9 +13,10 @@ from httpx2 import AsyncClient
 from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.record_tool import add_record_tool
 from dure_mem.adapters.mcp.server import create_app
+from dure_mem.app import proposal_service
 from dure_mem.app.ingest_service import IngestService, Judged, RecordOutcome
 from dure_mem.config import ServerSettings
-from dure_mem.domain.models import CallerPrincipal, ScopeRef
+from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac
 from dure_mem.domain.tokens import Scope
 from dure_mem.infra.hash_embedder import HashEmbedder
@@ -157,6 +158,65 @@ async def test_the_proposing_step_gets_the_candidates_as_they_were_judged(
     assert [(c.candidate.draft, c.comparison.verdict) for c in judged.candidates] == [(CLAIM, "new")]
 
 
+@pytest.fixture
+async def proposing_client(
+    world: World, audit: MemoryAudit, ingest: IngestService, pg_store: PgStore
+) -> AsyncIterator[AsyncClient]:
+    """The tool with the step that stores the proposal, not its stand-in."""
+    mcp = DureMCPServer(audit)
+    add_record_tool(mcp, ingest, partial(proposal_service.propose, pg_store, HmacKey("test-diff-key-1", b"d" * 32)))
+    async with serving(create_app(world.verifier, mcp)) as c:
+        yield c
+
+
+async def test_a_recorded_text_is_answered_with_the_proposal_stored_for_it(
+    proposing_client: AsyncClient, world: World, fresh_db: DbUnderTest
+) -> None:
+    result = answer(await call(proposing_client, world.issue(scopes=WRITER), {"text": TEXT}))
+
+    [(change_set_id, record_id, digest)] = fresh_db.query(
+        "SELECT change_set_id, record_id, encode(diff_hmac, 'hex') FROM change_sets WHERE status = 'pending'"
+    )
+    [(claim_id,)] = fresh_db.query("SELECT claim_id FROM candidate_claims")
+    # The world's org holds no knowledge, so the claim is new and the judge was not asked.
+    assert result == {
+        "outcome": "needs_decision",
+        "reason": "auto_mode_off",
+        "reasons": ["auto_mode_off"],
+        "record_id": record_id,
+        "change_set_id": change_set_id,
+        "release_id": None,
+        "diff_hash": f"hmac-sha256:{digest}",
+        "effective_confidence": 1.0,
+        "threshold_used": None,
+        "candidates": [
+            {
+                "claim_id": claim_id,
+                "claim_text": CLAIM.claim_text,
+                "quote_text": TEXT,
+                "conditions": [],
+                "verdict": "new",
+                "confidence": 1.0,
+                "inconsistency": None,
+                "target_revision_id": None,
+                "target_quote_text": None,
+            }
+        ],
+    }
+
+
+async def test_the_same_text_sent_again_gets_the_same_proposal(
+    proposing_client: AsyncClient, world: World, fresh_db: DbUnderTest
+) -> None:
+    token = world.issue(scopes=WRITER)
+    first = answer(await call(proposing_client, token, {"text": TEXT}))
+
+    second = answer(await call(proposing_client, token, {"text": TEXT}))
+
+    assert (first["outcome"], second) == ("needs_decision", first)
+    assert fresh_db.query("SELECT count(*) FROM change_sets") == [(1,)]
+
+
 async def test_a_record_that_only_repeats_a_revision_is_answered_without_a_proposal(
     world: World, audit: MemoryAudit, pg_store: PgStore, fresh_db: DbUnderTest, propose: Proposing
 ) -> None:
@@ -168,8 +228,7 @@ async def test_a_record_that_only_repeats_a_revision_is_answered_without_a_propo
     async with serving(create_app(world.verifier, mcp)) as c:
         result = answer(await call(c, world.issue(scopes=WRITER), {"text": TEXT}))
 
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        sources = conn.execute("SELECT source_record_ids FROM knowledge_revisions").fetchall()
+    sources = fresh_db.query("SELECT source_record_ids FROM knowledge_revisions")
     assert {k: v for k, v in result.items() if k != "record_id"} == {
         "outcome": "dedup_attached",
         "reason": None,
@@ -204,8 +263,7 @@ async def test_a_proposing_step_that_fails_is_logged_with_the_record_id_and_not_
     async with serving(create_app(world.verifier, mcp)) as c:
         result = await call(c, world.issue(scopes=WRITER), {"text": TEXT})
 
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        stored = conn.execute("SELECT record_id FROM raw_records").fetchall()
+    stored = fresh_db.query("SELECT record_id FROM raw_records")
     # The MCP SDK logs the traceback on its own logger; only the engine's own lines are checked here.
     lines = [
         (r.getMessage(), r.exc_info)
@@ -315,8 +373,7 @@ async def test_an_argument_that_names_an_owner_is_refused_and_stores_nothing(
     # The owner of a record's scope comes from the token. No argument names one, so a forged one is not read.
     result = await call(client, world.issue(scopes=WRITER), {"text": TEXT, "owner_id": "team-b"})
 
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        stored = conn.execute("SELECT record_id FROM raw_records").fetchall()
+    stored = fresh_db.query("SELECT record_id FROM raw_records")
     assert (error_code(result), stored) == ("INVALID_ARGUMENT", [])
 
 
@@ -333,12 +390,12 @@ async def test_an_empty_text_is_an_invalid_argument(client: AsyncClient, world: 
 
 
 async def test_a_deleted_text_gets_suppressed_content(client: AsyncClient, world: World, fresh_db: DbUnderTest) -> None:
-    with psycopg.connect(fresh_db.migrator_url) as conn:
-        _ = conn.execute(
-            "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, content_hmac, hmac_key_id,"
-            " ingest_status) VALUES ('org-1', 'team', 'team-a', 'mcp_record', %s, %s, 'tombstoned')",
-            [content_hmac(KEY.secret, TEXT), KEY.key_id],
-        )
+    fresh_db.execute(
+        "INSERT INTO raw_records (org_id, scope_type, owner_id, source_kind, content_hmac, hmac_key_id,"
+        " ingest_status) VALUES ('org-1', 'team', 'team-a', 'mcp_record', %s, %s, 'tombstoned')",
+        content_hmac(KEY.secret, TEXT),
+        KEY.key_id,
+    )
 
     result = await call(client, world.issue(scopes=WRITER), {"text": TEXT})
 
@@ -394,5 +451,4 @@ async def test_a_request_that_hits_the_time_limit_while_proposing_ends_the_lease
 
 def record_state(db: DbUnderTest) -> list[tuple[object, ...]]:
     """(status, whether the lease has ended) of each record."""
-    with psycopg.connect(db.migrator_url) as conn:
-        return conn.execute("SELECT ingest_status, next_retry_at <= now() FROM raw_records").fetchall()
+    return db.query("SELECT ingest_status, next_retry_at <= now() FROM raw_records")

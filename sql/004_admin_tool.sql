@@ -1,6 +1,6 @@
--- sql/003_admin_tool.sql: memory_admin, the tool an admin uses to review records that wait for judging, and the index
+-- sql/004_admin_tool.sql: memory_admin, the tool an admin uses to review records that wait for judging, and the index
 -- of the job that retries them.
--- Run as the migration role (the table owner), after 001 and 002. Running it twice raises no error.
+-- Run as the migration role (the table owner), after 001 to 003. Running it twice raises no error.
 --
 -- A call refused at the tool entry is written to decision_audit_log with its tool name, so the tool CHECK must name
 -- every tool the server registers. The constraint is replaced with the same list plus memory_admin; existing rows

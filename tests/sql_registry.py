@@ -141,7 +141,14 @@ REGISTRY: tuple[Entry, ...] = (
             " a revision that already says the same. Its org is the caller's; the store checks it against the caller"
             " again, and attaches only through the record's lease and within the record's own scope."
         ),
-        allowed_callers=frozenset({"adapters/mcp/record_tool.py", "adapters/mcp/server.py", "app/judging_retry.py"}),
+        allowed_callers=frozenset(
+            {
+                "adapters/mcp/record_tool.py",
+                "adapters/mcp/server.py",
+                "app/judging_retry.py",
+                "app/proposal_service.py",
+            }
+        ),
         tests=("tests/test_judging.py", "tests/test_dedup_attach.py", "tests/test_judging_retry.py"),
     ),
     Entry(

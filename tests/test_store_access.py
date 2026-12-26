@@ -1,6 +1,7 @@
 """What the store admits, what its repositories return, and what it never puts in a session setting."""
 
 from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
 from typing import cast
 
@@ -195,6 +196,7 @@ async def test_a_unit_of_work_offers_no_way_to_end_its_transaction(store: PgStor
         "commit_release_lock",
         "embed_cache",
         "knowledge",
+        "proposals",
         "records",
         "releases",
         "revision_index",
@@ -219,10 +221,9 @@ async def test_write_tx_releases_the_pointer_lock_at_exit(seeded: Seeded, store:
     async with store.write_tx(caller()) as uow:
         await uow.commit_release_lock()
 
-    with psycopg.connect(seeded.db.migrator_url) as other:
-        row = other.execute("SELECT 1 FROM release_pointers WHERE org_id = 'acme-org' FOR UPDATE NOWAIT").fetchone()
+    rows = seeded.db.query("SELECT 1 FROM release_pointers WHERE org_id = 'acme-org' FOR UPDATE NOWAIT")
 
-    assert row == (1,)
+    assert rows == [(1,)]
 
 
 def _release_window(seeded: Seeded) -> dict[str, int]:
@@ -330,12 +331,11 @@ async def _expired_record_of_dave(seeded: Seeded, store: PgStore) -> Lease:
     scope = ScopeRef("acme-org", "personal", "dave")
     async with store.write_tx(dave) as uow:
         lease = await uow.records.add(NewRecord(scope, "dave", b"\x01" * 32, "test-key-1", "Deploys stop.", None))
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        row = conn.execute(
-            "UPDATE raw_records SET next_retry_at = now() - interval '1 second' RETURNING next_retry_at"
-        ).fetchone()
-    assert row is not None
-    return replace(lease, until=row[0])
+    [(until,)] = seeded.db.query(
+        "UPDATE raw_records SET next_retry_at = now() - interval '1 second' RETURNING next_retry_at"
+    )
+    assert isinstance(until, datetime)
+    return replace(lease, until=until)
 
 
 async def test_admin_review_does_not_let_an_admin_take_over_another_principals_record(
@@ -354,6 +354,5 @@ async def test_admin_review_does_not_let_an_admin_mark_another_principals_record
     async with store.write_tx(with_role(caller(), "admin"), admin_review=True) as uow:
         held = await uow.records.mark_judged(lease)
 
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        status = conn.execute("SELECT ingest_status FROM raw_records").fetchall()
+    status = seeded.db.query("SELECT ingest_status FROM raw_records")
     assert (held, status) == (False, [("collected",)])

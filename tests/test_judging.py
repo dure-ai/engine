@@ -13,6 +13,7 @@ import pytest
 from dure_mem.app.ingest_service import Admitted, IngestService, Judged, JudgedCandidate, RecordOutcome
 from dure_mem.domain.access import may_write, own_scope
 from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, InternalCapability, ScopeRef, ScopeType
+from dure_mem.domain.proposals import Verdict
 from dure_mem.domain.text_norm import embed_text_hmac
 from dure_mem.domain.tokens import Scope
 from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError, NoTimeForCallError
@@ -29,7 +30,6 @@ from dure_mem.ports.llm import (
     Inconsistency,
     LlmCallMeta,
     LlmComparisonResult,
-    Verdict,
 )
 from dure_mem.ports.store import Lease
 from tests.auth_world import MemoryAudit
@@ -223,28 +223,27 @@ def only(result: RecordOutcome | Judged) -> JudgedCandidate:
     return candidate
 
 
-def rows(seeded: Seeded, query: str, *params: object) -> list[tuple[object, ...]]:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        return conn.execute(query, params).fetchall()  # pyright: ignore[reportArgumentType]
-
-
 def sources(seeded: Seeded, revision_id: int) -> object:
-    [(found,)] = rows(seeded, "SELECT source_record_ids FROM knowledge_revisions WHERE revision_id = %s", revision_id)
+    [(found,)] = seeded.db.query(
+        "SELECT source_record_ids FROM knowledge_revisions WHERE revision_id = %s", revision_id
+    )
     return found
 
 
 def record_states(seeded: Seeded) -> list[tuple[object, ...]]:
-    return rows(seeded, "SELECT ingest_status, last_error_code, provenance FROM raw_records ORDER BY record_id")
+    return seeded.db.query("SELECT ingest_status, last_error_code, provenance FROM raw_records ORDER BY record_id")
 
 
 def cached(seeded: Seeded) -> list[tuple[object, ...]]:
-    found = rows(seeded, "SELECT org_id, scope_type, owner_id, model, text_hmac FROM embed_cache ORDER BY created_at")
+    found = seeded.db.query(
+        "SELECT org_id, scope_type, owner_id, model, text_hmac FROM embed_cache ORDER BY created_at"
+    )
     return [(*scope_and_model, bytes(digest)) for *scope_and_model, digest in found]  # pyright: ignore[reportArgumentType]
 
 
 def nothing_written(seeded: Seeded, *revisions: int) -> bool:
     """No cache row, no lineage edge, and no record among the sources of the given revisions."""
-    edges = rows(seeded, "SELECT 1 FROM lineage_edges")
+    edges = seeded.db.query("SELECT 1 FROM lineage_edges")
     return (cached(seeded), edges, [sources(seeded, revision) for revision in revisions]) == (
         [],
         [],
@@ -400,7 +399,7 @@ async def test_a_judged_record_is_handed_on_with_a_fresh_lease(store: PgStore, s
 
     result = proposal(await judge_admitted(service, admitted))
 
-    held = rows(seeded, "SELECT record_id, next_retry_at, ingest_status FROM raw_records")
+    held = seeded.db.query("SELECT record_id, next_retry_at, ingest_status FROM raw_records")
     assert result.lease != admitted.lease
     assert held == [(admitted.record_id, result.lease.until, "collected")]
 
@@ -413,7 +412,7 @@ async def test_the_passage_of_a_proposed_candidate_is_cached_for_the_confirm(sto
     _ = await judge_admitted(service, admitted)
 
     digest = embed_text_hmac(KEY.secret, passage_of(FREEZE_CLAIM, conditions))
-    edges = rows(seeded, "SELECT artifact_type, input_type, input_id FROM lineage_edges")
+    edges = seeded.db.query("SELECT artifact_type, input_type, input_id FROM lineage_edges")
     assert cached(seeded) == [("acme-org", "team", "team-a", HASH_MODEL, digest)]
     assert edges == [("embed_cache", "record", str(admitted.record_id))]
 
@@ -598,7 +597,7 @@ async def test_an_attached_record_is_judged_and_caches_nothing(store: PgStore, s
     _ = await judge(ingest(store, Judge([claim()], says("same"))))
 
     assert record_states(seeded) == [("judged", None, {"dedup_attached": True})]
-    assert (cached(seeded), rows(seeded, "SELECT 1 FROM lineage_edges")) == ([], [])
+    assert (cached(seeded), seeded.db.query("SELECT 1 FROM lineage_edges")) == ([], [])
 
 
 async def test_quotes_that_differ_only_in_white_space_are_the_same_quote(store: PgStore, seeded: Seeded) -> None:
@@ -743,9 +742,7 @@ async def test_a_revision_that_is_replaced_while_the_judge_answers_is_left_for_a
     revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
 
     def retract() -> None:
-        _ = rows(
-            seeded, "UPDATE knowledge_revisions SET status = 'retracted' WHERE revision_id = %s RETURNING 1", revision
-        )
+        seeded.db.execute("UPDATE knowledge_revisions SET status = 'retracted' WHERE revision_id = %s", revision)
 
     result = only(await judge(ingest(store, Judge([claim()], says("same"), before_answer=retract))))
 
@@ -801,9 +798,7 @@ async def test_candidates_that_repeat_one_revision_that_was_replaced_meanwhile_a
     revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
 
     def retract() -> None:
-        _ = rows(
-            seeded, "UPDATE knowledge_revisions SET status = 'retracted' WHERE revision_id = %s RETURNING 1", revision
-        )
+        seeded.db.execute("UPDATE knowledge_revisions SET status = 'retracted' WHERE revision_id = %s", revision)
 
     result = await judge(ingest(store, Judge(TWICE, says("same"), before_answer=retract)))
 
@@ -889,7 +884,7 @@ def take_over(seeded: Seeded) -> Callable[[], None]:
     """Another request takes the record over: the lease the judging request holds no longer matches."""
 
     def change_the_lease() -> None:
-        _ = rows(seeded, "UPDATE raw_records SET next_retry_at = now() + interval '7 minutes' RETURNING 1")
+        seeded.db.execute("UPDATE raw_records SET next_retry_at = now() + interval '7 minutes'")
 
     return change_the_lease
 
@@ -993,7 +988,7 @@ async def test_a_cancel_during_the_commit_that_renews_the_lease_still_ends_it(
 
     await cancel_during_the_renewal(service, admitted, monkeypatch)
 
-    assert rows(seeded, LEASE_STATE) == [("collected", True)]
+    assert seeded.db.query(LEASE_STATE) == [("collected", True)]
 
 
 async def test_a_cancel_during_a_renewal_commit_that_fails_ends_the_lease_held_before(
@@ -1005,7 +1000,7 @@ async def test_a_cancel_during_a_renewal_commit_that_fails_ends_the_lease_held_b
 
     await cancel_during_the_renewal(service, admitted, monkeypatch)
 
-    assert rows(seeded, LEASE_STATE) == [("collected", True)]
+    assert seeded.db.query(LEASE_STATE) == [("collected", True)]
     assert nothing_written(seeded)
 
 
@@ -1093,7 +1088,7 @@ async def test_a_call_refused_for_too_little_time_ends_the_lease_and_queues_noth
 
     # Not queued: the provider did not fail, so the same text sent again takes the record over at once.
     assert e.value.error_code == "NOT_ENOUGH_TIME"
-    assert rows(seeded, LEASE_STATE) == [("collected", True)]
+    assert seeded.db.query(LEASE_STATE) == [("collected", True)]
     assert (record_states(seeded), nothing_written(seeded, revision)) == ([("collected", None, {})], True)
 
 
