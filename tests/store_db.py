@@ -40,6 +40,10 @@ TEAMS = ("team-a", "team-b")
 TEST_SETTINGS = PoolSettings(min_size=1, max_size=2, checkout_timeout_s=2.0, lock_timeout_s=0.2)
 # One connection, so the next checkout is certainly the connection the previous transaction used.
 ONE_CONNECTION = PoolSettings(min_size=1, max_size=1, checkout_timeout_s=2.0, lock_timeout_s=0.2)
+# One connection, for a test whose next checkout follows a write cut at its bound. A write cut while its statement
+# waits on a lock closes its connection, so that checkout has to wait for the pool to open another: it gets the
+# default checkout timeout, as the pool's first connection does in open_test_pool.
+ONE_CONNECTION_REOPENED = replace(ONE_CONNECTION, checkout_timeout_s=PoolSettings().checkout_timeout_s)
 
 # The caller the entry audit tests refuse, and how the log line for his refused memory_policy call starts, whatever
 # lost the row.

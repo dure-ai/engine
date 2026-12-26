@@ -27,6 +27,7 @@ from tests.store_db import (
     BOB,
     BOB_ROW_LOST,
     ONE_CONNECTION,
+    ONE_CONNECTION_REOPENED,
     TEST_SETTINGS,
     app_backends_waiting_on_a_lock,
     open_store,
@@ -309,13 +310,15 @@ async def test_a_cancel_while_the_audit_row_is_written_still_leaves_the_row(db: 
 async def test_an_audit_row_that_runs_past_its_bound_fails_and_gives_its_connection_back(
     db: DbUnderTest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(entry_audit, "write_bound_s", short_write_bound)
-    settings = replace(ONE_CONNECTION, lock_timeout_s=3.0)
+    settings = replace(ONE_CONNECTION_REOPENED, lock_timeout_s=3.0)
     async with open_store(db.app_url, settings) as (store, _):
-        audit = pg_entry_audit(store, settings)
+        with monkeypatch.context() as patched:  # the bound is read when the writer is built: only this one is cut
+            patched.setattr(entry_audit, "write_bound_s", short_write_bound)
+            cut_short = pg_entry_audit(store, settings)
         with table_locked(db, "decision_audit_log"), pytest.raises(StoreUnavailableError) as caught:
-            await audit(BOB, "memory_policy", SCOPE_REFUSAL)
-        await audit(BOB, "memory_policy", SCOPE_REFUSAL)  # the one connection is back in the pool
+            await cut_short(BOB, "memory_policy", SCOPE_REFUSAL)
+        # The pool holds one connection at most, so this row is written only if the cut write gave its place back.
+        await pg_entry_audit(store, settings)(BOB, "memory_policy", SCOPE_REFUSAL)
     assert caught.value.retryable is False
     assert str(caught.value) == "the entry audit row did not finish within 0.3 s"
     assert audit_rows(db) == BOB_REFUSED

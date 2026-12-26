@@ -33,6 +33,7 @@ from tests.migration_sql import sql_check_values
 from tests.solar_doubles import Hang, Script, cancel_when_blocked
 from tests.store_db import (
     ONE_CONNECTION,
+    ONE_CONNECTION_REOPENED,
     TEST_SETTINGS,
     app_backends_waiting_on_a_lock,
     end_session_at_commit,
@@ -468,14 +469,16 @@ async def test_a_cancel_while_the_row_is_written_still_stores_it(fresh_db: DbUnd
 async def test_a_row_that_runs_past_its_bound_fails_and_gives_its_connection_back(
     fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(usage_ledger, "write_bound_s", short_write_bound)
-    settings = replace(ONE_CONNECTION, lock_timeout_s=5.0)
+    settings = replace(ONE_CONNECTION_REOPENED, lock_timeout_s=5.0)
     one = await open_test_pool(fresh_db.app_url, settings)
     try:
-        sink = pg_ledger_sink(one, settings)
+        with monkeypatch.context() as patched:  # the bound is read when the writer is built: only this one is cut
+            patched.setattr(usage_ledger, "write_bound_s", short_write_bound)
+            cut_short = pg_ledger_sink(one, settings)
         with table_locked(fresh_db, "llm_usage_ledger"), pytest.raises(StoreUnavailableError) as caught:
-            await sink(ROW)
-        await sink(ROW)  # the one connection is back in the pool
+            await cut_short(ROW)
+        # The pool holds one connection at most, so this row is written only if the cut write gave its place back.
+        await pg_ledger_sink(one, settings)(ROW)
     finally:
         await close_pool(one)
 
