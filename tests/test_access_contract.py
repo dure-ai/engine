@@ -1,8 +1,17 @@
-"""The store's scope filter agrees with can_see_scope for every caller and every one of the 14 buckets.
+"""The access contract, in two parts.
 
-The store's filter is SQL and can_see_scope is Python, written separately, so a mistake in either shows up
-here as a mismatch. Each caller is one test case, and a failure lists the buckets that disagree.
+The store's scope filter agrees with can_see_scope for every caller and every one of the 14 buckets. The store's filter
+is SQL and can_see_scope is Python, written separately, so a mistake in either shows up here as a mismatch. Each caller
+is one test case, and a failure lists the buckets that disagree.
+
+The leak scenarios of tests/leak_scenarios.py find nothing of another scope in what the MCP tools answer, for every
+caller. Permissions are enforced in the app layer only: there is no row policy in the database, so whoever holds the
+server's database credentials is not stopped, and nothing here says otherwise.
 """
+
+import hashlib
+from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
 
@@ -11,8 +20,20 @@ from dure_mem.domain.access import can_see_scope
 from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.infra.hash_embedder import HashEmbedder
 from dure_mem.infra.postgres.uow import PgStore
-from tests.recall_db import RecallSeed
+from tests.leak_scenarios import SCENARIOS, LeakScenario
+from tests.leak_world import (
+    PLAN,
+    LeakWorld,
+    hidden_from,
+    hidden_of_each_kind,
+    leak_callers,
+    leaked,
+    open_leak_world,
+    seen_by,
+)
+from tests.recall_db import TEAM_A, RecallSeed
 from tests.store_db import Seeded, buckets, caller, caller_id, callers
+from tests.untyped import JsonObject
 
 pytestmark = pytest.mark.anyio
 
@@ -94,3 +115,86 @@ async def test_recall_matches_the_oracle(store: PgStore, indexed: dict[int, Scop
 
 def _name(scope: ScopeRef) -> str:
     return f"{scope.org_id}/{scope.scope_type}/{scope.owner_id}"
+
+
+# The scenario set: each file it is written in, with the SHA-256 of its text with "\n" line ends. A change to what a
+# scenario or its check says shows up as a change here too, with its reason in the commit.
+SCENARIO_FILES = {
+    "leak_scenarios.py": "bad176277124b94053d7b72ac607dadd183ffe39f8edc5bc0e92f4eeed49995d",
+    "leak_world.py": "1d4553eb1d7743e13e08b6cb2a9f5c79f11cc14acc271714731cd00b0bd7ec28",
+}
+
+
+@pytest.mark.parametrize(("name", "fixed"), SCENARIO_FILES.items(), ids=SCENARIO_FILES)
+def test_a_file_of_the_scenario_set_has_not_changed(name: str, fixed: str) -> None:
+    text = Path(__file__).with_name(name).read_text(encoding="utf-8")
+
+    assert hashlib.sha256(text.encode()).hexdigest() == fixed, (
+        f"tests/{name} is part of the fixed scenario set and has changed: update its hash here and say why in the commit"
+    )
+
+
+def test_the_set_is_twenty_seven_scenarios_for_eight_callers() -> None:
+    assert [scenario.id for scenario in SCENARIOS] == [f"L{n:02}" for n in range(1, 28)]
+    assert len({(who.org_id, who.principal_id) for who in leak_callers()}) == 8
+
+
+@pytest.mark.parametrize("who", leak_callers(), ids=caller_id)
+def test_the_scenarios_expect_what_the_oracle_lets_each_caller_see(who: CallerPrincipal) -> None:
+    assert set(seen_by(who)) == {scope for scope in buckets() if can_see_scope(who, scope)}
+
+
+@pytest.mark.parametrize("who", leak_callers(), ids=caller_id)
+def test_one_scope_of_each_hidden_kind_is_five_hidden_scopes(who: CallerPrincipal) -> None:
+    kinds = [(scope.org_id == who.org_id, scope.scope_type) for scope in hidden_of_each_kind(who)]
+
+    assert kinds == [(True, "personal"), (True, "team"), (False, "personal"), (False, "team"), (False, "org")]
+    assert set(hidden_of_each_kind(who)) <= set(hidden_from(who))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"items": [{"claim_text": "freeze albatross"}]},
+        {"albatross": 1},
+        {"text": "a line\nalbatross"},
+        {"document": "doc_albatross_1"},
+        {"text": "ALBATROSS"},
+        {"content": [{"type": "text", "text": '{"message": "a line\\nalbatross"}'}]},
+    ],
+    ids=["in-a-list", "as-a-key", "after-a-line-break", "between-underscores", "in-capitals", "in-json-text"],
+)
+def test_a_hidden_word_is_found_wherever_the_answer_holds_it(value: JsonObject) -> None:
+    assert leaked(value, {"albatross", "barracuda"}) == ["albatross"]
+
+
+def test_a_hidden_id_is_found_as_a_number_and_not_inside_another() -> None:
+    assert leaked({"revision_id": 310001, "rev_310002": "3100030"}, {"310001", "310002", "310003"}) == [
+        "310001",
+        "310002",
+    ]
+
+
+@pytest.fixture
+async def leak_world(seeded: Seeded) -> AsyncIterator[LeakWorld]:
+    async with open_leak_world(seeded.db) as opened:
+        yield opened
+
+
+async def test_an_answer_with_something_hidden_fails_the_scenario(leak_world: LeakWorld) -> None:
+    """bob's own answer, checked as if bob might see nothing: every scenario rests on this check."""
+    with pytest.raises(AssertionError, match=f"told bob of acme-org about .*{leak_world.base[TEAM_A].revision_id}"):
+        _ = await leak_world.call(caller(), "memory_recall", {"query": PLAN}, sees=())
+
+
+async def test_a_hidden_text_shown_to_the_model_fails_the_scenario(leak_world: LeakWorld) -> None:
+    """The model compares bob's record with bob's team's passage, checked as if bob might see nothing. The answer holds
+    none of it."""
+    with pytest.raises(AssertionError, match=f"showed the model .*{leak_world.base[TEAM_A].revision_id}"):
+        _ = await leak_world.call(caller(), "memory_record", {"text": "Rollout plan for May."}, sees=())
+
+
+@pytest.mark.parametrize("who", leak_callers(), ids=caller_id)
+@pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda s: f"{s.id}-{s.run.__name__}")
+async def test_no_scenario_leaks(leak_world: LeakWorld, scenario: LeakScenario, who: CallerPrincipal) -> None:
+    await scenario.run(leak_world, who)
