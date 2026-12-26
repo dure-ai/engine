@@ -90,6 +90,7 @@ class BudgetGuard:
         except StoreError as e:
             log.error("LLM budget not settled: %.6f USD may be uncounted (%s: %s)", spent_usd, type(e).__name__, e)
         except Exception as e:  # noqa: BLE001 - as for the ledger row: a bug here must not drop a paid answer
+            # By its class alone: a StoreError's message is written for the log, any other may hold anything.
             log.error("LLM budget not settled: %.6f USD may be uncounted (%s)", spent_usd, type(e).__name__)
         except anyio.get_cancelled_exc_class():
             log.error("LLM budget settling cut off before it was confirmed: %.6f USD may be uncounted", spent_usd)

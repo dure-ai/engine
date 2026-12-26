@@ -106,7 +106,7 @@ class PgBudgetStore:
                     held = BudgetHold(hold_id, key_digest, counted.utc_day)
         except anyio.get_cancelled_exc_class():
             # The hold was written and the cancel arrived during its COMMIT, so it may be there for a call that will
-            # not be made. Where the COMMIT did not go through, there is nothing to release and this changes nothing.
+            # not be made. Where the COMMIT did not go through, there is nothing to release and this counts nothing.
             if held is not None:
                 await self._release(held)
             raise
