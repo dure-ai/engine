@@ -13,12 +13,16 @@ import pytest
 from dure_mem.domain.gates import quote_span
 from dure_mem.domain.text_norm import (
     BlankQuoteError,
+    DiffCondition,
+    DiffItem,
+    DiffSubject,
     JsonValue,
     SurrogateError,
     content_hmac,
     diff_hash_matches,
     diff_hash_text,
     diff_hmac,
+    diff_payload,
     embed_text_hmac,
     fold_whitespace,
     hmac_sha256,
@@ -631,6 +635,140 @@ def test_diff_hmac_changes_with_the_payload() -> None:
 def test_diff_hmac_refuses_names_that_become_equal_in_nfc() -> None:
     with pytest.raises(ValueError, match="two object names are equal"):
         _ = diff_hmac(b"k", {HANGUL_DECOMPOSED: 1, HANGUL_COMPOSED: 2})
+
+
+HOTFIX = DiffCondition("예외", "핫픽스", "장애 대응 핫픽스는 예외로 한다")
+FRIDAY = DiffItem(40, "update", "금요일에는 배포하지 않는다", "금요일에는 배포하지 않는다", (HOTFIX,), 7, "목요일에는 배포하지 않는다")
+SUBJECT = DiffSubject(12, 3, "team", "team-a", None, (FRIDAY,))
+
+
+def _new_item(claim_id: int, conditions: tuple[DiffCondition, ...] = ()) -> DiffItem:
+    return DiffItem(claim_id, "new", "claim", "quote", conditions, None, None)
+
+
+def _subject(*items: DiffItem) -> DiffSubject:
+    return DiffSubject(12, 3, "team", "team-a", None, items)
+
+
+def _condition_keys(payload: JsonValue) -> list[JsonValue]:
+    match payload:
+        case {"items": [{"conditions": [*conditions]}]}:
+            return [condition["key"] for condition in conditions if isinstance(condition, dict)]
+        case _:
+            raise AssertionError("the payload has no single item with conditions")
+
+
+def test_diff_payload_is_the_six_names_and_each_item_as_a_decision_reads_it() -> None:
+    assert diff_payload(SUBJECT) == PAYLOAD
+
+
+def test_diff_payload_of_a_proposal_hashes_to_the_independent_hmac() -> None:
+    assert diff_hmac(KEY, diff_payload(SUBJECT)).hex() == PAYLOAD_DIGEST
+
+
+def test_diff_payload_orders_items_by_claim_id_as_numbers() -> None:
+    payload = diff_payload(_subject(_new_item(10), _new_item(9)))
+    assert payload == {
+        "record_id": 12,
+        "base_release_id": 3,
+        "scope_type": "team",
+        "owner_id": "team-a",
+        "previous_change_set_id": None,
+        "items": [
+            {
+                "claim_id": claim_id,
+                "verdict": "new",
+                "claim_text": "claim",
+                "quote_text": "quote",
+                "conditions": [],
+                "target_revision_id": None,
+                "target_quote_text": None,
+            }
+            for claim_id in (9, 10)
+        ],
+    }
+
+
+def test_diff_payload_refuses_two_items_with_one_claim_id() -> None:
+    with pytest.raises(ValueError, match="claim_id 9 names two items"):
+        _ = diff_payload(_subject(_new_item(9), _new_item(9)))
+
+
+def test_diff_payload_orders_conditions_by_key() -> None:
+    conditions = (DiffCondition("team", "b", "q2"), DiffCondition("role", "a", "q1"))
+    assert _condition_keys(diff_payload(_subject(_new_item(1, conditions)))) == ["role", "team"]
+
+
+def test_diff_payload_orders_conditions_with_one_key_by_value_then_quote() -> None:
+    conditions = (
+        DiffCondition("team", "b", "q1"),
+        DiffCondition("team", "a", "q2"),
+        DiffCondition("team", "a", "q1"),
+    )
+    payload = diff_payload(_subject(_new_item(1, conditions)))
+    assert payload == diff_payload(_subject(_new_item(1, tuple(reversed(conditions)))))
+    match payload:
+        case {"items": [{"conditions": ordered}]}:
+            assert ordered == [
+                {"key": "team", "value": "a", "quote_text": "q1"},
+                {"key": "team", "value": "a", "quote_text": "q2"},
+                {"key": "team", "value": "b", "quote_text": "q1"},
+            ]
+        case _:
+            raise AssertionError("the payload has no single item")
+
+
+def test_diff_payload_orders_condition_keys_as_canonical_json_orders_names() -> None:
+    # U+1F600 is the code units D83D DE00, which come before U+FF5E although the code point comes after it.
+    above_bmp, in_bmp = chr(0x1F600), chr(0xFF5E)
+    conditions = (DiffCondition(in_bmp, "v", "q"), DiffCondition(above_bmp, "v", "q"))
+    assert _condition_keys(diff_payload(_subject(_new_item(1, conditions)))) == [above_bmp, in_bmp]
+
+
+def test_diff_payload_orders_condition_keys_in_nfc() -> None:
+    # Decomposed, the key starts with U+1112 and would come before "가" (U+AC00); composed, it is U+D55C and comes after.
+    conditions = (DiffCondition(HANGUL_DECOMPOSED, "v", "q"), DiffCondition("가", "v", "q"))
+    assert _condition_keys(diff_payload(_subject(_new_item(1, conditions)))) == ["가", HANGUL_COMPOSED]
+
+
+def test_diff_payload_writes_every_string_in_nfc() -> None:
+    item = DiffItem(1, "update", HANGUL_DECOMPOSED, HANGUL_DECOMPOSED, (), 7, HANGUL_DECOMPOSED)
+    assert diff_payload(_subject(item)) == diff_payload(
+        _subject(DiffItem(1, "update", HANGUL_COMPOSED, HANGUL_COMPOSED, (), 7, HANGUL_COMPOSED))
+    )
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        DiffSubject(13, 3, "team", "team-a", None, (FRIDAY,)),
+        DiffSubject(12, 4, "team", "team-a", None, (FRIDAY,)),
+        DiffSubject(12, 3, "personal", "team-a", None, (FRIDAY,)),
+        DiffSubject(12, 3, "team", "team-b", None, (FRIDAY,)),
+        DiffSubject(12, 3, "team", "team-a", 5, (FRIDAY,)),
+        DiffSubject(12, 3, "team", "team-a", None, ()),
+    ],
+    ids=["record", "base release", "scope type", "owner", "previous change set", "items"],
+)
+def test_diff_hash_changes_with_each_part_of_the_proposal(other: DiffSubject) -> None:
+    assert diff_hmac(KEY, diff_payload(other)) != diff_hmac(KEY, diff_payload(SUBJECT))
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        DiffItem(41, "update", FRIDAY.claim_text, FRIDAY.quote_text, (HOTFIX,), 7, FRIDAY.target_quote_text),
+        DiffItem(40, "contradict", FRIDAY.claim_text, FRIDAY.quote_text, (HOTFIX,), 7, FRIDAY.target_quote_text),
+        DiffItem(40, "update", "다른 주장", FRIDAY.quote_text, (HOTFIX,), 7, FRIDAY.target_quote_text),
+        DiffItem(40, "update", FRIDAY.claim_text, "다른 인용", (HOTFIX,), 7, FRIDAY.target_quote_text),
+        DiffItem(40, "update", FRIDAY.claim_text, FRIDAY.quote_text, (), 7, FRIDAY.target_quote_text),
+        DiffItem(40, "update", FRIDAY.claim_text, FRIDAY.quote_text, (HOTFIX,), 8, FRIDAY.target_quote_text),
+        DiffItem(40, "update", FRIDAY.claim_text, FRIDAY.quote_text, (HOTFIX,), 7, None),
+    ],
+    ids=["claim", "verdict", "claim text", "quote", "conditions", "target", "target quote"],
+)
+def test_diff_hash_changes_with_each_part_of_an_item(other: DiffItem) -> None:
+    assert diff_hmac(KEY, diff_payload(_subject(other))) != diff_hmac(KEY, diff_payload(_subject(FRIDAY)))
 
 
 DIGEST = bytes.fromhex("00ff" * 16)

@@ -63,10 +63,9 @@ extend-select = ["B", "SIM", "UP", "PL", "C90", "RUF", "PERF", "PIE", "RET", "S"
     "S106", # the same, passed as arguments
     "S311", # a seeded random.Random makes a run repeatable
 ]
-# The bench is run by hand against a throwaway database on loopback. Every other S rule applies to it, and all of
+# The bench is run by hand and starts its own processes on loopback. Every other S rule applies to it, and all of
 # S applies to the rest of scripts/.
 "scripts/bench_concurrency/**" = [
-    "S105", # the throwaway database's password
     "S310", # urlopen on the health URLs of the processes the bench started
     "S311", # a seeded random.Random makes a run repeatable
     "S603", # the bench starts its own stub, server and load generator

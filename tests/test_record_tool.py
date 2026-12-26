@@ -13,9 +13,10 @@ from httpx2 import AsyncClient
 from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.record_tool import add_record_tool
 from dure_mem.adapters.mcp.server import create_app
+from dure_mem.app import proposal_service
 from dure_mem.app.ingest_service import IngestService, Judged, RecordOutcome
 from dure_mem.config import ServerSettings
-from dure_mem.domain.models import CallerPrincipal, ScopeRef
+from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac
 from dure_mem.domain.tokens import Scope
 from dure_mem.infra.hash_embedder import HashEmbedder
@@ -155,6 +156,65 @@ async def test_the_proposing_step_gets_the_candidates_as_they_were_judged(
     [(_, judged)] = propose.seen
     # The world's org holds no knowledge, so the claim is new.
     assert [(c.candidate.draft, c.comparison.verdict) for c in judged.candidates] == [(CLAIM, "new")]
+
+
+@pytest.fixture
+async def proposing_client(
+    world: World, audit: MemoryAudit, ingest: IngestService, pg_store: PgStore
+) -> AsyncIterator[AsyncClient]:
+    """The tool with the step that stores the proposal, not its stand-in."""
+    mcp = DureMCPServer(audit)
+    add_record_tool(mcp, ingest, partial(proposal_service.propose, pg_store, HmacKey("test-diff-key-1", b"d" * 32)))
+    async with serving(create_app(world.verifier, mcp)) as c:
+        yield c
+
+
+async def test_a_recorded_text_is_answered_with_the_proposal_stored_for_it(
+    proposing_client: AsyncClient, world: World, fresh_db: DbUnderTest
+) -> None:
+    result = answer(await call(proposing_client, world.issue(scopes=WRITER), {"text": TEXT}))
+
+    [(change_set_id, record_id, digest)] = fresh_db.query(
+        "SELECT change_set_id, record_id, encode(diff_hmac, 'hex') FROM change_sets WHERE status = 'pending'"
+    )
+    [(claim_id,)] = fresh_db.query("SELECT claim_id FROM candidate_claims")
+    # The world's org holds no knowledge, so the claim is new and the judge was not asked.
+    assert result == {
+        "outcome": "needs_decision",
+        "reason": "auto_mode_off",
+        "reasons": ["auto_mode_off"],
+        "record_id": record_id,
+        "change_set_id": change_set_id,
+        "release_id": None,
+        "diff_hash": f"hmac-sha256:{digest}",
+        "effective_confidence": 1.0,
+        "threshold_used": None,
+        "candidates": [
+            {
+                "claim_id": claim_id,
+                "claim_text": CLAIM.claim_text,
+                "quote_text": TEXT,
+                "conditions": [],
+                "verdict": "new",
+                "confidence": 1.0,
+                "inconsistency": None,
+                "target_revision_id": None,
+                "target_quote_text": None,
+            }
+        ],
+    }
+
+
+async def test_the_same_text_sent_again_gets_the_same_proposal(
+    proposing_client: AsyncClient, world: World, fresh_db: DbUnderTest
+) -> None:
+    token = world.issue(scopes=WRITER)
+    first = answer(await call(proposing_client, token, {"text": TEXT}))
+
+    second = answer(await call(proposing_client, token, {"text": TEXT}))
+
+    assert (first["outcome"], second) == ("needs_decision", first)
+    assert fresh_db.query("SELECT count(*) FROM change_sets") == [(1,)]
 
 
 async def test_a_record_that_only_repeats_a_revision_is_answered_without_a_proposal(
