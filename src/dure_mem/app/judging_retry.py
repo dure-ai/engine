@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 import anyio
 
-from dure_mem.app.ingest_service import Admitted, IngestService, LeaseHold, Propose, RecordOutcome
+from dure_mem.app.ingest_service import LeaseHold, RecordOutcome
 from dure_mem.domain.models import InternalCapability
 from dure_mem.errors import DureError
 from dure_mem.ports.deadline import REQUEST_DEADLINE
@@ -34,6 +34,8 @@ from dure_mem.ports.store import LEASE_LENGTH, Lease
 logger = logging.getLogger(__name__)
 admin_log = logging.getLogger("dure_mem.admin")
 
+# Runs a leased record again to the end of its judging, as its author, noting every lease it may hold in the LeaseHold.
+type Rerun = Callable[[DueRecord, LeaseHold], Awaitable[RecordOutcome]]
 # Tells an admin that a record waits for them.
 type AdminNotify = Callable[[AdminNotice], Awaitable[None]]
 
@@ -79,14 +81,12 @@ class JudgingRetry:
     def __init__(
         self,
         queue: RetryQueue,
-        ingest: IngestService,
-        propose: Propose,
+        rerun: Rerun,
         notify: AdminNotify,
         settings: RetrySettings | None = None,
     ) -> None:
         self._queue: RetryQueue = queue
-        self._ingest: IngestService = ingest
-        self._propose: Propose = propose
+        self._rerun: Rerun = rerun
         self._notify: AdminNotify = notify
         self._settings: RetrySettings = settings or RetrySettings()
 
@@ -139,7 +139,10 @@ class JudgingRetry:
         try:
             with anyio.move_on_after(limit) as bound:
                 try:
-                    await self._attempt(record, hold)
+                    result = await self._rerun(record, hold)
+                    logger.info(
+                        "judging retry of record %d: %s %s", record.record_id, result.outcome, result.reason or ""
+                    )
                 except Exception as e:  # noqa: BLE001 - logged, and the record waits again
                     if isinstance(e, DureError) and e.error_code == "NOT_ENOUGH_TIME":
                         code = "retry_time_limit"
@@ -154,22 +157,6 @@ class JudgingRetry:
             REQUEST_DEADLINE.reset(deadline)
         if code is not None:
             await self._requeue(capability, hold.leases, code)
-
-    async def _attempt(self, record: DueRecord, hold: LeaseHold) -> None:
-        """The record's run as memory_record runs it after its claim. Every lease judging may
-        hold is kept in hold, so a retry that fails while judging puts the record back whichever of them it holds."""
-        result: RecordOutcome | Admitted = await self._ingest.resume(
-            record.caller, record.lease, record.scope, record.text
-        )
-        if isinstance(result, Admitted):
-            # One hold for judging and the proposal, as memory_record runs them: judging notes the lease it renews.
-            async with self._ingest.holding(record.caller, result.lease) as steps:
-                try:
-                    judged = await self._ingest.judge(record.caller, result, steps)
-                    result = judged if isinstance(judged, RecordOutcome) else await self._propose(record.caller, judged)
-                finally:
-                    hold.leases = (*steps.leases, *hold.leases)
-        logger.info("judging retry of record %d: %s %s", record.record_id, result.outcome, result.reason or "")
 
     async def _requeue(self, capability: InternalCapability, leases: Sequence[Lease], code: RetryCode) -> None:
         record_id = leases[0].record_id

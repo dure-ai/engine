@@ -4,6 +4,7 @@ admin is told, and what keeps two runs, other orgs and other requests apart."""
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import override
 
 import anyio
@@ -11,9 +12,10 @@ import psycopg
 import pytest
 
 from dure_mem.adapters.mcp.entry import DureMCPServer
-from dure_mem.adapters.mcp.server import create_app
+from dure_mem.adapters.mcp.server import create_app, rerun_with
 from dure_mem.app.ingest_service import Admitted, IngestService, Judged, RecordOutcome
 from dure_mem.app.judging_retry import JudgingRetry, RetrySettings, log_admin_notice
+from dure_mem.app.proposal_service import propose
 from dure_mem.domain.models import CallerPrincipal, HmacKey, InternalCapability, ScopeRef, ScopeType
 from dure_mem.domain.tokens import Role, Scope
 from dure_mem.errors import (
@@ -48,6 +50,7 @@ from tests.mcp_http_client import serving
 from tests.store_db import Seeded, caller, open_store
 
 KEY = HmacKey("test-key-1", b"k" * 32)
+DIFF_KEY = HmacKey("test-diff-key-1", b"d" * 32)
 TEXT = "Deploys stop on Thursdays. Hotfixes are the exception."
 QUOTE = "Deploys stop on Thursdays."
 HOTFIX_QUOTE = "Hotfixes are the exception."
@@ -184,7 +187,7 @@ class Rig:
         settings: RetrySettings | None = None,
         embedder: HashEmbedder | None = None,
     ) -> JudgingRetry:
-        return JudgingRetry(PgRetryQueue(self.pool), self.ingest(llm, embedder), judge, self.notices, settings)
+        return JudgingRetry(PgRetryQueue(self.pool), rerun_with(self.ingest(llm, embedder), judge), self.notices, settings)
 
     async def waiting(
         self, failure: LlmFailureReason = "llm_error", who: CallerPrincipal | None = None, scope: ScopeType = "team"
@@ -195,40 +198,37 @@ class Rig:
             raise AssertionError(f"the record does not wait: {result!r}")
         return result.record_id
 
-    def sql(self, query: str, params: Sequence[object] = ()) -> list[tuple[object, ...]]:
-        with psycopg.connect(self.seeded.db.migrator_url) as conn:
-            return conn.execute(query, params).fetchall()  # pyright: ignore[reportArgumentType]
-
     def make_due(self, *record_ids: int) -> None:
-        _ = self.sql(
-            "UPDATE raw_records SET next_retry_at = now() - interval '1 second' WHERE record_id = ANY(%s)"
-            " RETURNING record_id",
-            [list(record_ids)],
+        self.seeded.db.execute(
+            "UPDATE raw_records SET next_retry_at = now() - interval '1 second' WHERE record_id = ANY(%s)",
+            list(record_ids),
         )
 
     def abandon(self, record_id: int) -> None:
         """Leave the record as a request that stopped leaves it: collected, its lease run out."""
-        _ = self.sql(
+        self.seeded.db.execute(
             "UPDATE raw_records SET ingest_status = 'collected', last_error_code = NULL,"
-            " next_retry_at = now() - interval '1 second' WHERE record_id = %s RETURNING record_id",
-            [record_id],
+            " next_retry_at = now() - interval '1 second' WHERE record_id = %s",
+            record_id,
         )
 
     def state(self, record_id: int) -> tuple[object, ...]:
-        [row] = self.sql(
-            "SELECT ingest_status, last_error_code, retry_count FROM raw_records WHERE record_id = %s", [record_id]
+        [row] = self.seeded.db.query(
+            "SELECT ingest_status, last_error_code, retry_count FROM raw_records WHERE record_id = %s", record_id
         )
         return row
 
     def sources(self, revision_id: int) -> object:
-        [(found,)] = self.sql("SELECT source_record_ids FROM knowledge_revisions WHERE revision_id = %s", [revision_id])
+        [(found,)] = self.seeded.db.query(
+            "SELECT source_record_ids FROM knowledge_revisions WHERE revision_id = %s", revision_id
+        )
         return found
 
     def wait_minutes(self, record_id: int) -> int | None:
         """How long until the record is due, in whole minutes; None when it waits for an admin."""
-        [(minutes,)] = self.sql(
+        [(minutes,)] = self.seeded.db.query(
             "SELECT round(extract(epoch FROM next_retry_at - now()) / 60)::int FROM raw_records WHERE record_id = %s",
-            [record_id],
+            record_id,
         )
         return None if minutes is None else int(str(minutes))
 
@@ -291,6 +291,24 @@ async def test_a_retry_whose_candidates_all_drop_ends_judged_without_judging(rig
     await rig.job(llm, judge).visit("acme-org")
 
     assert (judge.seen, rig.state(record_id)) == ([], ("judged", "llm_error", 1))
+
+
+async def test_a_retry_stores_the_records_proposal_as_memory_record_does(rig: Rig) -> None:
+    record_id = await rig.waiting()
+    rig.make_due(record_id)
+    ingest = rig.ingest(StepLlm())
+    rerun = rerun_with(ingest, partial(propose, rig.store, DIFF_KEY))
+
+    await JudgingRetry(PgRetryQueue(rig.pool), rerun, rig.notices).visit("acme-org")
+
+    assert rig.state(record_id)[0] == "judged"
+    [(change_set_id, status)] = rig.seeded.db.query(
+        "SELECT change_set_id, status FROM change_sets WHERE record_id = %s", record_id
+    )
+    assert status == "pending"
+    again = await ingest.record(writer(), TEXT)
+    assert isinstance(again, RecordOutcome)
+    assert (again.outcome, again.record_id, again.change_set_id) == ("needs_decision", record_id, change_set_id)
 
 
 # How long a record waits
@@ -374,7 +392,7 @@ async def test_a_judging_step_that_fails_on_a_retry_waits_its_next_timed_wait(ri
 async def test_a_record_left_by_a_request_refused_for_time_is_retried_without_counting(rig: Rig) -> None:
     with pytest.raises(DureError, match="NOT_ENOUGH_TIME"):
         _ = await rig.ingest(StepLlm(NoTimeForCallError("extract", "test"))).record(writer(), TEXT)
-    [(stored,)] = rig.sql("SELECT record_id FROM raw_records")
+    [(stored,)] = rig.seeded.db.query("SELECT record_id FROM raw_records")
     record_id = int(str(stored))
     judge = Judging(rig.store)
 
@@ -387,7 +405,7 @@ async def test_a_record_a_retry_left_leased_takes_its_next_timed_wait(rig: Rig) 
     record_id = await rig.waiting()
     rig.make_due(record_id)
     judge = Judging(rig.store, before=[RuntimeError("judging broke")])
-    await JudgingRetry(LosingQueue(rig.pool), rig.ingest(StepLlm()), judge, rig.notices).visit("acme-org")
+    await JudgingRetry(LosingQueue(rig.pool), rerun_with(rig.ingest(StepLlm()), judge), rig.notices).visit("acme-org")
     assert rig.state(record_id) == ("collected", "llm_error", 1)
     rig.make_due(record_id)
 
@@ -400,7 +418,7 @@ async def test_a_record_every_retry_leaves_leased_ends_with_an_admin(rig: Rig) -
     record_id = await rig.waiting()
     rig.abandon(record_id)
     judge = Judging(rig.store, before=[RuntimeError("judging broke") for _ in range(10)])
-    job = JudgingRetry(LosingQueue(rig.pool), rig.ingest(StepLlm()), judge, rig.notices)
+    job = JudgingRetry(LosingQueue(rig.pool), rerun_with(rig.ingest(StepLlm()), judge), rig.notices)
 
     # Each round lets a lease run out or a wait pass, whichever the record is in. The retry of the abandoned record is
     # not counted, so four retries end with an admin; ten rounds would let more of them run.
@@ -454,6 +472,13 @@ async def test_a_collected_record_that_is_already_a_source_is_judged_again_and_s
     assert [one.candidate.draft.quote_text for one in judged.candidates] == [HOTFIX_QUOTE]
     assert rig.state(record_id) == ("judged", "abandoned", 0)
     assert rig.sources(revision) == [record_id]
+
+
+async def test_a_request_holds_its_record_for_ten_minutes(rig: Rig) -> None:
+    admitted = await rig.ingest(StepLlm()).record(writer(), TEXT)
+    assert isinstance(admitted, Admitted)
+
+    assert rig.wait_minutes(admitted.record_id) == 10
 
 
 async def test_a_record_a_request_still_holds_is_not_swept(rig: Rig) -> None:
@@ -604,7 +629,7 @@ async def test_a_notice_that_cannot_be_sent_does_not_stop_the_others(
         if len(sent) == 1:
             raise RuntimeError(TEXT)
 
-    job = JudgingRetry(PgRetryQueue(rig.pool), rig.ingest(StepLlm()), Judging(rig.store), notify)
+    job = JudgingRetry(PgRetryQueue(rig.pool), rerun_with(rig.ingest(StepLlm()), Judging(rig.store)), notify)
     with caplog.at_level(logging.ERROR):
         await job.visit("acme-org")
 
@@ -620,9 +645,8 @@ async def test_a_notice_that_cannot_be_sent_does_not_stop_the_others(
 async def test_a_record_whose_author_moved_team_waits_for_an_admin(rig: Rig) -> None:
     record_id = await rig.waiting()
     rig.make_due(record_id)
-    _ = rig.sql(
+    rig.seeded.db.execute(
         "UPDATE principals SET team_id = 'team-b' WHERE org_id = 'acme-org' AND principal_id = 'bob'"
-        " RETURNING principal_id"
     )
     judge = Judging(rig.store)
 
@@ -705,7 +729,7 @@ async def test_an_org_whose_visit_fails_does_not_stop_the_next(rig: Rig) -> None
     record_id = await rig.waiting(who=writer(org="globex-org"))
     rig.make_due(record_id)
 
-    await JudgingRetry(AcmeDown(rig.pool), rig.ingest(StepLlm()), Judging(rig.store), rig.notices).visit_all()
+    await JudgingRetry(AcmeDown(rig.pool), rerun_with(rig.ingest(StepLlm()), Judging(rig.store)), rig.notices).visit_all()
 
     assert rig.state(record_id)[0] == "judged"
 
@@ -812,7 +836,7 @@ async def test_a_visit_that_cannot_list_the_orgs_is_logged_and_does_not_raise(
         async def orgs(self) -> list[str]:
             raise RuntimeError("down")
 
-    job = JudgingRetry(Down(rig.pool), rig.ingest(StepLlm()), Judging(rig.store), Notices())
+    job = JudgingRetry(Down(rig.pool), rerun_with(rig.ingest(StepLlm()), Judging(rig.store)), Notices())
 
     with caplog.at_level(logging.ERROR):
         await job.visit_all()

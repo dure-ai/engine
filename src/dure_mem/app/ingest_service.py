@@ -495,24 +495,49 @@ class IngestService:
             return _taken_over(lease.record_id)
         return RecordOutcome("queued_for_judging", lease.record_id, reason=_QUEUED_REASON[reason])
 
-    async def resume(self, caller: CallerPrincipal, lease: Lease, scope: ScopeRef, text: str) -> RecordOutcome | Admitted:
-        """Run a stored record that lease holds up to judging again, as record() does after its claim: the judging retry
-        job calls it as the record's author once it has leased a record that waits. It refuses and checks nothing that
-        record() checks before storing: the record is already stored, in caller's own scope, and its writes still go
-        through the store's own scope checks. A model call that fails puts the record back to wait, and one refused for
-        too little time raises NOT_ENOUGH_TIME with the lease ended, as for record()."""
-        async with self.holding(caller, lease) as hold:
-            return await self._extract_and_gate(caller, lease, scope, text, hold)
+    async def finish(
+        self, caller: CallerPrincipal, admitted: Admitted, propose: Propose, hold: LeaseHold | None = None
+    ) -> RecordOutcome:
+        """The steps after record(), in the order every caller runs them: judge admitted, and hand what is left to
+        propose. One holding covers both, since judging renews the lease that the proposal is made under: a stop
+        while it judges, commits the renewal or proposes ends whichever lease the record holds. The leases are noted in
+        hold when it is given."""
+        async with self.holding(caller, admitted.lease, hold) as steps:
+            judged = await self.judge(caller, admitted, steps)
+            return judged if isinstance(judged, RecordOutcome) else await propose(caller, judged)
+
+    async def resume(  # noqa: PLR0913 - the record as it is stored, and the two things its run needs
+        self,
+        caller: CallerPrincipal,
+        lease: Lease,
+        scope: ScopeRef,
+        text: str,
+        *,
+        propose: Propose,
+        hold: LeaseHold,
+    ) -> RecordOutcome:
+        """Run a stored record that lease holds again, from the extraction to the end of its judging, as record() and
+        finish() do after a claim: the judging retry job runs it as the record's author once it has leased a record
+        that waits. It refuses and checks nothing that record() checks before storing: the record is already stored, in
+        caller's own scope, and its writes still go through the store's own scope checks. A model call that fails puts
+        the record back to wait, and one refused for too little time raises NOT_ENOUGH_TIME with the lease ended, as
+        for record(). Every lease the run may hold is noted in hold, so the job can put the record back whichever of
+        them it holds when the run fails."""
+        async with self.holding(caller, lease, hold):
+            result = await self._extract_and_gate(caller, lease, scope, text, hold)
+        return result if isinstance(result, RecordOutcome) else await self.finish(caller, result, propose, hold)
 
     @asynccontextmanager
-    async def holding(self, caller: CallerPrincipal, lease: Lease | None = None) -> AsyncGenerator[LeaseHold]:
+    async def holding(
+        self, caller: CallerPrincipal, lease: Lease | None = None, hold: LeaseHold | None = None
+    ) -> AsyncGenerator[LeaseHold]:
         """The work this request does on a stored record while it holds a lease on it: claiming, extracting and gating
-        in record(), and what the tool does after it, judging and making the proposal. The yielded LeaseHold starts
-        with lease, and every write that sets a lease notes it there. When the request is cancelled (the time limit,
-        a client that went away), the lease the record holds ends before the cancel goes on, also when the cancel
-        arrived during the COMMIT that set it, and the record stays collected: the next request for the same text,
-        or the judging retry job, takes it at once, rather than once a lease nobody holds has run out. No model call is shielded; only
-        that one write is.
+        in record(), and what the tool does after it, judging and making the proposal. The yielded LeaseHold, hold when
+        it is given, starts with lease, and every write that sets a lease notes it there. When the request is
+        cancelled (the time limit, a client that went away), the lease the record holds ends before the cancel goes
+        on, also when the cancel arrived during the COMMIT that set it, and the record stays collected: the next
+        request for the same text, or the judging retry job, takes it at once, rather than once a lease nobody holds
+        has run out. No model call is shielded; only that one write is.
 
         A model call refused for too little time before the request's limit ends the lease the same way: that call was
         not made, so the record is not queued for judging, and the caller gets NOT_ENOUGH_TIME, which it may send
@@ -520,7 +545,9 @@ class IngestService:
         Any other failure leaves the record collected until its lease runs out, and its id is logged. A refused call
         whose purpose is not a ledger purpose is such a failure, a bug in the adapter that raised it: its id is logged
         too, with its lease already ended."""
-        hold = LeaseHold(() if lease is None else (lease,))
+        hold = LeaseHold() if hold is None else hold
+        if lease is not None:
+            hold.note(lease)
         try:
             yield hold
         except anyio.get_cancelled_exc_class():

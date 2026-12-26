@@ -266,8 +266,11 @@ journalctl -u dure-mem | grep -cFf <(printf '%s\n' "$TOKEN")
   before any location, so no error line holds one. The path itself is still logged, in both logs. The engine never
   reads a token from the URL; tell clients to send it only in the `Authorization` header.
 - **The engine**: `dure-serve` logs to standard error, which systemd keeps in the journal. Authentication failures go
-  to the `dure_mem.security` log with a reason code and a token id, never the token. The engine does not write an
-  access log of its own; the proxy keeps one.
+  to the `dure_mem.security` log with a reason code and a token id, never the token. A record that waits for an admin
+  goes to the `dure_mem.admin` log at `WARNING`, at most once, with the org, the record id, why it waits and how often
+  it was retried, never the text. That line is the only notice an admin gets, so send this log to whoever administers
+  the org; they review the record with the `memory_admin` tool. The engine does not write an access log of its own; the
+  proxy keeps one.
 
 ## Issuing and handing over tokens
 

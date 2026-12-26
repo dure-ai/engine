@@ -28,8 +28,8 @@ from dure_mem.adapters.mcp.call_writes import note_write_committed
 from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.request_cap import RequestCapMiddleware
 from dure_mem.adapters.mcp.time_limit import RequestTimeLimitMiddleware
-from dure_mem.app.ingest_service import IngestService, Propose
-from dure_mem.app.judging_retry import JudgingRetry, RetrySettings, log_admin_notice
+from dure_mem.app.ingest_service import IngestService, LeaseHold, Propose, RecordOutcome
+from dure_mem.app.judging_retry import JudgingRetry, Rerun, RetrySettings, log_admin_notice
 from dure_mem.config import APP_URL_ENV, DbSettings, PoolSettings, ServerSettings
 from dure_mem.errors import DbConnectError, DbRoleError
 from dure_mem.infra.postgres.entry_audit import pg_entry_audit
@@ -39,6 +39,7 @@ from dure_mem.infra.postgres.role_check import check_app_role
 from dure_mem.infra.postgres.token_store import pg_token_lookup
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.audit import AuditPort
+from dure_mem.ports.retry import DueRecord
 
 logger = logging.getLogger(__name__)
 
@@ -232,12 +233,21 @@ def _no_jobs(pool: AsyncPool, store: PgStore) -> Sequence[Job]:
     return ()
 
 
+def rerun_with(ingest: IngestService, propose: Propose) -> Rerun:
+    """A retry's run of one record: ingest's own steps, with propose as the last."""
+
+    async def rerun(record: DueRecord, hold: LeaseHold) -> RecordOutcome:
+        return await ingest.resume(record.caller, record.lease, record.scope, record.text, propose=propose, hold=hold)
+
+    return rerun
+
+
 def judging_retry_job(
     pool: AsyncPool, ingest: IngestService, propose: Propose, settings: RetrySettings | None = None
 ) -> Job:
-    """The judging retry job on pool, running each record that waits through ingest's steps and propose as memory_record does,
-    and reporting a record that waits for an admin to the dure_mem.admin log."""
-    return JudgingRetry(PgRetryQueue(pool), ingest, propose, log_admin_notice, settings).run
+    """The judging retry job on pool, running each record that waits through ingest's steps and propose as memory_record
+    does, and reporting a record that waits for an admin to the dure_mem.admin log."""
+    return JudgingRetry(PgRetryQueue(pool), rerun_with(ingest, propose), log_admin_notice, settings).run
 
 
 def build_app(

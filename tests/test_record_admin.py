@@ -1,11 +1,10 @@
 """An admin's review of the records that wait for judging: the store and service against the database, and the
 memory_admin tool over MCP Streamable HTTP."""
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import datetime
 
-import psycopg
 import pytest
 from httpx2 import AsyncClient
 
@@ -65,11 +64,6 @@ async def waiting_record(
     if not isinstance(result, RecordOutcome) or result.outcome != "queued_for_judging":
         raise AssertionError(f"the record does not wait: {result!r}")
     return result.record_id
-
-
-def sql(seeded: Seeded, query: str, params: Sequence[object] = ()) -> list[tuple[object, ...]]:
-    with psycopg.connect(seeded.db.migrator_url) as conn:
-        return conn.execute(query, params).fetchall()  # pyright: ignore[reportArgumentType]
 
 
 # Listing
@@ -134,23 +128,22 @@ async def test_a_limit_outside_the_range_is_refused(store: PgStore, limit: int) 
 
 async def test_a_retried_record_is_due_now_with_its_timed_retries_reset(seeded: Seeded, store: PgStore) -> None:
     record_id = await waiting_record(store)
-    _ = sql(seeded, "UPDATE raw_records SET retry_count = 3 RETURNING record_id")
+    _ = seeded.db.query("UPDATE raw_records SET retry_count = 3 RETURNING record_id")
 
     await RecordAdmin(store).retry(admin_of(), record_id)
 
-    assert sql(seeded, "SELECT next_retry_at <= now(), retry_count FROM raw_records") == [(True, 0)]
+    assert seeded.db.query("SELECT next_retry_at <= now(), retry_count FROM raw_records") == [(True, 0)]
 
 
 async def test_a_retried_record_is_reported_again_if_it_comes_back(seeded: Seeded, store: PgStore) -> None:
     record_id = await waiting_record(store)
-    _ = sql(
-        seeded,
+    _ = seeded.db.query(
         "UPDATE raw_records SET provenance = provenance || '{\"admin_notified_at\": \"x\"}' RETURNING record_id",
     )
 
     await RecordAdmin(store).retry(admin_of(), record_id)
 
-    assert sql(seeded, "SELECT provenance ? 'admin_notified_at' FROM raw_records") == [(False,)]
+    assert seeded.db.query("SELECT provenance ? 'admin_notified_at' FROM raw_records") == [(False,)]
 
 
 # Discarding
@@ -161,8 +154,7 @@ async def test_a_discarded_record_keeps_the_reason_and_the_admin(seeded: Seeded,
 
     await RecordAdmin(store).discard(admin_of(), record_id, "unprocessable")
 
-    assert sql(
-        seeded,
+    assert seeded.db.query(
         "SELECT ingest_status, next_retry_at, provenance ->> 'discard_reason', provenance ->> 'discarded_by'"
         " FROM raw_records",
     ) == [("discarded", None, "unprocessable", "alice")]
@@ -181,8 +173,7 @@ async def test_the_same_text_sent_after_a_discard_makes_a_new_record(store: PgSt
 
 
 def reviewed(seeded: Seeded) -> list[tuple[object, ...]]:
-    return sql(
-        seeded,
+    return seeded.db.query(
         "SELECT actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code"
         " FROM decision_audit_log ORDER BY audit_id",
     )
@@ -267,7 +258,7 @@ async def test_another_orgs_record_is_not_found(seeded: Seeded, store: PgStore) 
     with pytest.raises(DureError) as caught:
         await RecordAdmin(store).retry(admin_of(), record_id)
 
-    assert (caught.value.error_code, sql(seeded, "SELECT retry_count FROM raw_records")) == (
+    assert (caught.value.error_code, seeded.db.query("SELECT retry_count FROM raw_records")) == (
         "NOT_FOUND_OR_HIDDEN",
         [(0,)],
     )
