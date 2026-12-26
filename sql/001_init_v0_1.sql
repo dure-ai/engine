@@ -186,7 +186,9 @@ CREATE TABLE IF NOT EXISTS release_pointers (
 --    Existing quotes in the comparison are read from knowledge_revisions when the response is built, so a deletion
 --    leaves no copy here.
 --    Each element of items, ordered by claim_id: {claim_id, claim_text, quote_text, conditions, verdict, confidence,
---    inconsistency, target_revision_id}. conditions is [{key, value, quote_text}]. target_quote_text is not stored.
+--    inconsistency, target_revision_id, conditions_quoted, value_changed}. conditions is [{key, value, quote_text}].
+--    conditions_quoted and value_changed are what the gates found for the candidate when it was judged.
+--    target_quote_text is not stored.
 CREATE TABLE IF NOT EXISTS change_sets (
   change_set_id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   record_id                  bigint NOT NULL REFERENCES raw_records(record_id) ON DELETE CASCADE,

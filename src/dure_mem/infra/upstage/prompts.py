@@ -5,9 +5,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import get_args
 
+from dure_mem.domain.proposals import Verdict
 from dure_mem.domain.text_norm import JsonValue
 from dure_mem.ports.ledger import ChatPurpose
-from dure_mem.ports.llm import RationaleCode, Verdict
+from dure_mem.ports.llm import RationaleCode
 
 VERDICTS: tuple[Verdict, ...] = get_args(Verdict)
 RATIONALE_CODES: tuple[RationaleCode, ...] = get_args(RationaleCode)

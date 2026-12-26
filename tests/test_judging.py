@@ -13,6 +13,7 @@ import pytest
 from dure_mem.app.ingest_service import Admitted, IngestService, Judged, JudgedCandidate, RecordOutcome
 from dure_mem.domain.access import may_write, own_scope
 from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, InternalCapability, ScopeRef, ScopeType
+from dure_mem.domain.proposals import Verdict
 from dure_mem.domain.text_norm import embed_text_hmac
 from dure_mem.domain.tokens import Scope
 from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError, NoTimeForCallError
@@ -29,7 +30,6 @@ from dure_mem.ports.llm import (
     Inconsistency,
     LlmCallMeta,
     LlmComparisonResult,
-    Verdict,
 )
 from dure_mem.ports.store import Lease
 from tests.auth_world import MemoryAudit
