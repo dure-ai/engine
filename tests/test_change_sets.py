@@ -811,6 +811,109 @@ async def test_a_proposal_that_is_not_stored_leaves_its_record_to_be_judged(stor
     assert record_states(seeded) == [("collected", False)]
 
 
+# A leased record that already has a change set waiting
+
+
+async def end_with_waiting(store: PgStore, lease: Lease, by: CallerPrincipal | None = None) -> Waiting | None:
+    async with store.write_tx(by or caller()) as uow:
+        return await uow.proposals.end_with_waiting(lease)
+
+
+async def test_a_leased_record_that_has_a_change_set_waiting_ends_judged_with_it(
+    store: PgStore, seeded: Seeded
+) -> None:
+    lease = await leased(store)
+    waiting = seed_change_set(seeded, lease.record_id, status="pending")
+
+    found = await end_with_waiting(store, lease)
+
+    assert found is not None
+    assert found.proposal.change_set_id == waiting
+    assert record_states(seeded) == [("judged", True)]
+
+
+async def test_the_change_set_a_record_ends_with_comes_with_the_quotes_of_its_targets(
+    store: PgStore, seeded: Seeded
+) -> None:
+    lease = await leased(store)
+    target = seeded.revisions[TEAM_A]
+    update = {**STORED_ITEM, "verdict": "update", "target_revision_id": target}
+    _ = seed_change_set(seeded, lease.record_id, status="pending", items=json.dumps([update]))
+
+    found = await end_with_waiting(store, lease)
+
+    assert found is not None
+    assert found.proposal.items == (item(1, "update", target=target),)
+    assert found.target_quotes == {target: "acme-org/team/team-a"}
+
+
+async def test_a_leased_record_with_no_change_set_waiting_stays_to_be_judged(store: PgStore, seeded: Seeded) -> None:
+    lease = await leased(store)
+
+    found = await end_with_waiting(store, lease)
+
+    assert found is None
+    assert record_states(seeded) == [("collected", False)]
+
+
+@pytest.mark.parametrize("status", ["approved", "rejected", "edit_requested", "stale", "conflict"])
+async def test_a_closed_change_set_does_not_end_the_record(store: PgStore, seeded: Seeded, status: str) -> None:
+    lease = await leased(store)
+    _ = seed_change_set(seeded, lease.record_id, status=status)
+
+    found = await end_with_waiting(store, lease)
+
+    assert found is None
+    assert record_states(seeded) == [("collected", False)]
+
+
+async def test_a_reconfirm_proposal_that_waits_does_not_end_the_record(store: PgStore, seeded: Seeded) -> None:
+    lease = await leased(store)
+    _ = seed_change_set(seeded, lease.record_id, status="pending", judge_version="reconfirm-v0")
+
+    found = await end_with_waiting(store, lease)
+
+    assert found is None
+    assert record_states(seeded) == [("collected", False)]
+
+
+async def test_a_lease_that_is_no_longer_held_does_not_end_the_record(store: PgStore, seeded: Seeded) -> None:
+    """The request that took the record over is judging it: its lease stays, and it finds the change set itself."""
+    lease = await leased(store)
+    async with store.write_tx(caller()) as uow:
+        assert await uow.records.release(lease)
+        taken = await uow.records.take_over(lease.record_id)
+    _ = seed_change_set(seeded, lease.record_id, status="pending")
+
+    found = await end_with_waiting(store, lease)
+
+    assert found is None
+    assert seeded.db.query("SELECT ingest_status, next_retry_at FROM raw_records") == [("collected", taken.until)]
+
+
+async def test_a_caller_of_another_team_does_not_end_the_record(store: PgStore, seeded: Seeded) -> None:
+    lease = await leased(store)
+    _ = seed_change_set(seeded, lease.record_id, status="pending")
+
+    found = await end_with_waiting(store, lease, by=caller(principal="carol"))
+
+    assert found is None
+    assert record_states(seeded) == [("collected", False)]
+
+
+async def test_the_record_is_locked_before_its_waiting_change_set_is_looked_for(
+    store: PgStore, seeded: Seeded
+) -> None:
+    """Nothing takes the record over, and no proposal of it is stored, between the look and what the request writes
+    next."""
+    lease = await leased(store)
+
+    async with store.write_tx(caller()) as uow:
+        assert await uow.proposals.end_with_waiting(lease) is None
+
+        assert is_locked(seeded, lease.record_id)
+
+
 # What a proposal to store must be
 
 

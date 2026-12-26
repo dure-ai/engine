@@ -437,6 +437,14 @@ class ProposalStore(Protocol):
     does not widen what a request writes or answers its own record with. A reconfirm proposal, which a retract or a
     delete makes, is not one of these change sets."""
 
+    async def end_with_waiting(self, lease: Lease) -> Waiting | None:
+        """If a change set of the leased record already waits for a decision, end the record's judging with it, as
+        add does with the one it stores, and return it with the quotes of its targets as waiting_of gives them: the
+        record is judged from here on. None, changing nothing, when none waits or the lease is no longer held;
+        add_claims tells the two apart. The record's row stays locked until the transaction ends, so no request
+        stores a proposal of the record between this look and what the transaction writes next."""
+        ...
+
     async def add_claims(self, lease: Lease, claims: Sequence[NewClaim]) -> tuple[int, ...] | None:
         """Store claims as candidates of the leased record, in its scope, and return their claim ids in the order
         given. The record's row stays locked until the transaction ends, so nothing takes the record over before the

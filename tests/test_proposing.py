@@ -2,6 +2,7 @@
 answer the same text gets when it is sent again. On the database."""
 
 import json
+import logging
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -44,7 +45,7 @@ from dure_mem.ports.llm import (
     Inconsistency,
     LlmComparisonResult,
 )
-from dure_mem.ports.store import Lease, NewProposal, Proposal
+from dure_mem.ports.store import Lease, NewProposal, Proposal, Waiting
 from tests.auth_world import MemoryAudit
 from tests.knowledge_db import add_knowledge, index_seeded
 from tests.proposal_db import DIFF_HMAC, KEY, TEAM_A, TEXT, base, change_sets, leased, seed_change_set
@@ -503,8 +504,9 @@ async def test_a_request_another_took_the_record_over_from_answers_with_the_othe
     assert (len(claim_ids(seeded)), change_sets(seeded, "change_set_id")) == (1, [(first.change_set_id,)])
 
 
-async def test_a_record_that_already_has_a_proposal_waiting_gets_no_second_one(store: PgStore, seeded: Seeded) -> None:
-    record = await judged(store, seeded, [candidate()])
+def seed_waiting(seeded: Seeded, record_id: int) -> int:
+    """A change set of the record that waits for a decision, made of a candidate about lunch, next to whatever state
+    the record is in."""
     lunch: JsonValue = {
         "claim_id": 41,
         "claim_text": LUNCH_CLAIM,
@@ -517,7 +519,12 @@ async def test_a_record_that_already_has_a_proposal_waiting_gets_no_second_one(s
         "conditions_quoted": True,
         "value_changed": False,
     }
-    waiting = seed_change_set(seeded, record.record_id, status="pending", items=json.dumps([lunch]))
+    return seed_change_set(seeded, record_id, status="pending", items=json.dumps([lunch]))
+
+
+async def test_a_record_that_already_has_a_proposal_waiting_gets_no_second_one(store: PgStore, seeded: Seeded) -> None:
+    record = await judged(store, seeded, [candidate()])
+    waiting = seed_waiting(seeded, record.record_id)
 
     answer = await proposed(store, record)
 
@@ -532,6 +539,68 @@ async def test_a_record_that_already_has_a_proposal_waiting_gets_no_second_one(s
         candidates=(CandidateView(41, LUNCH_CLAIM, LUNCH, (), "new", 0.5, None, None, None),),
     )
     assert (claim_ids(seeded), change_sets(seeded, "change_set_id")) == ([], [(waiting,)])
+
+
+async def test_a_record_that_already_has_a_proposal_waiting_ends_judged(store: PgStore, seeded: Seeded) -> None:
+    """The request still holds the record. Left collected, the record would be taken over, extracted and judged
+    again each time its lease ran out, and lose to the same proposal each time."""
+    record = await judged(store, seeded, [candidate()])
+    _ = seed_waiting(seeded, record.record_id)
+
+    _ = await proposed(store, record)
+
+    assert record_states(seeded) == [("judged", None)]
+
+
+async def test_the_same_text_again_gets_the_proposal_that_already_waited(store: PgStore, seeded: Seeded) -> None:
+    record = await judged(store, seeded, [candidate()])
+    waiting = seed_waiting(seeded, record.record_id)
+    first = await proposed(store, record)
+
+    second = await again(ingest(store, []))
+
+    assert (second.outcome, second.change_set_id) == ("needs_decision", waiting)
+    assert second == first
+
+
+def warning_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+
+async def test_a_record_ended_with_a_proposal_that_already_waited_is_logged(
+    store: PgStore, seeded: Seeded, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A leased record has no proposal waiting unless something stored one without ending the record."""
+    record = await judged(store, seeded, [candidate()])
+    waiting = seed_waiting(seeded, record.record_id)
+
+    _ = await proposed(store, record)
+
+    assert warning_lines(caplog) == [
+        f"memory_record ended leased record {record.record_id} with change set {waiting}, which already waited"
+    ]
+
+
+async def test_a_proposal_stored_after_the_request_looked_for_one_is_still_the_only_one(
+    store: PgStore, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A change set written past the record's row lock is met by the table's own rule: the request keeps nothing of
+    its own and answers with the one that waits."""
+    real = PgProposals.end_with_waiting
+    stored: list[int] = []
+
+    async def look_then_store(self: PgProposals, lease: Lease) -> Waiting | None:
+        found = await real(self, lease)
+        stored.append(seed_waiting(seeded, lease.record_id))
+        return found
+
+    monkeypatch.setattr(PgProposals, "end_with_waiting", look_then_store)
+    record = await judged(store, seeded, [candidate()])
+
+    answer = await proposed(store, record)
+
+    assert (answer.outcome, [answer.change_set_id]) == ("needs_decision", stored)
+    assert (claim_ids(seeded), change_sets(seeded, "change_set_id")) == ([], [(stored[0],)])
 
 
 # The same text again
