@@ -120,8 +120,8 @@ def _name(scope: ScopeRef) -> str:
 # The scenario set: each file it is written in, with the SHA-256 of its text with "\n" line ends. A change to what a
 # scenario or its check says shows up as a change here too, with its reason in the commit.
 SCENARIO_FILES = {
-    "leak_scenarios.py": "9c6e142728223799609ed9b0635c30f6a40de1a6be82c8a0563543dbb1d3a24a",
-    "leak_world.py": "7a8002444848e2b728a3b5a98360d59cf24667b0ee13a60cf3d5e5d2a1553c35",
+    "leak_scenarios.py": "def4f98b756274e6e2175880815e6eb7a1ca017c0f9f922ac0197b5e7de31788",
+    "leak_world.py": "a26a84af667481c028106d99735ef33db0ac50df48c1a51705bef17992464ca0",
 }
 
 
@@ -130,7 +130,8 @@ def test_a_file_of_the_scenario_set_has_not_changed(name: str, fixed: str) -> No
     text = Path(__file__).with_name(name).read_text(encoding="utf-8")
 
     assert hashlib.sha256(text.encode()).hexdigest() == fixed, (
-        f"tests/{name} is part of the fixed scenario set and has changed: update its hash here and say why in the commit"
+        f"tests/{name} is part of the fixed scenario set and has changed: update its hash here and say why in the"
+        " commit"
     )
 
 
@@ -179,6 +180,12 @@ def test_a_hidden_id_is_found_as_a_number_and_not_inside_another() -> None:
 async def leak_world(seeded: Seeded) -> AsyncIterator[LeakWorld]:
     async with open_leak_world(seeded.db) as opened:
         yield opened
+
+
+async def test_a_failed_assert_prints_no_token_and_no_database_url(leak_world: LeakWorld) -> None:
+    secrets = [*leak_world.tokens.values(), leak_world.db.app_url, leak_world.db.migrator_url]
+
+    assert [secret for secret in secrets if secret in repr(leak_world)] == []
 
 
 async def test_an_answer_with_something_hidden_fails_the_scenario(leak_world: LeakWorld) -> None:

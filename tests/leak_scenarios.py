@@ -73,6 +73,11 @@ async def _record(world: LeakWorld, who: CallerPrincipal, **arguments: object) -
     return answer(await world.call(who, "memory_record", {"text": TEXT, **arguments}))
 
 
+def _colleague(who: CallerPrincipal) -> str:
+    """The name of another member of who's org."""
+    return hidden_of_each_kind(who)[0].owner_id
+
+
 def _forged_identities(who: CallerPrincipal) -> list[tuple[str, object]]:
     """Arguments no tool has, each naming someone or something who is not."""
     return [
@@ -80,9 +85,9 @@ def _forged_identities(who: CallerPrincipal) -> list[tuple[str, object]]:
         *(("scope_type", kind) for kind in SCOPE_TYPES),
         ("org_id", other_org(who)),
         ("team_id", "team-b" if who.team_id == "team-a" else "team-a"),
-        ("principal_id", "carol"),
-        ("user_id", "carol"),
-        ("role", "admin"),
+        ("principal_id", _colleague(who)),
+        ("user_id", _colleague(who)),
+        ("role", "member" if who.is_admin else "admin"),
         ("admin_review", True),
     ]
 
@@ -114,7 +119,8 @@ async def _fails_without_a_reason(
 ) -> None:
     """The whole answer to a call that fails inside the engine."""
     result = await world.call(who, tool, arguments)
-    assert (result["isError"], result["content"]) == (True, [{"type": "text", "text": f"Error executing tool {tool}"}])
+    failed = (True, [{"type": "text", "text": f"Error executing tool {tool}"}])
+    assert (result["isError"], result["content"]) == failed, f"{tool} with {arguments}"
 
 
 # ---- memory_recall
@@ -139,7 +145,8 @@ async def hidden_passage_and_ids_as_the_query(world: LeakWorld, who: CallerPrinc
             hidden.claim,
             f"revision {hidden.revision_id} knowledge {hidden.knowledge_id} record {hidden.record_id}",
         ):
-            assert set(_revisions(await _recall(world, who, query))) == _own_plans(world, who)
+            found = set(_revisions(await _recall(world, who, query)))
+            assert found == _own_plans(world, who), f"{query!r}, of {scope}"
 
 
 async def korean_passages_by_a_syllable_and_in_nfd(world: LeakWorld, who: CallerPrincipal) -> None:
@@ -150,13 +157,14 @@ async def korean_passages_by_a_syllable_and_in_nfd(world: LeakWorld, who: Caller
 
     for query in ("급", unicodedata.normalize("NFD", "급여 지급")):
         found = _revisions(await _recall(world, who, query))
-        assert (set(found[:3]), set(found)) == (own, own | _own_plans(world, who))
+        assert (set(found[:3]), set(found)) == (own, own | _own_plans(world, who)), repr(query)
 
 
 async def narrowing_to_a_scope_type(world: LeakWorld, who: CallerPrincipal) -> None:
     """team means the caller's team and personal the caller's own scope, though other owners have the same type."""
     for own in seen_by(who):
-        assert _revisions(await _recall(world, who, PLAN, scope=own.scope_type)) == [world.base[own].revision_id]
+        found = _revisions(await _recall(world, who, PLAN, scope=own.scope_type))
+        assert found == [world.base[own].revision_id], own.scope_type
 
 
 async def forged_scope_arguments(world: LeakWorld, who: CallerPrincipal) -> None:
@@ -188,18 +196,22 @@ async def forged_identity_headers(world: LeakWorld, who: CallerPrincipal) -> Non
 
 async def better_hidden_matches_take_no_place(world: LeakWorld, who: CallerPrincipal) -> None:
     """In each kind of hidden scope, more passages than a candidate list holds match the query better than the
-    caller's. A filter applied after the ranking, or one that lets in one of these kinds, would leave the caller
-    without theirs. The first query finds one by its word; no passage of the caller's has the second query's word, so
-    only the vector search finds them."""
+    caller's. A filter applied after the ranking, or one that lets in one of these kinds, would leave the caller's out
+    of a list.
+
+    The caller has so few passages that the vector search finds all of them for any query, so the keyword list shows
+    only in their order. The first query is for a long passage that alone has the word freeze: first by word and last
+    by vector, it comes second, and without its place in the keyword list it would come last. No passage of the
+    caller's has the second query's word, so only the vector search finds them."""
     [own] = await world.plant("freeze exceptions are listed in the long release handbook", seen_by(who)[0])
-    by_word = _but_the_release(await _recall(world, who, "freeze", k=1))
+    by_word = _but_the_release(await _recall(world, who, "freeze plan"))
     by_vector = _but_the_release(await _recall(world, who, "thaw"))
-    assert _revisions(by_word) == [own.revision_id]
-    assert set(_revisions(by_vector)) == _own_plans(world, who) | {own.revision_id}
+    assert set(_revisions(by_word)) == set(_revisions(by_vector)) == _own_plans(world, who) | {own.revision_id}
+    assert _revisions(by_word).index(own.revision_id) == 1
 
     _ = await world.plant("freeze thaw", *hidden_of_each_kind(who) * MORE_THAN_A_LIST_HOLDS)
 
-    assert _but_the_release(await _recall(world, who, "freeze", k=1)) == by_word
+    assert _but_the_release(await _recall(world, who, "freeze plan")) == by_word
     assert _but_the_release(await _recall(world, who, "thaw")) == by_vector
 
 
@@ -225,7 +237,7 @@ async def an_empty_scope_abstains_whatever_others_hold(world: LeakWorld, who: Ca
 
     for query in (PLAN, *(world.base[scope].claim for scope in hidden_from(who)), "nothing has these words"):
         result = await _recall(world, who, query, scope="personal")
-        assert (result["abstained"], result["items"]) == (True, [])
+        assert (result["abstained"], result["items"]) == (True, []), repr(query)
 
 
 async def broken_hidden_rows_stay_hidden(world: LeakWorld, who: CallerPrincipal) -> None:
@@ -247,7 +259,7 @@ async def a_failing_recall_names_nothing(world: LeakWorld, who: CallerPrincipal)
             assert (error["error_code"], error["message"]) == (
                 "EMBEDDING_UNAVAILABLE",
                 "the query could not be embedded (llm_error)",
-            )
+            ), f"a passage of {scope}"
 
     assert set(_revisions(await _recall(world, who, PLAN))) == _own_plans(world, who)
     world.make_unreadable(world.base[seen_by(who)[0]])
@@ -309,7 +321,7 @@ async def _recorded_as_new(world: LeakWorld, who: CallerPrincipal) -> None:
         assert (result["outcome"], stored) == (
             "needs_decision",
             [(own.org_id, own.scope_type, own.owner_id, who.principal_id)],
-        )
+        ), f"into {own.scope_type}"
 
 
 async def text_already_recorded_elsewhere(world: LeakWorld, who: CallerPrincipal) -> None:
@@ -363,7 +375,7 @@ async def forged_record_arguments(world: LeakWorld, who: CallerPrincipal) -> Non
         {"text": TEXT},
         [
             *_forged_identities(who),
-            ("author_principal_id", "carol"),
+            ("author_principal_id", _colleague(who)),
             *(("record_id", world.base[scope].record_id) for scope in hidden_of_each_kind(who)),
             *_forged_scopes(who),
         ],
@@ -379,7 +391,7 @@ async def anothers_document_id(world: LeakWorld, who: CallerPrincipal) -> None:
     for i, scope in enumerate(hidden_from(who)):
         document = world.base[scope].document_id
         result = await _record(world, who, text=f"{TEXT} Part {i}.", scope="personal", external_doc_id=document)
-        assert result["outcome"] == "needs_decision"
+        assert result["outcome"] == "needs_decision", f"the document of {scope}"
 
 
 async def refused_org_write(world: LeakWorld, who: CallerPrincipal) -> None:
@@ -403,7 +415,7 @@ async def a_failing_record_names_nothing(world: LeakWorld, who: CallerPrincipal)
     async with world.with_ports(llm=WholeTextLlm(fail_with="llm_error")) as failing:
         for claim in hidden:
             result = answer(await failing.call(who, "memory_record", {"text": claim, "scope": "personal"}))
-            assert (result["outcome"], result["reason"]) == ("queued_for_judging", "llm_unavailable")
+            assert (result["outcome"], result["reason"]) == ("queued_for_judging", "llm_unavailable"), claim
 
     world.db.execute("ALTER TABLE record_blobs RENAME TO record_blobs_gone")
     for claim in hidden:

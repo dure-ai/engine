@@ -180,9 +180,10 @@ class WholeTextLlm(FakeLlm):
         return await super().compare_claim(candidate, existing, scope=scope, record_id=record_id)
 
 
-@dataclass
+@dataclass(repr=False)
 class LeakWorld:
-    """Mutable on purpose: a scenario plants more rows while it runs."""
+    """Mutable on purpose: a scenario plants more rows while it runs. Without a repr, because pytest prints the
+    arguments of a call in a failed assert, and this holds tokens and database URLs."""
 
     db: DbUnderTest
     conn: Connection  # the migration role, in autocommit
@@ -257,7 +258,8 @@ class LeakWorld:
         )
         if status != "tombstoned":
             _ = self.conn.execute(
-                "INSERT INTO record_blobs (record_id, org_id, scope_type, owner_id, raw_text) VALUES (%s, %s, %s, %s, %s)",
+                "INSERT INTO record_blobs (record_id, org_id, scope_type, owner_id, raw_text)"
+                " VALUES (%s, %s, %s, %s, %s)",
                 (record, scope.org_id, scope.scope_type, scope.owner_id, text),
             )
         self.marks[scope].add(str(record))
@@ -372,8 +374,8 @@ def _enroll(conn: Connection, who: CallerPrincipal) -> str:
 
 @asynccontextmanager
 async def open_leak_world(db: DbUnderTest) -> AsyncGenerator[LeakWorld]:
-    """db must hold the 14-bucket seed of tests/store_db.py: its principals, releases and pointers are used here. Its own
-    revisions are not indexed, so no search finds them."""
+    """db must hold the 14-bucket seed of tests/store_db.py: its principals, releases and pointers are used here. Its
+    own revisions are not indexed, so no search finds them."""
     async with open_seed(db) as recall_seed, open_store(db.app_url) as (_, pool):
         with psycopg.connect(db.migrator_url, autocommit=True) as conn:
             _start_ids_apart(conn)
