@@ -1,17 +1,13 @@
-"""The memory_record MCP tool: its arguments, its answer and the order of its steps, storing, judging and proposing."""
+"""The memory_record MCP tool: its arguments, its answer and the hand-off from storing a text to judging it."""
 
-from collections.abc import Awaitable, Callable
 from typing import Annotated
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from dure_mem.adapters.mcp.entry import DureMCPServer, tool_caller
-from dure_mem.app.ingest_service import MAX_TEXT_CHARS, TOOL, IngestService, Judged, RecordOutcome
-from dure_mem.domain.models import CallerPrincipal, ScopeType
-
-# Makes the proposal of a judged record's candidates and ends its judging.
-Propose = Callable[[CallerPrincipal, Judged], Awaitable[RecordOutcome]]
+from dure_mem.app.ingest_service import MAX_TEXT_CHARS, TOOL, IngestService, Propose, RecordOutcome
+from dure_mem.domain.models import ScopeType
 
 _DESCRIPTION = """Record a decision, rule or fact from text you were given, in your own personal, team or org scope.
 
@@ -34,10 +30,4 @@ def add_record_tool(mcp: DureMCPServer, ingest: IngestService, propose: Propose)
         admitted = await ingest.record(caller, text, scope_type=scope, external_doc_id=external_doc_id)
         if isinstance(admitted, RecordOutcome):
             return admitted.to_json()
-        # One hold for both steps: judging notes the lease it renews there, so a request cancelled while it judges,
-        # commits the renewal or proposes ends whichever lease the record holds.
-        async with ingest.holding(caller, admitted.lease) as hold:
-            judged = await ingest.judge(caller, admitted, hold)
-            if isinstance(judged, RecordOutcome):
-                return judged.to_json()
-            return (await propose(caller, judged)).to_json()
+        return (await ingest.finish(caller, admitted, propose)).to_json()

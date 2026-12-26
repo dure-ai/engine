@@ -7,7 +7,7 @@ hold the event loop that every other request runs on."""
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal, Protocol
 
 from dure_mem.domain.access import Admission
@@ -120,7 +120,8 @@ class NewRecord:
 @dataclass(frozen=True)
 class LiveRecord:
     """lease_expired: a collected record whose lease has run out, because its request stopped (a crash, or a database
-    error after the record committed) or is still running slowly; the next request for the same text takes it over.
+    error after the record committed) or is still running slowly; the next request for the same text takes it over, or
+    the judging retry job moves it to judging_pending, whichever comes first.
     no_change_reasons: what mark_judged stored for a record that ended with no candidate left.
     dedup_attached: a record that mark_attached ended, every candidate of which a revision already said.
     proposed: a record that a change set was made of by judging it, read from its change sets."""
@@ -132,6 +133,10 @@ class LiveRecord:
     no_change_reasons: tuple[str, ...]
     dedup_attached: bool
     proposed: bool
+
+
+# How long a lease holds a collected record. Work under one lease has to end within it.
+LEASE_LENGTH = timedelta(minutes=10)
 
 
 @dataclass(frozen=True)
@@ -194,8 +199,8 @@ class RecordWriter(Protocol):
 
     async def release(self, lease: Lease) -> bool:
         """End a leased record's lease now and leave it collected, for a request that stopped before its judging
-        ended: the next request for the same text takes the record over at once, rather than once the lease has run
-        out. False, changing nothing, when the lease is no longer held."""
+        ended: the next request for the same text, or the judging retry job, takes the record at once, rather than
+        once the lease has run out. False, changing nothing, when the lease is no longer held."""
         ...
 
     async def mark_judged(self, lease: Lease, *, no_change_reasons: Sequence[str] = ()) -> bool:
@@ -208,6 +213,47 @@ class RecordWriter(Protocol):
         """A leased record whose judging has ended with every candidate attached to a revision that already says
         the same. The record is judged, and remembers how it ended so that the same text sent again gets the same
         answer. False, changing nothing, when the lease is no longer held."""
+        ...
+
+
+# Why an admin discards a record that waits for judging. not_knowledge: the text holds nothing to keep. duplicate: the
+# same knowledge came in another record. unprocessable: the model cannot answer for this text, as when it gives an
+# invalid response every time. other: none of these; the admin keeps the details elsewhere.
+DiscardReason = Literal["not_knowledge", "duplicate", "unprocessable", "other"]
+
+
+@dataclass(frozen=True)
+class WaitingRecord:
+    """A memory_record record in judging_pending, as an admin reviews it: never its text. code is its last_error_code,
+    retry_count the timed retries it has had, and due_at when the judging retry job takes it next, or None when it
+    waits for an admin."""
+
+    record_id: int
+    scope: ScopeRef
+    code: str | None
+    retry_count: int
+    due_at: datetime | None
+
+
+class WaitingRecords(Protocol):
+    """The memory_record records that wait for judging, for an admin under admin review: only rows the transaction may
+    see, and only in judging_pending. A record a request or the retry job is working on is collected, so none of these
+    methods reaches it. Each method refuses a transaction without admin review with StoreAccessError."""
+
+    async def waiting(self, *, limit: int) -> list[WaitingRecord]:
+        """Those waiting for an admin first, then the rest by when they are due, each group by record id."""
+        ...
+
+    async def retry_now(self, record_id: int) -> ScopeRef | None:
+        """Make the record due now with its timed retries reset, so the judging retry job takes it at its next visit
+        and an admin is told again if it comes back. Returns the record's scope, or None, changing nothing, when no
+        such record waits."""
+        ...
+
+    async def discard(self, record_id: int, reason: DiscardReason) -> ScopeRef | None:
+        """Set the record discarded and keep reason, the admin and the time in its provenance. The text is kept, and
+        the same text sent again makes a new record. Returns the record's scope, or None, changing nothing, when no
+        such record waits."""
         ...
 
 
@@ -512,15 +558,16 @@ class ReviewReader(Protocol):
 
 @dataclass(frozen=True)
 class Opened:
-    """A change set or a revision that admin review showed a caller outside their own scopes."""
+    """A change set, a revision or a record that admin review showed a caller, or let them change, outside their own
+    scopes."""
 
-    kind: Literal["change_set", "revision"]
+    kind: Literal["change_set", "revision", "record"]
     target_id: int
 
 
 class AuditWriter(Protocol):
     async def add_admin_review(self, tool: str, opened: Sequence[Opened]) -> None:
-        """Record, as the transaction's caller, that tool showed each of opened through admin review: one
+        """Record, as the transaction's caller, that tool opened each of opened through admin review: one
         admin_review_used row for each, none of which holds any text. Raises StoreAccessError in a transaction
         without admin review."""
         ...
@@ -553,6 +600,9 @@ class UnitOfWork(Protocol):
 
     @property
     def suppressions(self) -> SuppressionReader: ...
+
+    @property
+    def waiting_records(self) -> WaitingRecords: ...
 
     @property
     def embed_cache(self) -> EmbedCache: ...

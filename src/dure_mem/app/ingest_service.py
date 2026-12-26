@@ -4,9 +4,10 @@ judge them against the knowledge of the record's scope.
 The record is stored and committed before a model is called, so no transaction waits on the network, and a failed
 call leaves the record in judging_pending rather than losing it. While a request works on a collected record it holds
 a lease on it. Once the lease has run out, whether its request stopped (a crash, a database error after the record
-committed) or is only slow, the next request for the same text takes the record over, and the earlier request's
-writes change nothing from then on. A request that is cancelled (the time limit, a client that went away) ends its
-lease itself, so the next request does not wait for it to run out.
+committed) or is only slow, the next request for the same text takes the record over, or the judging retry job
+(app.judging_retry) moves it to wait and runs it again, whichever comes first; the earlier request's writes change
+nothing from then on. A request that is cancelled (the time limit, a client that went away) ends its lease itself, so
+neither waits for it to run out.
 
 record() hands the kept candidates over as an Admitted and judge() takes them from there. A record whose candidates
 only repeat what revisions already say ends in judge(); making a proposal of the rest is the next step, which gets
@@ -15,7 +16,7 @@ them as a Judged. A text sent again while its proposal waits is answered here, f
 
 import logging
 from collections import Counter
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from types import MappingProxyType
@@ -77,11 +78,17 @@ QueuedReason = Literal["llm_unavailable", "llm_rate_limited", "budget_exceeded"]
 DropReason = Literal["quote_not_found", "suppressed_quote"]
 
 # Read by a failure reason and by the code a record stores, which is plain text.
-_QUEUED_REASON: Mapping[str, QueuedReason] = {
+_QUEUED_REASON: Mapping[str, QueuedReason | None] = {
     "budget_exceeded": "budget_exceeded",
     "llm_rate_limited": "llm_rate_limited",
     "llm_error": "llm_unavailable",
     "invalid_response": "llm_unavailable",
+    # A record that waits for a reason the provider did not give (ports.retry.RetryCode) is answered with no reason:
+    # nothing is known to have failed there.
+    "abandoned": None,
+    "retry_time_limit": None,
+    "retry_error": None,
+    "author_unreachable": None,
 }
 
 
@@ -278,18 +285,24 @@ _NOTHING_TO_COMPARE = LlmComparisonResult("new", None, 1.0, None, True, "unrelat
 _REPLACES_TARGET: frozenset[Verdict] = frozenset({"update", "contradict", "same"})
 
 
+# Makes the proposal of a judged record's candidates and ends its judging, holding the record's lease.
+type Propose = Callable[[CallerPrincipal, Judged], Awaitable[RecordOutcome]]
+
+
 @dataclass
 class LeaseHold:
     """The leases one request may hold on its record, the newest first. A write that sets a lease (the claim, a
     renewal) notes it inside its transaction, before the COMMIT, so a cancel that arrives during that COMMIT can
     still end it: holding releases whichever of these the record holds, and a lease whose COMMIT did not go through
-    matches nothing, so the one held before it is released instead. Mutable on purpose: it carries what a
-    transaction set out of a block that a cancel leaves."""
+    matches nothing, so the one held before it is released instead. A lease that is noted again while it is the newest,
+    as when one step hands it to the next, is kept once. Mutable on purpose: it carries what a transaction set out of a
+    block that a cancel leaves."""
 
     leases: tuple[Lease, ...] = ()
 
     def note(self, lease: Lease) -> None:
-        self.leases = (lease, *self.leases)
+        if self.leases[:1] != (lease,):
+            self.leases = (lease, *self.leases)
 
 
 # How long a cancelled request may spend ending its record's lease before the cancel goes on. The write's own commit
@@ -456,15 +469,49 @@ class IngestService:
             return _taken_over(lease.record_id)
         return RecordOutcome("queued_for_judging", lease.record_id, reason=_QUEUED_REASON[reason])
 
+    async def finish(
+        self, caller: CallerPrincipal, admitted: Admitted, propose: Propose, hold: LeaseHold | None = None
+    ) -> RecordOutcome:
+        """The steps after record(), in the order every caller runs them: judge admitted, and hand what is left to
+        propose. One holding covers both, since judging renews the lease that the proposal is made under: a stop
+        while it judges, commits the renewal or proposes ends whichever lease the record holds. The leases are noted in
+        hold when it is given."""
+        async with self.holding(caller, admitted.lease, hold) as steps:
+            judged = await self.judge(caller, admitted, steps)
+            return judged if isinstance(judged, RecordOutcome) else await propose(caller, judged)
+
+    async def resume(  # noqa: PLR0913 - the record as it is stored, and the two things its run needs
+        self,
+        caller: CallerPrincipal,
+        lease: Lease,
+        scope: ScopeRef,
+        text: str,
+        *,
+        propose: Propose,
+        hold: LeaseHold,
+    ) -> RecordOutcome:
+        """Run a stored record that lease holds again, from the extraction to the end of its judging, as record() and
+        finish() do after a claim: the judging retry job runs it as the record's author once it has leased a record
+        that waits. It refuses and checks nothing that record() checks before storing: the record is already stored, in
+        caller's own scope, and its writes still go through the store's own scope checks. A model call that fails puts
+        the record back to wait, and one refused for too little time raises NOT_ENOUGH_TIME with the lease ended, as
+        for record(). Every lease the run may hold is noted in hold, so the job can put the record back whichever of
+        them it holds when the run fails."""
+        async with self.holding(caller, lease, hold):
+            result = await self._extract_and_gate(caller, lease, scope, text, hold)
+        return result if isinstance(result, RecordOutcome) else await self.finish(caller, result, propose, hold)
+
     @asynccontextmanager
-    async def holding(self, caller: CallerPrincipal, lease: Lease | None = None) -> AsyncGenerator[LeaseHold]:
+    async def holding(
+        self, caller: CallerPrincipal, lease: Lease | None = None, hold: LeaseHold | None = None
+    ) -> AsyncGenerator[LeaseHold]:
         """The work this request does on a stored record while it holds a lease on it: claiming, extracting and gating
-        in record(), and what the tool does after it, judging and making the proposal. The yielded LeaseHold starts
-        with lease, and every write that sets a lease notes it there. When the request is cancelled (the time limit,
-        a client that went away), the lease the record holds ends before the cancel goes on, also when the cancel
-        arrived during the COMMIT that set it, and the record stays collected: the next request for the same text
-        takes it over at once, rather than once a lease nobody holds has run out. No model call is shielded; only
-        that one write is.
+        in record(), and what the tool does after it, judging and making the proposal. The yielded LeaseHold, hold when
+        it is given, starts with lease, and every write that sets a lease notes it there. When the request is
+        cancelled (the time limit, a client that went away), the lease the record holds ends before the cancel goes
+        on, also when the cancel arrived during the COMMIT that set it, and the record stays collected: the next
+        request for the same text, or the judging retry job, takes it at once, rather than once a lease nobody holds
+        has run out. No model call is shielded; only that one write is.
 
         A model call refused for too little time before the request's limit ends the lease the same way: that call was
         not made, so the record is not queued for judging, and the caller gets NOT_ENOUGH_TIME, which it may send
@@ -472,7 +519,9 @@ class IngestService:
         Any other failure leaves the record collected until its lease runs out, and its id is logged. A refused call
         whose purpose is not a ledger purpose is such a failure, a bug in the adapter that raised it: its id is logged
         too, with its lease already ended."""
-        hold = LeaseHold(() if lease is None else (lease,))
+        hold = LeaseHold() if hold is None else hold
+        if lease is not None:
+            hold.note(lease)
         try:
             yield hold
         except anyio.get_cancelled_exc_class():
@@ -521,7 +570,7 @@ class IngestService:
         if bound.cancelled_caught:
             logger.warning("%s ran out of time releasing stopped record %d", TOOL, record_id)
         elif not held:
-            logger.info("%s left stopped record %d to the request that took it over", TOOL, record_id)
+            logger.info("%s did not end the lease of stopped record %d: it no longer holds the record", TOOL, record_id)
 
     async def _claim(self, caller: CallerPrincipal, record: NewRecord, hold: LeaseHold) -> Lease | RecordOutcome:
         """Under the content lock: refuse a deleted text, answer for a text that a live record holds, and otherwise
@@ -773,11 +822,10 @@ async def _answer_for(uow: UnitOfWork, existing: LiveRecord) -> RecordOutcome:
     """The answer to a text this scope already holds: the record's own state, not a second record."""
     match existing.status:
         case "judging_pending":
-            reason = _QUEUED_REASON.get(existing.last_error_code or "")
-            if reason is None:
+            code = existing.last_error_code or ""
+            if code not in _QUEUED_REASON:
                 logger.warning("record %d waits with an unknown code; answered as llm_unavailable", existing.record_id)
-                reason = "llm_unavailable"
-            return RecordOutcome("queued_for_judging", existing.record_id, reason=reason)
+            return RecordOutcome("queued_for_judging", existing.record_id, reason=_QUEUED_REASON.get(code, "llm_unavailable"))
         case "collected":
             # Another request holds its lease and is judging it now. Nothing has failed, so there is no reason.
             return RecordOutcome("queued_for_judging", existing.record_id)

@@ -1,11 +1,13 @@
 """The MCP Streamable HTTP route in the FastAPI host, behind the same bearer check as REST routes, and the tool
 entry checks."""
 
+import re
 from collections.abc import Iterator, Mapping
 from types import SimpleNamespace
 from typing import Annotated, Any, cast, get_args, override
 
 import anyio
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from mcp.server.mcpserver import Context, Resolve
@@ -46,6 +48,7 @@ from dure_mem.errors import (
 from dure_mem.ports.audit import AuditPort, EntryRefusal, EntryRejection
 from tests.auth_world import NOW, AuditRow, MemoryAudit, World
 from tests.blocking import Blocker, assert_healthz_answers
+from tests.db import DbUnderTest
 from tests.mcp_http_client import INITIALIZE, apost, post, rpc, serving
 from tests.migration_sql import sql_check_values
 from tests.untyped import JsonObject, json_list, json_object
@@ -343,6 +346,7 @@ EXPECTED_RULES: dict[str, tuple[frozenset[Scope], bool]] = {
     "memory_retract": (frozenset({"memory:retract"}), False),
     "memory_delete": (frozenset({"memory:delete"}), True),
     "memory_policy": (frozenset({"memory:policy"}), True),
+    "memory_admin": (frozenset({"memory:admin"}), True),
 }
 
 
@@ -491,8 +495,14 @@ async def test_a_slow_audit_write_does_not_hold_up_other_requests(world: World) 
     assert [row.result for row in audit.rows] == ["rejected_scope"]
 
 
-def test_the_tool_table_matches_the_audit_log_tool_check() -> None:
-    assert set(TOOL_RULES) == sql_check_values("decision_audit_log", "tool")
+def test_the_tool_table_matches_the_audit_log_tool_check(fresh_db: DbUnderTest) -> None:
+    # Read from a migrated database, not from 001: a later migration replaces the constraint.
+    with psycopg.connect(fresh_db.migrator_url) as conn:
+        [(definition,)] = conn.execute(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint"
+            " WHERE conrelid = 'decision_audit_log'::regclass AND conname = 'decision_audit_log_tool_check'"
+        ).fetchall()
+    assert set(TOOL_RULES) == set(re.findall(r"'([^']+)'", str(definition)))
 
 
 def test_every_entry_rejection_is_an_audit_log_result() -> None:

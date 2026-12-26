@@ -59,6 +59,7 @@ def test_migrations_apply_twice_to_an_empty_database(empty_db: DbUnderTest) -> N
             "002_embedding_model.sql",
             "003_change_set_reasons.sql",
             "004_llm_budget.sql",
+            "005_admin_tool.sql",
         ]
         assert apply_migrations(conn, SQL_DIR) == migrations
         first = _public_tables(conn)
