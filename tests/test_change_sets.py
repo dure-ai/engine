@@ -21,12 +21,14 @@ from dure_mem.ports.llm import Inconsistency
 from dure_mem.ports.store import Lease, LiveRecord, NewClaim, NewProposal, Proposal, ProposalItem, Waiting
 from tests.proposal_db import DIFF_HMAC, KEY, TEAM_A, TEAM_B, TEXT, base, change_sets, leased, seed_change_set
 from tests.store_db import (
+    TEST_SETTINGS,
     Seeded,
     add_release,
     add_revision,
     app_backends_waiting_on_a_lock,
     caller,
     current_release,
+    open_store,
     wait_for,
     with_role,
 )
@@ -911,26 +913,31 @@ async def test_a_caller_of_another_team_does_not_end_the_record(store: PgStore, 
     assert record_states(seeded) == [("collected", False)]
 
 
-async def test_a_change_set_stored_while_the_request_waited_for_the_record_is_found(
-    store: PgStore, seeded: Seeded
-) -> None:
+# A lock wait that outlasts the 5 s wait_for allows: the request below waits for its row while the test finds it
+# waiting and stores a change set, and it must not give up on the lock first.
+PATIENT = replace(TEST_SETTINGS, lock_timeout_s=10.0)
+
+
+async def test_a_change_set_stored_while_the_request_waited_for_the_record_is_found(seeded: Seeded) -> None:
     """The look comes once the record's row is locked, so it sees what a transaction that held the row before it
     left: a look made first would miss a change set stored while the request waited, and leave the record collected
     next to it."""
-    lease = await leased(store)
     stored: list[int] = []
     found: list[Waiting | None] = []
 
-    async def request() -> None:
-        found.append(await end_with_waiting(store, lease))
+    async with open_store(seeded.db.app_url, PATIENT) as (patient, _):
+        lease = await leased(patient)
 
-    with psycopg.connect(seeded.db.migrator_url) as holder:
-        _ = holder.execute("SELECT 1 FROM raw_records WHERE record_id = %s FOR NO KEY UPDATE", (lease.record_id,))
-        async with anyio.create_task_group() as requests:
-            requests.start_soon(request)
-            await wait_for(lambda: app_backends_waiting_on_a_lock(seeded.db) == 1)
-            stored.append(seed_change_set(seeded, lease.record_id, status="pending"))
-            holder.rollback()
+        async def request() -> None:
+            found.append(await end_with_waiting(patient, lease))
+
+        with psycopg.connect(seeded.db.migrator_url) as holder:
+            _ = holder.execute("SELECT 1 FROM raw_records WHERE record_id = %s FOR NO KEY UPDATE", (lease.record_id,))
+            async with anyio.create_task_group() as requests:
+                requests.start_soon(request)
+                await wait_for(lambda: app_backends_waiting_on_a_lock(seeded.db) == 1)
+                stored.append(seed_change_set(seeded, lease.record_id, status="pending"))
+                holder.rollback()
 
     assert len(stored) == 1
     assert [None if one is None else one.proposal.change_set_id for one in found] == stored
