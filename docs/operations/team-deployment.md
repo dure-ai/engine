@@ -98,6 +98,12 @@ made with, so after updating the code, for example with `git pull`, run `uv sync
 installs the dependencies the new code names and makes the environment again when its Python is too old. `dure-serve`
 checks its Python before anything else and stops with exit status 2 on an older one, with the same advice.
 
+When the host has no Python from 3.14.6 on, `uv sync` downloads one, by default into the home directory of the user
+who runs it, and the environment then points there. The unit below runs as `dure` with `ProtectHome=yes`, so the
+service cannot read a Python under a home directory and fails to start with `Permission denied`. Set
+`UV_PYTHON_INSTALL_DIR` to a directory the service user can read, such as `/opt/dure-mem/python`, for that
+`uv sync`.
+
 **Database connections.** The engine holds one connection pool, for the token check and everything else, of up to
 `max_size` connections (10 by default); the server's `max_connections` needs room for it. The startup role check
 opens one connection of its own before the pool and closes it again.
