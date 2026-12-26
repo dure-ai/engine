@@ -13,8 +13,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dure_mem.app.judging import Judged, JudgedCandidate
 from dure_mem.app.record_outcome import RecordOutcome, decision_answer, waiting_answer
 from dure_mem.domain.models import CallerPrincipal, HmacKey
-from dure_mem.domain.proposals import PendingReason, kept_confidence, ordered_reasons
-from dure_mem.domain.text_norm import DiffCondition, DiffItem, DiffSubject, diff_hmac, diff_payload
+from dure_mem.domain.proposals import PendingReason, ordered_reasons
+from dure_mem.domain.text_norm import DiffItem, DiffSubject, diff_hmac, diff_payload
 from dure_mem.ports.store import NewClaim, NewProposal, ProposalItem, StorePort, Waiting
 
 
@@ -123,7 +123,7 @@ def _item(claim_id: int, judged: JudgedCandidate) -> ProposalItem:
         quote_text=draft.quote_text,
         conditions=draft.conditions,
         verdict=comparison.verdict,
-        confidence=kept_confidence(comparison.verbalized_confidence),
+        confidence=comparison.verbalized_confidence,
         inconsistency=comparison.inconsistency,
         # The revision the judge was shown and named, never an id it was not shown.
         target_revision_id=None if judged.target is None else judged.target.revision_id,
@@ -138,7 +138,7 @@ def _diff_item(item: ProposalItem, quotes: Mapping[int, str]) -> DiffItem:
         verdict=item.verdict,
         claim_text=item.claim_text,
         quote_text=item.quote_text,
-        conditions=tuple(DiffCondition(c.key, c.value, c.quote_text) for c in item.conditions),
+        conditions=item.conditions,
         target_revision_id=item.target_revision_id,
         target_quote_text=item.target_quote(quotes),
     )

@@ -17,7 +17,7 @@ from dure_mem.app import ingest_service
 from dure_mem.app.ingest_service import Admitted, IngestService, LeaseHold
 from dure_mem.app.record_outcome import RecordOutcome
 from dure_mem.config import LlmSettings, PoolSettings, UpstageEndpoint
-from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, ScopeRef
+from dure_mem.domain.models import CallerPrincipal, Condition, ScopeRef
 from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac
 from dure_mem.domain.tokens import Scope
 from dure_mem.errors import DureError, LlmFailureReason, NoTimeForCallError, StoreAccessError, StoreError
@@ -35,22 +35,14 @@ from tests.async_barrier import Barrier
 from tests.auth_world import MemoryAudit
 from tests.blocking import Blocker
 from tests.db import DbUnderTest
+from tests.record_world import KEY
 from tests.solar_doubles import API_KEY, PROMPT_HMAC, Script, rig
-from tests.store_db import Seeded, caller, default_to_repeatable_read, open_store, slow_commits_of
+from tests.store_db import Seeded, default_to_repeatable_read, open_store, slow_commits_of, writer
 
-KEY = HmacKey("test-key-1", b"k" * 32)
 TEXT = "Deploys stop on Thursdays. Hotfixes are the exception."
 QUOTE = "Deploys stop on Thursdays."
 OTHER_TEXT = "Deploys stop on Thursdays. Rollbacks may run on any day."
-ALL_WRITES: frozenset[Scope] = frozenset(
-    {"memory:read", "memory:write:personal", "memory:write:team", "memory:write:org"}
-)
-
 pytestmark = pytest.mark.anyio
-
-
-def writer(principal: str = "bob", scopes: frozenset[Scope] = ALL_WRITES) -> CallerPrincipal:
-    return replace(caller(principal=principal), scopes=scopes)
 
 
 def claim(quote: str = QUOTE, conditions: Sequence[Condition] = ()) -> ExtractedClaimDraft:

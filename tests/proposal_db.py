@@ -1,32 +1,16 @@
-"""What the change set tests share: a leased record, the release a proposal is based on, and change sets in states
-only the migration role can write."""
+"""What the change set tests share: the release a proposal is based on, and change sets in states only the migration
+role can write."""
 
 import json
 from collections.abc import Sequence
 
 import psycopg
 
-from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
-from dure_mem.domain.text_norm import content_hmac
-from dure_mem.infra.postgres.uow import PgStore
-from dure_mem.ports.store import Lease, NewRecord
-from tests.store_db import Seeded, buckets, caller, current_release
-
-KEY = HmacKey("test-key-1", b"k" * 32)
-TEXT = "Deploys freeze on Fridays. Lunch is at noon. Hotfixes are the exception."
-
-TEAM_A = ScopeRef("acme-org", "team", "team-a")  # where bob's records go
-TEAM_B = ScopeRef("acme-org", "team", "team-b")
+from dure_mem.domain.models import ScopeRef
+from tests.record_db import hold
+from tests.store_db import Seeded, buckets, current_release
 
 DIFF_HMAC = bytes(range(32, 64))
-
-
-async def leased(store: PgStore, by: CallerPrincipal | None = None, scope: ScopeRef = TEAM_A) -> Lease:
-    """A collected record of TEXT in scope, leased to the request that stored it."""
-    author = by or caller()
-    record = NewRecord(scope, author.principal_id, content_hmac(KEY.secret, TEXT), KEY.key_id, TEXT, None)
-    async with store.write_tx(author) as uow:
-        return await uow.records.add(record)
 
 
 def base(seeded: Seeded) -> int:
@@ -123,19 +107,6 @@ def waiting(  # noqa: PLR0913 - one argument for each column a test may need to 
     )
     assert isinstance(change_set_id, int)
     return change_set_id
-
-
-def hold(seeded: Seeded, revision_id: int, reason: str = "quote_lost") -> None:
-    """Put a revision on hold the way the store keeps one: without its text when what it rested on was deleted."""
-    seeded.db.execute("UPDATE knowledge_revisions SET status = 'held', hold_reason = %s,"
-        " claim_text = CASE WHEN %s = 'source_deleted' THEN NULL ELSE claim_text END,"
-        " quote_text = CASE WHEN %s = 'source_deleted' THEN NULL ELSE quote_text END"
-        " WHERE revision_id = %s",
-        reason,
-        reason,
-        reason,
-        revision_id,
-    )
 
 
 def everywhere(seeded: Seeded) -> dict[ScopeRef, tuple[int, int]]:

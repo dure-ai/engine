@@ -20,7 +20,14 @@ from dure_mem.domain.models import (
     ScopeRef,
     ScopeType,
 )
-from dure_mem.domain.proposals import PendingReason, Verdict, ordered_reasons, primary_verdict, proposal_confidence
+from dure_mem.domain.proposals import (
+    PendingReason,
+    Verdict,
+    kept_confidence,
+    ordered_reasons,
+    primary_verdict,
+    proposal_confidence,
+)
 from dure_mem.domain.text_norm import diff_hash_text
 from dure_mem.errors import LlmFailureReason
 from dure_mem.ports.embedder import Vector
@@ -348,7 +355,10 @@ class ProposalItem:
     conditions_quoted and value_changed are what the gates found when the candidate was judged: whether each of its
     conditions is quoted from the record's text, and whether it would change a number, a date, a negation or an
     exception marker of its target. They are kept because the target may have changed by the time a decision is
-    recorded with them."""
+    recorded with them.
+
+    confidence is kept as kept_confidence keeps it, whatever value an item is made with: the items of a change set
+    and the confidence of the change set, which is that of one of them, then never differ."""
 
     claim_id: int
     claim_text: str
@@ -360,6 +370,9 @@ class ProposalItem:
     target_revision_id: int | None
     conditions_quoted: bool
     value_changed: bool
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "confidence", kept_confidence(self.confidence))
 
     def target_quote(self, quotes: Mapping[int, str]) -> str | None:
         """The quote of its target among quotes, which hold the quote of each target that still has one to show.

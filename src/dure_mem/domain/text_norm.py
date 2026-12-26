@@ -23,6 +23,9 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import cast
 
+from dure_mem.domain.models import Condition
+from dure_mem.domain.proposals import Verdict
+
 type JsonValue = bool | int | float | str | Sequence[JsonValue] | Mapping[str, JsonValue] | None
 
 _DIFF_HASH_PREFIX = "hmac-sha256:"
@@ -240,23 +243,16 @@ def diff_hmac(key: bytes, payload: JsonValue) -> bytes:
 
 
 @dataclass(frozen=True)
-class DiffCondition:
-    key: str
-    value: str
-    quote_text: str
-
-
-@dataclass(frozen=True)
 class DiffItem:
     """One candidate of a proposal as the person who decides on it reads it. target_quote_text is the quote of the
     revision the candidate names, as the store holds it when the hash is taken: a target that is retracted or deleted
     afterwards no longer gives it, so the hash a person was shown stops matching."""
 
     claim_id: int
-    verdict: str
+    verdict: Verdict
     claim_text: str
     quote_text: str
-    conditions: tuple[DiffCondition, ...]
+    conditions: tuple[Condition, ...]
     target_revision_id: int | None
     target_quote_text: str | None
 
@@ -300,15 +296,15 @@ def diff_payload(subject: DiffSubject) -> JsonValue:
 
 def _item_payload(item: DiffItem) -> JsonValue:
     conditions = sorted(
-        ((nfc(c.key), nfc(c.value), nfc(c.quote_text)) for c in item.conditions),
-        key=lambda parts: tuple(_code_units(part) for part in parts),
+        (Condition(nfc(c.key), nfc(c.value), nfc(c.quote_text)) for c in item.conditions),
+        key=lambda c: (_code_units(c.key), _code_units(c.value), _code_units(c.quote_text)),
     )
     return {
         "claim_id": item.claim_id,
-        "verdict": nfc(item.verdict),
+        "verdict": item.verdict,
         "claim_text": nfc(item.claim_text),
         "quote_text": nfc(item.quote_text),
-        "conditions": [{"key": key, "value": value, "quote_text": quote} for key, value, quote in conditions],
+        "conditions": [c.to_json() for c in conditions],
         "target_revision_id": item.target_revision_id,
         "target_quote_text": None if item.target_quote_text is None else nfc(item.target_quote_text),
     }

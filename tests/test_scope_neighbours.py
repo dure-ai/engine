@@ -1,6 +1,6 @@
 """nearest_in_scope: the revisions of one scope that a candidate is judged against, on the database."""
 
-from typing import LiteralString
+from collections.abc import Callable
 
 import psycopg
 import pytest
@@ -13,13 +13,11 @@ from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.embedder import EMBEDDING_DIM, Vector
 from dure_mem.ports.llm import ExistingKnowledgeBrief
 from tests.knowledge_db import add_knowledge, index_seeded, vector_of
-from tests.store_db import Seeded, add_release, buckets, caller, callers, current_release
+from tests.record_db import BOB, ORG, TEAM_A, hold, retract
+from tests.store_db import Seeded, add_release, bucket_name, buckets, caller, callers, current_release
 
 pytestmark = pytest.mark.anyio
 
-BOB = ScopeRef("acme-org", "personal", "bob")
-TEAM_A = ScopeRef("acme-org", "team", "team-a")
-ORG = ScopeRef("acme-org", "org", "*")
 CAROL = ScopeRef("acme-org", "personal", "carol")  # bob's org, not visible to bob
 GLOBEX_BOB = ScopeRef("globex-org", "personal", "bob")
 
@@ -98,18 +96,13 @@ async def test_no_queries_give_no_lists(store: PgStore, seeded: Seeded) -> None:
     assert await neighbours(store, BOB, []) == []
 
 
-@pytest.mark.parametrize(
-    "change",
-    [
-        "UPDATE knowledge_revisions SET status = 'held', hold_reason = 'quote_lost' WHERE revision_id = %s",
-        "UPDATE knowledge_revisions SET status = 'retracted' WHERE revision_id = %s",
-    ],
-    ids=["held", "retracted"],
-)
-async def test_held_and_retracted_revisions_are_left_out(store: PgStore, seeded: Seeded, change: LiteralString) -> None:
+@pytest.mark.parametrize("change", [hold, retract], ids=["held", "retracted"])
+async def test_held_and_retracted_revisions_are_left_out(
+    store: PgStore, seeded: Seeded, change: Callable[[Seeded, int], None]
+) -> None:
     kept = add_knowledge(seeded.db, BOB, LUNCH)
     gone = add_knowledge(seeded.db, BOB, FREEZE)
-    seeded.db.execute(change, gone)
+    change(seeded, gone)
 
     assert ids(await neighbours(store, BOB, [vector_of(FREEZE)])) == [[kept]]
 
@@ -177,7 +170,7 @@ async def test_every_bucket_is_searched_alone_or_refused_as_the_oracle_says(
     wrong: list[str] = []
 
     for bucket in buckets():
-        name = f"{bucket.org_id}/{bucket.scope_type}/{bucket.owner_id}"
+        name = bucket_name(bucket)
         try:
             found = ids(await neighbours(store, bucket, [query], by=by, admin_review=admin_review))
         except StoreAccessError:

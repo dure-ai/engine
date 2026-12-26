@@ -15,10 +15,9 @@ from dure_mem.app.ingest_service import Admitted, IngestService
 from dure_mem.app.judging import Judged, JudgedCandidate
 from dure_mem.app.record_outcome import RecordOutcome
 from dure_mem.domain.access import may_write, own_scope
-from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, InternalCapability, ScopeRef, ScopeType
+from dure_mem.domain.models import CallerPrincipal, Condition, InternalCapability, ScopeRef, ScopeType
 from dure_mem.domain.proposals import Verdict
 from dure_mem.domain.text_norm import embed_text_hmac
-from dure_mem.domain.tokens import Scope
 from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError, NoTimeForCallError
 from dure_mem.infra.hash_embedder import HASH_MODEL, HashEmbedder
 from dure_mem.infra.postgres.repos import PgEmbedCache, PgRecords
@@ -37,30 +36,23 @@ from dure_mem.ports.llm import (
 from dure_mem.ports.store import Lease
 from tests.auth_world import MemoryAudit
 from tests.knowledge_db import add_knowledge, index_seeded, passage_of
+from tests.record_db import BOB, GLOBEX_TEAM_A, ORG, TEAM_A, TEAM_B, raw_records, retract, sources
+from tests.record_world import KEY
 from tests.store_db import (
+    ALL_WRITES,
     TEST_SETTINGS,
     Seeded,
     app_backends_waiting_on_a_lock,
-    caller,
+    bucket_name,
     callers,
     current_release,
     open_store,
     slow_commits_of,
     wait_for,
+    writer,
 )
 
 pytestmark = pytest.mark.anyio
-
-KEY = HmacKey("test-key-1", b"k" * 32)
-ALL_WRITES: frozenset[Scope] = frozenset(
-    {"memory:read", "memory:write:personal", "memory:write:team", "memory:write:org"}
-)
-
-TEAM_A = ScopeRef("acme-org", "team", "team-a")  # where bob's records go
-TEAM_B = ScopeRef("acme-org", "team", "team-b")
-BOB = ScopeRef("acme-org", "personal", "bob")
-ORG = ScopeRef("acme-org", "org", "*")
-GLOBEX_TEAM_A = ScopeRef("globex-org", "team", "team-a")
 
 FREEZE = "Deploys freeze on Fridays."
 LUNCH = "Lunch is served at noon."
@@ -180,10 +172,6 @@ class Embedder(HashEmbedder):
         return await super().embed_query(text, scope=scope)
 
 
-def writer(principal: str = "bob") -> CallerPrincipal:
-    return replace(caller(principal=principal), scopes=ALL_WRITES)
-
-
 def claim(quote: str = FREEZE, text: str = FREEZE_CLAIM, conditions: Sequence[Condition] = ()) -> ExtractedClaimDraft:
     return ExtractedClaimDraft(text, quote, tuple(conditions))
 
@@ -226,15 +214,8 @@ def only(result: RecordOutcome | Judged) -> JudgedCandidate:
     return candidate
 
 
-def sources(seeded: Seeded, revision_id: int) -> object:
-    [(found,)] = seeded.db.query(
-        "SELECT source_record_ids FROM knowledge_revisions WHERE revision_id = %s", revision_id
-    )
-    return found
-
-
 def record_states(seeded: Seeded) -> list[tuple[object, ...]]:
-    return seeded.db.query("SELECT ingest_status, last_error_code, provenance FROM raw_records ORDER BY record_id")
+    return raw_records(seeded, "ingest_status, last_error_code, provenance")
 
 
 def cached(seeded: Seeded) -> list[tuple[object, ...]]:
@@ -744,10 +725,9 @@ async def test_a_revision_that_is_replaced_while_the_judge_answers_is_left_for_a
 ) -> None:
     revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
 
-    def retract() -> None:
-        seeded.db.execute("UPDATE knowledge_revisions SET status = 'retracted' WHERE revision_id = %s", revision)
+    retracted = Judge([claim()], says("same"), before_answer=lambda: retract(seeded, revision))
 
-    result = only(await judge(ingest(store, Judge([claim()], says("same"), before_answer=retract))))
+    result = only(await judge(ingest(store, retracted)))
 
     # The answer was about a revision that is no longer current: the proposal keeps it, for a confirm to find stale.
     assert (result.comparison.target_revision_id, sources(seeded, revision)) == (revision, [])
@@ -800,10 +780,9 @@ async def test_candidates_that_repeat_one_revision_that_was_replaced_meanwhile_a
 ) -> None:
     revision = revision_saying(seeded, FREEZE_CLAIM, FREEZE)
 
-    def retract() -> None:
-        seeded.db.execute("UPDATE knowledge_revisions SET status = 'retracted' WHERE revision_id = %s", revision)
+    retracted = Judge(TWICE, says("same"), before_answer=lambda: retract(seeded, revision))
 
-    result = await judge(ingest(store, Judge(TWICE, says("same"), before_answer=retract)))
+    result = await judge(ingest(store, retracted))
 
     # Neither was attached, so the proposal holds two candidates for one revision after all.
     assert (inconsistencies(result), sources(seeded, revision)) == (["duplicate_target", "duplicate_target"], [])
@@ -979,7 +958,7 @@ async def cancel_during_the_renewal(
     monkeypatch.setattr(PgRecords, "renew", real)
 
 
-LEASE_STATE = "SELECT ingest_status, next_retry_at <= now() FROM raw_records"  # (status, whether the lease has ended)
+LEASE_STATE = "ingest_status, next_retry_at <= now()"  # (status, whether the lease has ended)
 
 
 async def test_a_cancel_during_the_commit_that_renews_the_lease_still_ends_it(
@@ -991,7 +970,7 @@ async def test_a_cancel_during_the_commit_that_renews_the_lease_still_ends_it(
 
     await cancel_during_the_renewal(service, admitted, monkeypatch)
 
-    assert seeded.db.query(LEASE_STATE) == [("collected", True)]
+    assert raw_records(seeded, LEASE_STATE) == [("collected", True)]
 
 
 async def test_a_cancel_during_a_renewal_commit_that_fails_ends_the_lease_held_before(
@@ -1003,7 +982,7 @@ async def test_a_cancel_during_a_renewal_commit_that_fails_ends_the_lease_held_b
 
     await cancel_during_the_renewal(service, admitted, monkeypatch)
 
-    assert seeded.db.query(LEASE_STATE) == [("collected", True)]
+    assert raw_records(seeded, LEASE_STATE) == [("collected", True)]
     assert nothing_written(seeded)
 
 
@@ -1091,7 +1070,7 @@ async def test_a_call_refused_for_too_little_time_ends_the_lease_and_queues_noth
 
     # Not queued: the provider did not fail, so the same text sent again takes the record over at once.
     assert e.value.error_code == "NOT_ENOUGH_TIME"
-    assert seeded.db.query(LEASE_STATE) == [("collected", True)]
+    assert raw_records(seeded, LEASE_STATE) == [("collected", True)]
     assert (record_states(seeded), nothing_written(seeded, revision)) == ([("collected", None, {})], True)
 
 
@@ -1123,7 +1102,7 @@ async def test_the_judge_is_shown_only_the_bucket_the_record_goes_to(
 
     result = only(await judge_admitted(service, admitted, by))
 
-    said = f"{bucket.org_id}/{bucket.scope_type}/{bucket.owner_id}"
+    said = bucket_name(bucket)
     own = ExistingKnowledgeBrief(seeded.revisions[bucket], said, said, ())
     assert [(existing, scope) for _, existing, scope, _ in llm.shown] == [((own,), bucket)]
     assert (result.read_revision_ids, result.target) == ((own.revision_id,), own)

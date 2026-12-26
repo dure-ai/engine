@@ -11,14 +11,13 @@ from dure_mem.domain.models import CallerPrincipal, ScopeRef, ScopeType
 from dure_mem.errors import StoreAccessError
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.ports.store import HeldRevision, Opened, ReviewQueue
-from tests.proposal_db import DIFF_HMAC, TEAM_A, TEAM_B, everywhere, hold, requote, waiting
+from tests.proposal_db import DIFF_HMAC, everywhere, requote, waiting
+from tests.record_db import BOB, ORG, TEAM_A, TEAM_B, hold
 from tests.store_db import Seeded, add_revision, buckets, caller, callers, current_release
 
 pytestmark = pytest.mark.anyio
 
 ALL: tuple[ScopeType, ...] = ("personal", "team", "org")
-ORG = ScopeRef("acme-org", "org", "*")
-BOB = ScopeRef("acme-org", "personal", "bob")
 CAROL = ScopeRef("acme-org", "personal", "carol")
 ALICE = caller(principal="alice")  # the admin of acme-org, in team-a
 
