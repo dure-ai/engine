@@ -12,6 +12,7 @@ import re
 from collections.abc import AsyncGenerator, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
+from functools import partial
 from itertools import count
 from typing import cast, override
 
@@ -20,13 +21,16 @@ from httpx2 import AsyncClient
 from psycopg import sql
 
 from dure_mem.adapters.mcp.entry import DureMCPServer
+from dure_mem.adapters.mcp.pending_tool import add_pending_tool
 from dure_mem.adapters.mcp.recall_tool import add_recall_tool
 from dure_mem.adapters.mcp.record_tool import add_record_tool
 from dure_mem.adapters.mcp.server import build_app
+from dure_mem.app.decision_service import DecisionService
 from dure_mem.app.ingest_service import IngestService
+from dure_mem.app.proposal_service import propose
 from dure_mem.app.recall_service import RecallService
 from dure_mem.config import ServerSettings
-from dure_mem.domain.models import CallerPrincipal, Condition, ScopeRef
+from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac
 from dure_mem.domain.tokens import IssuedToken, Scope, allowed_scopes
 from dure_mem.errors import LlmFailureReason
@@ -38,12 +42,20 @@ from dure_mem.infra.upstage.fake import FakeLlm
 from dure_mem.ports.audit import AuditPort
 from dure_mem.ports.embedder import EmbedderPort
 from dure_mem.ports.ledger import TokenUsage
-from dure_mem.ports.llm import Comparison, ExistingKnowledgeBrief, ExtractedClaimDraft, Extraction, LlmCallMeta
+from dure_mem.ports.llm import (
+    Comparison,
+    ExistingKnowledgeBrief,
+    ExtractedClaimDraft,
+    Extraction,
+    LlmCallMeta,
+    LlmComparisonResult,
+)
 from tests.db import DbUnderTest
 from tests.mcp_http_client import apost, rpc, serving
-from tests.recall_db import RecallSeed, confirm, open_seed, publish
-from tests.record_world import KEY, Proposing
-from tests.store_db import ORGS, TEAMS, TEST_SETTINGS, add_release, buckets, callers, first_int, open_store
+from tests.proposal_db import waiting
+from tests.recall_db import RecallSeed, confirm, hold, open_seed, publish
+from tests.record_world import KEY
+from tests.store_db import ORGS, TEAMS, TEST_SETTINGS, Seeded, add_release, buckets, callers, first_int, open_store
 from tests.untyped import JsonObject, json_list, json_object
 
 PLAN = "rollout plan"  # in the passage every bucket holds from the start
@@ -53,7 +65,9 @@ WORDS = (
     *("hedgehog", "jackrabbit", "kingfisher", "mongoose", "nightingale", "porcupine", "wolverine"),
 )
 # Ids start far apart, so a six-digit number in an answer names one row of one table.
-FIRST_REVISION, FIRST_KNOWLEDGE, FIRST_RECORD = 310_001, 520_001, 730_001
+FIRST_REVISION, FIRST_KNOWLEDGE, FIRST_RECORD, FIRST_CHANGE_SET = 310_001, 520_001, 730_001, 910_001
+# The key of the hash each proposal carries. The hash is in no mark: it says nothing without the key.
+DIFF_KEY = HmacKey("leak-diff-key", b"d" * 32)
 
 
 # ---- Who asks, and who may see what.
@@ -99,6 +113,24 @@ def hidden_of_each_kind(who: CallerPrincipal) -> list[ScopeRef]:
         ScopeRef(who.org_id, "team", team),
         *(replace(scope, org_id=other_org(who)) for scope in seen_by(who)),
     ]
+
+
+def reviewed_by(who: CallerPrincipal) -> list[ScopeRef]:
+    """The scopes whose review queue who reads: a member none, a reviewer their own team's, an admin every scope of the
+    org."""
+    match who.role:
+        case "member":
+            return []
+        case "reviewer":
+            return [ScopeRef(who.org_id, "team", who.team_id)]
+        case "admin":
+            return [scope for scope in buckets() if scope.org_id == who.org_id]
+
+
+def queues_closed_to(who: CallerPrincipal) -> list[ScopeRef]:
+    """One scope of each kind whose queue who does not read: who's own scopes and the hidden ones of each kind, less
+    what who reviews."""
+    return [scope for scope in (*seen_by(who), *hidden_of_each_kind(who)) if scope not in reviewed_by(who)]
 
 
 # ---- What gives a scope away.
@@ -149,11 +181,17 @@ class Passage:
 
 class WholeTextLlm(FakeLlm):
     """Extracts one claim from any text: the text itself, quoted whole. It keeps every text it was shown, so a hidden
-    text given to the model is found even when the answer does not repeat it."""
+    text given to the model is found even when the answer does not repeat it, and for each comparison the scope the
+    record goes to and the revisions it was shown.
 
-    def __init__(self, *, fail_with: LlmFailureReason | None = None) -> None:
+    With names, it answers every comparison that the claim is the same as that revision, shown or not, as a model that
+    was talked into it would."""
+
+    def __init__(self, *, fail_with: LlmFailureReason | None = None, names: int | None = None) -> None:
         super().__init__(fail_with=fail_with)
+        self._names: int | None = names
         self.shown: list[object] = []
+        self.compared: list[tuple[ScopeRef, list[int]]] = []
 
     @override
     async def extract_claims(
@@ -177,7 +215,11 @@ class WholeTextLlm(FakeLlm):
         for known in existing:
             self.shown += [known.revision_id, known.claim_text, known.quote_text]
             self.shown += [c.to_json() for c in known.conditions]
-        return await super().compare_claim(candidate, existing, scope=scope, record_id=record_id)
+        self.compared.append((scope, [known.revision_id for known in existing]))
+        answered = await super().compare_claim(candidate, existing, scope=scope, record_id=record_id)
+        if self._names is None:
+            return answered
+        return replace(answered, result=LlmComparisonResult("same", self._names, 0.9, None, True, "exact_match"))
 
 
 @dataclass
@@ -278,6 +320,32 @@ class LeakWorld:
             (passage.revision_id,),
         )
 
+    def reword(self, passage: Passage, text: str) -> None:
+        """Make text the claim and the quote of passage, with no conditions, so that a claim of text repeats it."""
+        _ = self.conn.execute(
+            "UPDATE knowledge_revisions SET claim_text = %s, quote_text = %s, conditions = '[]' WHERE revision_id = %s",
+            (text, text, passage.revision_id),
+        )
+
+    def plant_proposal(self, scope: ScopeRef, verdict: str, *, target: int | None = None) -> int:
+        """A proposal that waits for a decision in scope, with the scope's word in its claim and its quote. target is
+        the revision its item names. Returns its change set id."""
+        word = self.words[scope]
+        change_set = waiting(Seeded(self.db, {}), scope, verdict, target=target)
+        record = first_int(
+            self.conn.execute(
+                "UPDATE change_sets SET items = jsonb_set(jsonb_set(items, '{0,claim_text}', to_jsonb(%s::text)),"
+                " '{0,quote_text}', to_jsonb(%s::text)) WHERE change_set_id = %s RETURNING record_id",
+                (f"claim {word}", f"quote {word}", change_set),
+            ).fetchone()
+        )
+        self.marks[scope] |= {word, str(change_set), str(record)}
+        return change_set
+
+    def hold(self, passage: Passage) -> None:
+        """Put passage on hold: it leaves every answer but the review queue."""
+        hold(self.conn, passage.revision_id)
+
     # ---- Calls.
 
     def marks_hidden_from(self, who: CallerPrincipal, sees: Sequence[ScopeRef]) -> set[str]:
@@ -326,13 +394,13 @@ class LeakWorld:
 
 @asynccontextmanager
 async def _engine(pool: AsyncPool, embedder: EmbedderPort, llm: WholeTextLlm) -> AsyncGenerator[AsyncClient]:
-    """server.build_app as dure-serve builds it, with the tools under test. The step that makes the proposal is a
-    stand-in that asks for a decision on every judged record, so a record that another scope's rows turned away or
-    answered for shows."""
+    """server.build_app as dure-serve builds it, with the tools under test. Every judged record that repeats nothing
+    ends as a proposal, so a record that another scope's rows turned away or answered for shows."""
 
     def register_tools(mcp: DureMCPServer, store: PgStore, audit: AuditPort) -> None:
         add_recall_tool(mcp, RecallService(store, embedder))
-        add_record_tool(mcp, IngestService(store, llm, embedder, audit, KEY), Proposing())
+        add_record_tool(mcp, IngestService(store, llm, embedder, audit, KEY), partial(propose, store, DIFF_KEY))
+        add_pending_tool(mcp, DecisionService(store, audit))
 
     async with serving(build_app(pool, TEST_SETTINGS, ServerSettings(), register_tools)) as client:
         yield client
@@ -352,6 +420,7 @@ def _start_ids_apart(conn: Connection) -> None:
     for table, column, first in (
         ("knowledge_revisions", "revision_id", FIRST_REVISION),
         ("raw_records", "record_id", FIRST_RECORD),
+        ("change_sets", "change_set_id", FIRST_CHANGE_SET),
     ):
         _ = conn.execute(
             sql.SQL("ALTER TABLE {} ALTER COLUMN {} RESTART WITH {}").format(

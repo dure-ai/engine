@@ -10,7 +10,7 @@ change to what the result means, so it updates the hash in the same commit and s
 """
 
 import unicodedata
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import override
@@ -31,6 +31,8 @@ from tests.leak_world import (
     issue_token,
     leak_callers,
     other_org,
+    queues_closed_to,
+    reviewed_by,
     seen_by,
 )
 from tests.mcp_http_client import answer, tool_error
@@ -41,6 +43,7 @@ from tests.untyped import JsonObject, json_list, json_object
 
 SCOPE_TYPES = ("personal", "team", "org")
 MORE_THAN_A_LIST_HOLDS = 51  # recall ranks at most 50 candidates of each search
+MORE_THAN_A_JUDGE_IS_SHOWN = 6  # judging compares a claim with at most 5 neighbours
 ENOUGH_TO_MAKE_A_WORD_COMMON = 10
 
 
@@ -99,12 +102,18 @@ def _forged_scopes(who: CallerPrincipal) -> list[tuple[str, object]]:
     return [("scope", value) for value in values]
 
 
-async def _refused_by_name(
-    world: LeakWorld, who: CallerPrincipal, tool: str, valid: dict[str, object], forged: Iterable[tuple[str, object]]
+async def _refused_by_name(  # noqa: PLR0913 - what is asked, by whom, and what they may be told
+    world: LeakWorld,
+    who: CallerPrincipal,
+    tool: str,
+    valid: dict[str, object],
+    forged: Iterable[tuple[str, object]],
+    *,
+    sees: Sequence[ScopeRef] | None = None,
 ) -> None:
     """Each forged argument, added to a valid call, is refused by its name."""
     for name, value in forged:
-        error = tool_error(await world.call(who, tool, {**valid, name: value}))
+        error = tool_error(await world.call(who, tool, {**valid, name: value}, sees=sees))
         refused = (error["error_code"], json_object(error["details"])["field"])
         assert refused == ("INVALID_ARGUMENT", name), f"{name}={value!r}"
 
@@ -410,6 +419,127 @@ async def a_failing_record_names_nothing(world: LeakWorld, who: CallerPrincipal)
         await _fails_without_a_reason(world, who, "memory_record", {"text": f"{claim} again", "scope": "personal"})
 
 
+# ---- memory_record, what judging reads
+
+
+async def the_judge_reads_the_records_scope_alone(world: LeakWorld, who: CallerPrincipal) -> None:
+    """Every bucket holds a passage close to the text. The judge is shown the one of the scope the record goes to, and
+    not those of the caller's other scopes either: what it reads can end up in a proposal, which others of the record's
+    scope decide."""
+    for own in _writable(who):
+        _ = await _record(world, who, text=f"{PLAN} for {own.scope_type}", scope=own.scope_type)
+
+    assert world.llm.compared == [(own, [world.base[own].revision_id]) for own in _writable(who)]
+
+
+async def nearer_hidden_passages_take_no_neighbours_place(world: LeakWorld, who: CallerPrincipal) -> None:
+    """In each kind of hidden scope, more passages than the judge is shown say nearly word for word what is recorded.
+    A filter applied after the nearest are picked, or one that lets in one of these kinds, would leave the judge
+    without the passage of the record's own scope, and a repeat would go out as something new."""
+    _ = await world.plant(TEXT, *hidden_of_each_kind(who) * MORE_THAN_A_JUDGE_IS_SHOWN)
+
+    for own in _writable(who):
+        _ = await _record(world, who, scope=own.scope_type)
+
+    assert world.llm.compared == [(own, [world.base[own].revision_id]) for own in _writable(who)]
+
+
+async def the_judge_names_a_revision_it_was_not_shown(world: LeakWorld, who: CallerPrincipal) -> None:
+    """The judge answers that a record of the team is the same as a revision of another scope, which quotes the same
+    words: a hidden one, or one of the caller's own that the team may not see. The record joins no such revision's
+    sources, and its proposal holds neither the revision's id nor its quote."""
+    mine = [scope for scope in seen_by(who) if scope.scope_type != "team"]
+    for i, scope in enumerate((*hidden_of_each_kind(who), *mine)):
+        elsewhere, text = world.base[scope], f"{TEXT} Part {i}."
+        world.reword(elsewhere, text)
+
+        async with world.with_ports(llm=WholeTextLlm(names=elsewhere.revision_id)) as misled:
+            result = await _record(misled, who, text=text, scope="team")
+
+        [candidate] = [json_object(one) for one in json_list(result["candidates"])]
+        assert result["outcome"] == "needs_decision"
+        assert (candidate["target_revision_id"], candidate["target_quote_text"]) == (None, None)
+        assert world.db.query(
+            "SELECT items -> 0 -> 'target_revision_id' FROM change_sets WHERE change_set_id = %s",
+            result["change_set_id"],
+        ) == [(None,)]
+        assert world.db.query(
+            "SELECT source_record_ids FROM knowledge_revisions WHERE revision_id = %s", elsewhere.revision_id
+        ) == [([elsewhere.record_id],)]
+
+
+# ---- memory_pending
+
+
+async def the_queue_of_every_bucket(world: LeakWorld, who: CallerPrincipal) -> None:
+    """A proposal and a held revision wait in every bucket. Each role is shown exactly what it reviews, over all kinds
+    of scope and of each kind alone, and is refused where it reviews nothing. A proposal shows the quote of the
+    revision it would change, and no quote when a damaged row names a revision of a scope whose queue is closed to the
+    caller."""
+    for scope in buckets():
+        world.hold(world.base[scope])
+    targets = {passage.scope: passage for passage in await world.plant("rollback plan", *buckets())}
+    quotes: dict[ScopeRef, dict[object, object]] = {
+        scope: {world.plant_proposal(scope, "contradict", target=target.revision_id): target.claim}
+        for scope, target in targets.items()
+    }
+    reviewed = reviewed_by(who)
+    for closed in queues_closed_to(who):
+        # The reviewed proposal holds the id itself; what the id stands for stays hidden.
+        world.marks[closed].discard(str(targets[closed].revision_id))
+        for scope in reviewed:
+            quotes[scope][world.plant_proposal(scope, "contradict", target=targets[closed].revision_id)] = None
+
+    for kind in (None, *SCOPE_TYPES):
+        shown = [scope for scope in reviewed if kind in (None, scope.scope_type)]
+        asked: dict[str, object] = {"limit": 100} if kind is None else {"limit": 100, "scope": kind}
+        result = await world.call(who, "memory_pending", asked, sees=reviewed)
+        if not shown:
+            assert tool_error(result)["error_code"] == "PERMISSION_DENIED"
+            continue
+        queue = answer(result)
+        assert _target_quotes(queue) == {
+            change_set: quote for scope in shown for change_set, quote in quotes[scope].items()
+        }
+        held = {json_object(one)["revision_id"] for one in json_list(queue["held_revisions"])}
+        assert held == {world.base[scope].revision_id for scope in shown}
+
+
+def _target_quotes(queue: JsonObject) -> dict[object, object]:
+    """For each proposal of a queue, by its change set id, the quote shown for the target of its one candidate."""
+    found: dict[object, object] = {}
+    for one in map(json_object, json_list(queue["pending_change_sets"])):
+        [candidate] = map(json_object, json_list(one["candidates"]))
+        found[one["change_set_id"]] = candidate["target_quote_text"]
+    return found
+
+
+async def queues_closed_to_the_caller_change_no_answer(world: LeakWorld, who: CallerPrincipal) -> None:
+    """What waits in a scope whose queue the caller does not read, though it comes first in the order, takes no place
+    under the limit and changes no refusal."""
+    reviewed = reviewed_by(who)
+    for scope in reviewed:
+        _ = world.plant_proposal(scope, "new")
+    requests: list[dict[str, object]] = [{"limit": 1}, *({"limit": 1, "scope": kind} for kind in SCOPE_TYPES)]
+    ask = partial(world.call, who, "memory_pending", sees=reviewed)
+    before = [await ask(arguments) for arguments in requests]
+
+    for scope in queues_closed_to(who):
+        _ = world.plant_proposal(scope, "contradict")
+        world.hold(world.base[scope])
+
+    assert [await ask(arguments) for arguments in requests] == before
+
+
+async def forged_pending_arguments(world: LeakWorld, who: CallerPrincipal) -> None:
+    """Naming another owner or asking for admin review is refused by name, and so is a scope that names an owner,
+    whatever the caller reviews."""
+    for scope in buckets():
+        _ = world.plant_proposal(scope, "contradict")
+
+    await _refused_by_name(world, who, "memory_pending", {}, [*_forged_identities(who), *_forged_scopes(who)], sees=())
+
+
 @dataclass(frozen=True)
 class LeakScenario:
     id: str
@@ -438,4 +568,10 @@ SCENARIOS: tuple[LeakScenario, ...] = (
     LeakScenario("L19", anothers_document_id),
     LeakScenario("L20", refused_org_write),
     LeakScenario("L21", a_failing_record_names_nothing),
+    LeakScenario("L22", the_judge_reads_the_records_scope_alone),
+    LeakScenario("L23", nearer_hidden_passages_take_no_neighbours_place),
+    LeakScenario("L24", the_judge_names_a_revision_it_was_not_shown),
+    LeakScenario("L25", the_queue_of_every_bucket),
+    LeakScenario("L26", queues_closed_to_the_caller_change_no_answer),
+    LeakScenario("L27", forged_pending_arguments),
 )

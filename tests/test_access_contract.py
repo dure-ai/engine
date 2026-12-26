@@ -120,8 +120,8 @@ def _name(scope: ScopeRef) -> str:
 # The scenario set: each file it is written in, with the SHA-256 of its text with "\n" line ends. A change to what a
 # scenario or its check says shows up as a change here too, with its reason in the commit.
 SCENARIO_FILES = {
-    "leak_scenarios.py": "9c6e142728223799609ed9b0635c30f6a40de1a6be82c8a0563543dbb1d3a24a",
-    "leak_world.py": "7a8002444848e2b728a3b5a98360d59cf24667b0ee13a60cf3d5e5d2a1553c35",
+    "leak_scenarios.py": "bad176277124b94053d7b72ac607dadd183ffe39f8edc5bc0e92f4eeed49995d",
+    "leak_world.py": "1d4553eb1d7743e13e08b6cb2a9f5c79f11cc14acc271714731cd00b0bd7ec28",
 }
 
 
@@ -134,8 +134,8 @@ def test_a_file_of_the_scenario_set_has_not_changed(name: str, fixed: str) -> No
     )
 
 
-def test_the_set_is_twenty_one_scenarios_for_eight_callers() -> None:
-    assert [scenario.id for scenario in SCENARIOS] == [f"L{n:02}" for n in range(1, 22)]
+def test_the_set_is_twenty_seven_scenarios_for_eight_callers() -> None:
+    assert [scenario.id for scenario in SCENARIOS] == [f"L{n:02}" for n in range(1, 28)]
     assert len({(who.org_id, who.principal_id) for who in leak_callers()}) == 8
 
 
