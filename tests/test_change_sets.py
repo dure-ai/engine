@@ -4,6 +4,7 @@ the database."""
 import json
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import datetime
 from decimal import Decimal
 from typing import get_args
 
@@ -291,6 +292,8 @@ async def test_the_stored_proposal_comes_back(store: PgStore, seeded: Seeded) ->
     stored = await add(store, lease, proposal(seeded, [one]))
 
     assert stored is not None
+    [(created_at,)] = change_sets(seeded, "created_at")
+    assert isinstance(created_at, datetime)
     assert stored == Proposal(
         change_set_id=stored.change_set_id,
         record_id=lease.record_id,
@@ -303,6 +306,7 @@ async def test_the_stored_proposal_comes_back(store: PgStore, seeded: Seeded) ->
         reason="auto_mode_off",
         reasons=("auto_mode_off",),
         diff_hmac=DIFF_HMAC,
+        created_at=created_at,
     )
 
 

@@ -257,22 +257,6 @@ class WaitingRecords(Protocol):
         ...
 
 
-@dataclass(frozen=True)
-class Opened:
-    """A record that admin review showed a caller, or let them change, outside their own scopes."""
-
-    kind: Literal["record"]
-    target_id: int
-
-
-class AuditWriter(Protocol):
-    async def add_admin_review(self, tool: str, opened: Sequence[Opened]) -> None:
-        """Record, as the transaction's caller, that tool opened each of opened through admin review: one
-        admin_review_used row for each, none of which holds any text. Raises StoreAccessError in a transaction
-        without admin review."""
-        ...
-
-
 class SuppressionReader(Protocol):
     async def suppressed_quotes(self, scope: ScopeRef, quote_hmacs: Collection[bytes]) -> frozenset[bytes]:
         """Those of quote_hmacs that suppressed_hmacs holds for this scope. Refuses a scope the caller may not see
@@ -482,6 +466,7 @@ class Proposal:
     reason: PendingReason
     reasons: tuple[PendingReason, ...]
     diff_hmac: bytes
+    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -529,6 +514,65 @@ class ProposalStore(Protocol):
         ...
 
 
+HoldReason = Literal["source_deleted", "quote_lost"]
+
+
+@dataclass(frozen=True)
+class HeldRevision:
+    """A revision that answers leave out until a person has looked at it. One held because what it rested on was
+    deleted holds no text; one held because its quote is no longer in its source keeps its own."""
+
+    revision_id: int
+    knowledge_id: int
+    scope: ScopeRef
+    hold_reason: HoldReason
+    claim_text: str | None
+    quote_text: str | None
+
+
+@dataclass(frozen=True)
+class ReviewQueue:
+    """The start of the review queue, in the order a reviewer takes it. read_at is the database's time of the
+    read, by which the days a proposal has waited are counted."""
+
+    held: tuple[HeldRevision, ...]
+    proposals: tuple[Waiting, ...]
+    read_at: datetime
+
+
+class ReviewReader(Protocol):
+    """What waits for a person: held revisions and change sets, those a retract or a delete made included."""
+
+    async def queue(self, scope_types: Collection[ScopeType], limit: int) -> ReviewQueue:
+        """What waits in the scopes of scope_types that the transaction may see, which admin review widens to the
+        caller's whole org. Held revisions come first, in the order they were made: the store keeps no time of a
+        hold. Then the proposals a retract or a delete made, then the others by the verdict each is listed under, in
+        the order of domain.proposals.REVIEW_ORDER, the oldest first within each. At most limit entries in all,
+        counted from the top, so held revisions alone can fill it.
+
+        Every pending change set, a reconfirm proposal included, must hold its items in the shape a judged one
+        does: one that does not fails the whole read with a StoreError, for every caller whose queue it is in.
+        Raises ValueError for a limit below 1."""
+        ...
+
+
+@dataclass(frozen=True)
+class Opened:
+    """A change set, a revision or a record that admin review showed a caller, or let them change, outside their own
+    scopes."""
+
+    kind: Literal["change_set", "revision", "record"]
+    target_id: int
+
+
+class AuditWriter(Protocol):
+    async def add_admin_review(self, tool: str, opened: Sequence[Opened]) -> None:
+        """Record, as the transaction's caller, that tool opened each of opened through admin review: one
+        admin_review_used row for each, none of which holds any text. Raises StoreAccessError in a transaction
+        without admin review."""
+        ...
+
+
 class UnitOfWork(Protocol):
     """One transaction for one caller. Repositories reached through it apply the caller's scope filter
     and take the request's pinned release id as a bind parameter.
@@ -573,10 +617,13 @@ class UnitOfWork(Protocol):
     def revision_sources(self) -> RevisionSources: ...
 
     @property
-    def audit(self) -> AuditWriter: ...
+    def proposals(self) -> ProposalStore: ...
 
     @property
-    def proposals(self) -> ProposalStore: ...
+    def review(self) -> ReviewReader: ...
+
+    @property
+    def audit(self) -> AuditWriter: ...
 
     async def commit_release_lock(self) -> int:
         """Lock the caller's org release pointer with SELECT ... FOR UPDATE until the transaction ends, and
