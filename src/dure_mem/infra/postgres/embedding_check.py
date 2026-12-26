@@ -5,12 +5,11 @@ model would drop out of search without a word. Startup stops instead, naming eac
 revisions, until they are embedded again. It reads model names and counts only, never a text or a vector.
 """
 
-import psycopg
 from psycopg.rows import dict_row
 
 from dure_mem.errors import EmbeddingModelError
 from dure_mem.infra.postgres.connection_type import Connection
-from dure_mem.infra.postgres.session import store_error
+from dure_mem.infra.postgres.session import driver_errors_translated
 
 _OTHER_MODELS = (
     "SELECT emb_model, count(*) AS revisions FROM knowledge_revisions"
@@ -24,11 +23,8 @@ def verify_embedding_model(conn: Connection, passage_model: str) -> None:
 
     It runs one read on conn and does not end the transaction that read opens on a connection not in autocommit;
     the caller commits or rolls it back."""
-    try:
-        with conn.cursor(row_factory=dict_row) as cur:
-            rows = cur.execute(_OTHER_MODELS, (passage_model,)).fetchall()
-    except psycopg.Error as e:
-        raise store_error(e, broken=conn.broken, writing=False) from e
+    with driver_errors_translated(conn, writing=False), conn.cursor(row_factory=dict_row) as cur:
+        rows = cur.execute(_OTHER_MODELS, (passage_model,)).fetchall()
     counts: dict[str, int] = {}
     for row in rows:
         match row:

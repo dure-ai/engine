@@ -15,7 +15,6 @@ import psycopg
 from psycopg import sql
 
 from dure_mem.config import PoolSettings
-from dure_mem.errors import StoreError
 from dure_mem.infra.postgres.pool import AsyncPool
 from dure_mem.infra.postgres.session import finish_shielded, pooled, write_bound_s
 from dure_mem.ports.ledger import LedgerRow, LedgerSink
@@ -90,14 +89,7 @@ def pg_ledger_sink(pool: AsyncPool, settings: PoolSettings) -> LedgerSink:
         # adapter's guard around the sink, and the answer the caller already paid for would be lost.
         if not math.isfinite(row.estimated_usd):
             raise ValueError(f"estimated_usd must be finite, got {row.estimated_usd!r}")
-        try:
-            await finish_shielded(partial(_insert, pool, row), bound_s=bound_s, what="the ledger row")
-        except StoreError as e:
-            # The driver's message can repeat the row, HMAC included, so no driver error stays in the chain for a
-            # handler that walks it, such as an error reporter. The traceback's frames still hold the row as a local:
-            # a reporter that records frame locals would see it.
-            e.__cause__ = e.__context__ = None
-            raise
+        await finish_shielded(partial(_insert, pool, row), bound_s=bound_s, what="the ledger row")
 
     return write
 
@@ -107,7 +99,7 @@ _RECORD_FKEY = "llm_usage_ledger_record_id_fkey"
 
 
 async def _insert(pool: AsyncPool, row: LedgerRow) -> None:
-    # pooled turns a driver error into a StoreError whose message keeps only its class and sqlstate.
+    # pooled turns a driver error into a StoreError that keeps only its codes and schema names, never the row.
     params = ledger_params(row)
     async with pooled(pool, "write") as conn:
         try:
