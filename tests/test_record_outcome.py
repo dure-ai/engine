@@ -3,7 +3,7 @@
 import pytest
 
 from dure_mem.app.candidates import CandidateView
-from dure_mem.app.ingest_service import RecordOutcome
+from dure_mem.app.record_outcome import RecordOutcome
 from dure_mem.domain.access import may_write, own_scope
 from dure_mem.domain.models import HmacKey, ScopeRef, ScopeType
 from dure_mem.domain.tokens import Role

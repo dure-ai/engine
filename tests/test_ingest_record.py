@@ -14,7 +14,8 @@ import psycopg
 import pytest
 
 from dure_mem.app import ingest_service
-from dure_mem.app.ingest_service import Admitted, IngestService, LeaseHold, RecordOutcome
+from dure_mem.app.ingest_service import Admitted, IngestService, LeaseHold
+from dure_mem.app.record_outcome import RecordOutcome
 from dure_mem.config import LlmSettings, PoolSettings, UpstageEndpoint
 from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac, quote_norm_hmac

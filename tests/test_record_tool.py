@@ -14,7 +14,9 @@ from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.record_tool import add_record_tool
 from dure_mem.adapters.mcp.server import create_app
 from dure_mem.app import proposal_service
-from dure_mem.app.ingest_service import IngestService, Judged, RecordOutcome
+from dure_mem.app.ingest_service import IngestService
+from dure_mem.app.judging import Judged
+from dure_mem.app.record_outcome import RecordOutcome
 from dure_mem.config import ServerSettings
 from dure_mem.domain.models import CallerPrincipal, HmacKey, ScopeRef
 from dure_mem.domain.text_norm import content_hmac

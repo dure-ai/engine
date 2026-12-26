@@ -14,8 +14,7 @@ them as a Judged. A text sent again while its proposal waits is answered here, f
 """
 
 import logging
-from collections import Counter
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from types import MappingProxyType
@@ -23,56 +22,26 @@ from typing import Literal, TypeIs, get_args
 
 import anyio
 
-from dure_mem.app.candidates import CandidateView, candidate_json, candidate_view
+from dure_mem.app.judging import GatedCandidate, Judged, JudgedCandidate, repeated_by_all, with_duplicate_targets
+from dure_mem.app.record_outcome import QueuedReason, RecordOutcome, waiting_answer
 from dure_mem.app.scope_arg import scope_type_arg
 from dure_mem.domain.access import WRITE_SCOPE, may_write, own_scope
-from dure_mem.domain.gates import (
-    conditions_quoted,
-    quote_span,
-    same_condition_quotes,
-    same_quote,
-    values_preserved,
-)
+from dure_mem.domain.gates import conditions_quoted, quote_span
 from dure_mem.domain.models import CallerPrincipal, Condition, HmacKey, InternalCapability, ScopeRef, ScopeType
-from dure_mem.domain.proposals import DecisionReason, Verdict
 from dure_mem.domain.terms import passage_text
-from dure_mem.domain.text_norm import (
-    content_hmac,
-    diff_hash_text,
-    embed_text_hmac,
-    fold_whitespace,
-    nfc,
-    quote_norm_hmac,
-)
+from dure_mem.domain.text_norm import content_hmac, embed_text_hmac, fold_whitespace, nfc, quote_norm_hmac
 from dure_mem.errors import DureError, LlmFailureReason, LlmUnavailableError, NoTimeForCallError
 from dure_mem.ports.audit import ROLE_REFUSAL, SCOPE_REFUSAL, AuditPort, EntryRefusal
 from dure_mem.ports.embedder import EmbedderPort, Vector
 from dure_mem.ports.ledger import LedgerPurpose
-from dure_mem.ports.llm import (
-    ExistingKnowledgeBrief,
-    ExtractedClaimDraft,
-    LlmComparisonResult,
-    LlmPort,
-)
-from dure_mem.ports.store import (
-    Lease,
-    LineageInput,
-    LiveRecord,
-    NewRecord,
-    Proposal,
-    StorePort,
-    UnitOfWork,
-    Waiting,
-)
+from dure_mem.ports.llm import ExistingKnowledgeBrief, ExtractedClaimDraft, LlmComparisonResult, LlmPort
+from dure_mem.ports.store import Lease, LineageInput, LiveRecord, NewRecord, StorePort, UnitOfWork, Waiting
 
 logger = logging.getLogger(__name__)
 
 TOOL = "memory_record"
 MAX_TEXT_CHARS = 65536
 
-Outcome = Literal["auto_approved", "needs_decision", "dedup_attached", "queued_for_judging", "no_change"]
-# Why a record waits for judging. The LLM's failure reasons are folded into the three a caller can act on.
-QueuedReason = Literal["llm_unavailable", "llm_rate_limited", "budget_exceeded"]
 # Why a candidate was dropped before judging. no_change lists these in reasons.
 DropReason = Literal["quote_not_found", "suppressed_quote"]
 
@@ -83,122 +52,6 @@ _QUEUED_REASON: Mapping[str, QueuedReason] = {
     "llm_error": "llm_unavailable",
     "invalid_response": "llm_unavailable",
 }
-
-
-@dataclass(frozen=True)
-class RecordOutcome:
-    """The memory_record answer. Every key is present in every outcome; which hold a value depends on the outcome,
-    and construction refuses any other combination."""
-
-    outcome: Outcome
-    record_id: int
-    reason: QueuedReason | DecisionReason | None = None
-    reasons: tuple[str, ...] = ()
-    change_set_id: int | None = None
-    release_id: int | None = None
-    diff_hash: str | None = None
-    effective_confidence: float | None = None
-    threshold_used: float | None = None
-    candidates: tuple[CandidateView, ...] = ()
-
-    def __post_init__(self) -> None:
-        if problems := _OUTCOME_RULES[self.outcome](self):
-            raise ValueError(f"invalid {self.outcome} outcome: " + "; ".join(problems))
-
-    def to_json(self) -> dict[str, object]:
-        return {
-            "outcome": self.outcome,
-            "reason": self.reason,
-            "reasons": list(self.reasons),
-            "record_id": self.record_id,
-            "change_set_id": self.change_set_id,
-            "release_id": self.release_id,
-            "diff_hash": self.diff_hash,
-            "effective_confidence": self.effective_confidence,
-            "threshold_used": self.threshold_used,
-            "candidates": [candidate_json(c) for c in self.candidates],
-        }
-
-
-def _confirmed_problems(o: RecordOutcome) -> list[str]:
-    return [
-        *(
-            ["needs release_id, effective_confidence and threshold_used"]
-            if None in (o.release_id, o.effective_confidence, o.threshold_used)
-            else []
-        ),
-        *(
-            ["carries no proposal and no reason"]
-            if (o.change_set_id, o.diff_hash, o.reason) != (None, None, None) or o.reasons
-            else []
-        ),
-        *(["carries no candidates"] if o.candidates else []),
-    ]
-
-
-def _decision_problems(o: RecordOutcome) -> list[str]:
-    return [
-        *(
-            ["needs change_set_id, diff_hash, effective_confidence and candidates"]
-            if None in (o.change_set_id, o.diff_hash, o.effective_confidence) or not o.candidates
-            else []
-        ),
-        *(["needs a reason that reasons also lists"] if o.reason is None or o.reason not in o.reasons else []),
-        *(
-            ["needs a reason that says why a person decides"]
-            if o.reason is not None and o.reason not in get_args(DecisionReason)
-            else []
-        ),
-        *(["has no release yet"] if o.release_id is not None else []),
-    ]
-
-
-def _plain_problems(o: RecordOutcome) -> list[str]:
-    """dedup_attached, queued_for_judging and no_change: a record and at most a reason or the drop reasons."""
-    scores = (o.change_set_id, o.diff_hash, o.release_id, o.effective_confidence, o.threshold_used)
-    return [
-        *(
-            ["carries no proposal, release, scores or candidates"]
-            if any(v is not None for v in scores) or o.candidates
-            else []
-        ),
-        *(["carries no reason"] if o.outcome != "queued_for_judging" and o.reason is not None else []),
-        *(["lists no reasons"] if o.outcome != "no_change" and o.reasons else []),
-    ]
-
-
-def _queued_problems(o: RecordOutcome) -> list[str]:
-    return [
-        *_plain_problems(o),
-        *(
-            ["needs a reason that says why judging waits, or none"]
-            if o.reason is not None and o.reason not in get_args(QueuedReason)
-            else []
-        ),
-    ]
-
-
-_OUTCOME_RULES: dict[Outcome, Callable[[RecordOutcome], list[str]]] = {
-    "auto_approved": _confirmed_problems,
-    "needs_decision": _decision_problems,
-    "dedup_attached": _plain_problems,
-    "queued_for_judging": _queued_problems,
-    "no_change": _plain_problems,
-}
-
-
-@dataclass(frozen=True)
-class GatedCandidate:
-    """A candidate whose quote is in the text and not suppressed. quote_start and quote_end index the stored text, and
-    draft's quote_text is what the stored text has there; its other strings are in NFC like the text.
-    conditions_quoted is False when a condition's quote is not in the text: the candidate is still judged, so a
-    person sees what it would change, but it fails the gate (gate_failed)."""
-
-    draft: ExtractedClaimDraft
-    quote_start: int
-    quote_end: int
-    quote_norm_hmac: bytes
-    conditions_quoted: bool
 
 
 @dataclass(frozen=True)
@@ -224,59 +77,12 @@ class Admitted:
         return self.lease.record_id
 
 
-@dataclass(frozen=True)
-class JudgedCandidate:
-    """A candidate with the judge's answer about it.
-
-    read_revision_ids are the revisions the judge was shown for it, nearest first. target is the one it named, and
-    None when it named none or one it was not shown; comparison keeps the answer as the judge gave it, so the id to
-    show or to store is target's, never comparison's. The one value judging sets in comparison is the inconsistency
-    duplicate_target, for a candidate that names a revision another candidate left for the proposal names too.
-    There, and where candidates are attached, a candidate names the revision whose id its answer gives, shown to
-    the judge or not: an answer about a revision the judge did not read still keeps the others from being settled
-    without a person.
-    value_changed says that the candidate would change a number, a date, a negation or an exception marker of
-    target."""
-
-    candidate: GatedCandidate
-    comparison: LlmComparisonResult
-    read_revision_ids: tuple[int, ...]
-    target: ExistingKnowledgeBrief | None
-    value_changed: bool
-
-
-@dataclass(frozen=True)
-class Judged:
-    """A record whose candidates were judged at base_release_id, with those a proposal is made of: a candidate that
-    only repeated a revision has joined that revision's sources and is not among them. The record stays collected
-    until the proposal is made, which writes with lease. extractor_version names the model and prompt that extracted
-    the candidates, hmac_key_id the key their quote HMACs were made with."""
-
-    lease: Lease
-    scope: ScopeRef
-    base_release_id: int
-    judge_version: str
-    candidates: tuple[JudgedCandidate, ...]
-    unclaimed_sentences: tuple[str, ...]
-    extractor_version: str
-    hmac_key_id: str
-
-    @property
-    def record_id(self) -> int:
-        return self.lease.record_id
-
-
 # How many revisions of the record's scope each candidate is judged against.
 NEIGHBOURS = 5
 
 # The answer for a candidate in a scope that holds no knowledge: nothing there can be the same, updated or
 # contradicted, so the candidate is new and the judge is not asked.
 _NOTHING_TO_COMPARE = LlmComparisonResult("new", None, 1.0, None, True, "unrelated")
-
-# The verdicts whose candidate would stand in its target's place. deleted retracts the target and states nothing new,
-# so it has no values to compare.
-_REPLACES_TARGET: frozenset[Verdict] = frozenset({"update", "contradict", "same"})
-
 
 @dataclass
 class LeaseHold:
@@ -392,11 +198,7 @@ class IngestService:
             comparison = (await self._llm.compare_claim(draft, existing, scope=scope, record_id=record_id)).result
         else:
             comparison = _NOTHING_TO_COMPARE
-        # Looked up among the revisions the judge was shown, never in the store: an id it was not shown names
-        # nothing here, whatever the port made of the answer.
-        target = next((brief for brief in existing if brief.revision_id == comparison.target_revision_id), None)
-        read = tuple(brief.revision_id for brief in existing)
-        return JudgedCandidate(candidate, comparison, read, target, _value_changed(draft, comparison.verdict, target))
+        return JudgedCandidate(candidate, comparison, tuple(existing))
 
     async def _attach_or_hand_on(
         self,
@@ -411,7 +213,7 @@ class IngestService:
         each candidate with its passage vector. Those left that name one revision are handed on marked
         duplicate_target."""
         lease, scope = admitted.lease, admitted.scope
-        repeated = _repeated_by_all([one for one, _ in judged])
+        repeated = repeated_by_all([one for one, _ in judged])
         revisions = sorted({revision for revision in repeated if revision is not None})
         capability = InternalCapability("dedup_attach", caller.org_id, "same_quote") if revisions else None
         async with self._store.write_tx(caller, internal_capability=capability) as uow:
@@ -426,27 +228,29 @@ class IngestService:
             if renewed is None:
                 return _taken_over(lease.record_id)
             hold.note(renewed)
-            by_key = {embed_text_hmac(self._key.secret, _passage(one.candidate.draft)): vector for one, vector in left}
-            # In the order of the keys, not of the candidates: two requests that cache the same passages wait for
-            # each other's rows, and in one order neither holds a row the other waits for.
-            for key in sorted(by_key):
-                _ = await uow.embed_cache.put(
-                    scope,
-                    self._embedder.passage_model,
-                    key,
-                    by_key[key],
-                    lineage=[LineageInput("record", str(lease.record_id))],
-                )
+            await self._cache_passages(uow, scope, lease.record_id, left)
         return Judged(
             renewed,
             scope,
             release_id,
             self._llm.version_tag,
-            tuple(_with_duplicate_targets([one for one, _ in left])),
+            tuple(with_duplicate_targets([one for one, _ in left])),
             admitted.unclaimed_sentences,
             admitted.extractor_version,
             self._key.key_id,
         )
+
+    async def _cache_passages(
+        self, uow: UnitOfWork, scope: ScopeRef, record_id: int, left: Sequence[tuple[JudgedCandidate, Vector]]
+    ) -> None:
+        """Cache the passage vector of each candidate left for the proposal, for the confirm to index it from."""
+        by_key = {embed_text_hmac(self._key.secret, _passage(one.candidate.draft)): vector for one, vector in left}
+        # In the order of the keys, not of the candidates: two requests that cache the same passages wait for each
+        # other's rows, and in one order neither holds a row the other waits for.
+        for key in sorted(by_key):
+            _ = await uow.embed_cache.put(
+                scope, self._embedder.passage_model, key, by_key[key], lineage=[LineageInput("record", str(record_id))]
+            )
 
     async def _wait(self, caller: CallerPrincipal, lease: Lease, reason: LlmFailureReason) -> RecordOutcome:
         """Leave the record waiting for judging after a model call failed, and answer queued_for_judging."""
@@ -536,7 +340,8 @@ class IngestService:
                 )
             existing = await uow.records.lock_live(record.scope, record.content_hmac)
             if existing is not None and not existing.lease_expired:
-                return await _answer_for(uow, existing)
+                waiting = await uow.proposals.waiting_of(existing.record_id) if existing.proposed else None
+                return _answer_for(existing, waiting)
             # A new record, or one whose lease holder stopped or is too slow: this request carries on in its place.
             lease = await uow.records.add(record) if existing is None else await uow.records.take_over(existing.record_id)
             hold.note(lease)
@@ -607,82 +412,6 @@ def _passage(draft: ExtractedClaimDraft) -> str:
     return passage_text(draft.claim_text, [(c.key, c.value) for c in draft.conditions])
 
 
-def _value_changed(draft: ExtractedClaimDraft, verdict: Verdict, target: ExistingKnowledgeBrief | None) -> bool:
-    """Whether a candidate that would stand in target's place states other values than it: in its claim, in its
-    quote, or in its condition quotes taken together.
-
-    Each is compared with its own counterpart. Counted over all the texts of a side, a negation that comes in the
-    claim would stand in for one that goes with a dropped condition.
-    """
-    if target is None or verdict not in _REPLACES_TARGET:
-        return False
-    return not (
-        values_preserved([draft.claim_text], [target.claim_text])
-        and values_preserved([draft.quote_text], [target.quote_text])
-        and values_preserved([c.quote_text for c in draft.conditions], [c.quote_text for c in target.conditions])
-    )
-
-
-def _with_duplicate_targets(judged: Sequence[JudgedCandidate]) -> list[JudgedCandidate]:
-    """judged, with duplicate_target as the inconsistency of each candidate that names a revision another of them
-    names too. An answer that was inconsistent already keeps its own. As in _repeated_by_all, a candidate names the
-    revision whose id its answer gives, shown to the judge or not.
-
-    A proposal that held two candidates for one revision would apply one and drop the other without a word, so such
-    candidates may only be rejected. judged is what the attach left for the proposal. The attach takes every
-    candidate that names a revision or none of them (_repeated_by_all), so those left that name one revision are
-    all that named it. Candidates that all repeat a revision are among them when the revision took no source.
-    """
-    named = Counter(one.comparison.target_revision_id for one in judged)
-    return [
-        replace(one, comparison=replace(one.comparison, inconsistency="duplicate_target"))
-        if _names_a_shared_revision(one.comparison, named)
-        else one
-        for one in judged
-    ]
-
-
-def _names_a_shared_revision(comparison: LlmComparisonResult, named: Mapping[int | None, int]) -> bool:
-    revision = comparison.target_revision_id
-    return revision is not None and comparison.inconsistency is None and named[revision] > 1
-
-
-def _repeated_by_all(judged: Sequence[JudgedCandidate]) -> list[int | None]:
-    """For each candidate, the revision it only repeats (_repeated_revision), or None when another candidate names
-    that revision without repeating it.
-
-    Candidates that all repeat one revision say nothing it does not, and attaching the record to it once drops none
-    of them. One that would change the revision has to reach a person together with those that repeat it: attached,
-    they would leave it looking like the only candidate that names the revision.
-    """
-    repeated = [_repeated_revision(one) for one in judged]
-    # The id in the answer, also when the judge was not shown that revision: an answer about a revision it did not
-    # read decides nothing, but with it the candidates do not all repeat the revision, and a person sees them.
-    named, repeats = Counter(one.comparison.target_revision_id for one in judged), Counter(repeated)
-    return [revision if repeats[revision] == named[revision] else None for revision in repeated]
-
-
-def _repeated_revision(judged: JudgedCandidate) -> int | None:
-    """The revision a candidate only repeats, or None. The judge calls it the same as a revision it was shown, with
-    no inconsistency and with its conditions preserved, and the text bears that out: its quote is that revision's
-    quote, and both state their conditions in the same words. The judge's answer can only keep a candidate from
-    this; what each side quotes decides.
-
-    A candidate that failed the gate repeats nothing: a person has to see a condition the text does not state. The
-    values of the two claim texts are not compared here: with the same quotes they differ only in how each was put
-    into words, and the candidate's wording is not kept.
-    """
-    comparison, target, draft = judged.comparison, judged.target, judged.candidate.draft
-    if comparison.verdict != "same" or comparison.inconsistency is not None or target is None:
-        return None
-    if not (judged.candidate.conditions_quoted and comparison.conditions_preserved):
-        return None
-    if not same_quote(draft.quote_text, target.quote_text):
-        return None
-    stated, stored = (c.quote_text for c in draft.conditions), (c.quote_text for c in target.conditions)
-    return target.revision_id if same_condition_quotes(stated, stored) else None
-
-
 def _as_stored(draft: ExtractedClaimDraft, quote: str) -> ExtractedClaimDraft:
     """The draft with the quote the stored text has and its other strings in NFC. The model may answer in another
     form, whose length would not match the quote's offsets."""
@@ -736,41 +465,9 @@ def _taken_over(record_id: int) -> RecordOutcome:
     return RecordOutcome("queued_for_judging", record_id)
 
 
-def _is_decision_reason(reason: str) -> TypeIs[DecisionReason]:
-    return reason in get_args(DecisionReason)
-
-
-def decision_answer(proposal: Proposal, quotes: Mapping[int, str]) -> RecordOutcome:
-    """The needs_decision answer for a stored proposal, the same for the request that made it and for the same text
-    sent again: every value but the quotes of its targets is the one the store holds. No threshold is named: a
-    stored proposal keeps none."""
-    if not _is_decision_reason(proposal.reason):
-        raise ValueError(f"{proposal.reason!r} is not a reason a recorded text's proposal waits for")
-    return RecordOutcome(
-        "needs_decision",
-        proposal.record_id,
-        reason=proposal.reason,
-        reasons=proposal.reasons,
-        change_set_id=proposal.change_set_id,
-        diff_hash=diff_hash_text(proposal.diff_hmac),
-        effective_confidence=proposal.effective_confidence,
-        candidates=tuple(candidate_view(item, quotes) for item in proposal.items),
-    )
-
-
-def waiting_answer(record_id: int, waiting: Waiting | None) -> RecordOutcome:
-    """The answer for a record that a proposal was made of, from what the store's waiting_of read for it: the
-    proposal while it waits, with the quotes of its targets as the store holds them now."""
-    if waiting is None:
-        # No proposal of the record waits: another request is still making it, or it was closed. The text is
-        # answered as one that waits to be judged, so whatever closes a proposal must put its record back to be
-        # judged, or answer for it another way.
-        return RecordOutcome("queued_for_judging", record_id)
-    return decision_answer(waiting.proposal, waiting.target_quotes)
-
-
-async def _answer_for(uow: UnitOfWork, existing: LiveRecord) -> RecordOutcome:
-    """The answer to a text this scope already holds: the record's own state, not a second record."""
+def _answer_for(existing: LiveRecord, waiting: Waiting | None) -> RecordOutcome:
+    """The answer to a text this scope already holds: the record's own state, not a second record. waiting is what
+    the store's waiting_of gives for a record that a proposal was made of."""
     match existing.status:
         case "judging_pending":
             reason = _QUEUED_REASON.get(existing.last_error_code or "")
@@ -785,5 +482,5 @@ async def _answer_for(uow: UnitOfWork, existing: LiveRecord) -> RecordOutcome:
             if existing.dedup_attached:
                 return RecordOutcome("dedup_attached", existing.record_id)
             if existing.proposed:
-                return waiting_answer(existing.record_id, await uow.proposals.waiting_of(existing.record_id))
+                return waiting_answer(existing.record_id, waiting)
             return RecordOutcome("no_change", existing.record_id, reasons=existing.no_change_reasons)
