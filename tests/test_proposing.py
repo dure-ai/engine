@@ -290,15 +290,18 @@ async def test_the_change_set_keeps_what_was_judged_and_at_which_release(store: 
 
 async def test_the_change_set_keeps_what_the_gates_found_for_each_candidate(store: PgStore, seeded: Seeded) -> None:
     target = add_knowledge(seeded.db, TEAM_A, "Deploys freeze on Thursdays", quote=THURSDAYS)
-    unquoted = candidate(conditions=(EXCEPT,), conditions_quoted=False)
-    changing = candidate(LUNCH, LUNCH_CLAIM, verdict="update", target=brief(target), value_changed=True)
+    # The two results differ within each candidate, so one kept under the other's name is seen.
+    unquoted_and_changing = candidate(
+        conditions=(EXCEPT,), conditions_quoted=False, verdict="update", target=brief(target), value_changed=True
+    )
+    neither = candidate(LUNCH, LUNCH_CLAIM)
 
-    _ = await proposed(store, await judged(store, seeded, [unquoted, changing]))
+    _ = await proposed(store, await judged(store, seeded, [unquoted_and_changing, neither]))
 
     assert change_sets(
         seeded,
         "jsonb_path_query_array(items, '$[*].conditions_quoted'), jsonb_path_query_array(items, '$[*].value_changed')",
-    ) == [([False, True], [False, True])]
+    ) == [([False, True], [True, False])]
 
 
 async def test_the_change_set_keeps_every_reason_and_the_record_ends_judged(store: PgStore, seeded: Seeded) -> None:
