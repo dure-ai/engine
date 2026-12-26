@@ -22,6 +22,7 @@ from dure_mem.infra.postgres.repos import (
     PgProposals,
     PgRecords,
     PgReleases,
+    PgReview,
     PgRevisionIndex,
     PgRevisionSources,
     PgSuppressions,
@@ -62,6 +63,7 @@ class PgUnitOfWork:
         self._revision_search: PgRevisionSearch = PgRevisionSearch(session, admission)
         self._revision_sources: PgRevisionSources = PgRevisionSources(session, admission)
         self._proposals: PgProposals = PgProposals(session, admission)
+        self._review: PgReview = PgReview(session, admission)
 
     @property
     def admission(self) -> Admission:
@@ -106,6 +108,10 @@ class PgUnitOfWork:
     @property
     def proposals(self) -> PgProposals:
         return self._proposals
+
+    @property
+    def review(self) -> PgReview:
+        return self._review
 
     async def commit_release_lock(self) -> int:
         return await self._releases.lock_current()

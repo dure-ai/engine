@@ -23,6 +23,8 @@ from typing import Literal, TypeIs, get_args
 
 import anyio
 
+from dure_mem.app.candidates import CandidateView, candidate_json, candidate_view
+from dure_mem.app.scope_arg import scope_type_arg
 from dure_mem.domain.access import WRITE_SCOPE, may_write, own_scope
 from dure_mem.domain.gates import (
     conditions_quoted,
@@ -58,7 +60,6 @@ from dure_mem.ports.store import (
     LiveRecord,
     NewRecord,
     Proposal,
-    ProposalItem,
     StorePort,
     UnitOfWork,
     Waiting,
@@ -82,21 +83,6 @@ _QUEUED_REASON: Mapping[str, QueuedReason] = {
     "llm_error": "llm_unavailable",
     "invalid_response": "llm_unavailable",
 }
-
-
-@dataclass(frozen=True)
-class CandidateView:
-    """One row of the claim and quote table a needs_decision answer shows."""
-
-    claim_id: int
-    claim_text: str
-    quote_text: str
-    conditions: tuple[Condition, ...]
-    verdict: Verdict
-    confidence: float
-    inconsistency: str | None
-    target_revision_id: int | None
-    target_quote_text: str | None
 
 
 @dataclass(frozen=True)
@@ -130,7 +116,7 @@ class RecordOutcome:
             "diff_hash": self.diff_hash,
             "effective_confidence": self.effective_confidence,
             "threshold_used": self.threshold_used,
-            "candidates": [_candidate_json(c) for c in self.candidates],
+            "candidates": [candidate_json(c) for c in self.candidates],
         }
 
 
@@ -199,20 +185,6 @@ _OUTCOME_RULES: dict[Outcome, Callable[[RecordOutcome], list[str]]] = {
     "queued_for_judging": _queued_problems,
     "no_change": _plain_problems,
 }
-
-
-def _candidate_json(candidate: CandidateView) -> dict[str, object]:
-    return {
-        "claim_id": candidate.claim_id,
-        "claim_text": candidate.claim_text,
-        "quote_text": candidate.quote_text,
-        "conditions": [c.to_json() for c in candidate.conditions],
-        "verdict": candidate.verdict,
-        "confidence": candidate.confidence,
-        "inconsistency": candidate.inconsistency,
-        "target_revision_id": candidate.target_revision_id,
-        "target_quote_text": candidate.target_quote_text,
-    }
 
 
 @dataclass(frozen=True)
@@ -600,9 +572,7 @@ class IngestService:
         return RecordOutcome("no_change", record_id, reasons=reasons)
 
     async def _target(self, caller: CallerPrincipal, scope_type: str) -> ScopeRef:
-        if not _is_scope_type(scope_type):
-            raise DureError("INVALID_ARGUMENT", f"scope must be one of {get_args(ScopeType)}", field="scope")
-        kind = scope_type
+        kind = scope_type_arg(scope_type)
         refusal = _write_refusal(caller, kind)
         if refusal is not None:
             await self._audit(caller, TOOL, refusal)
@@ -745,10 +715,6 @@ def _not_enough_time(purpose: str) -> str:
     )
 
 
-def _is_scope_type(value: str) -> TypeIs[ScopeType]:
-    return value in get_args(ScopeType)
-
-
 def _checked_text(text: str, external_doc_id: str | None) -> str:
     """The text as stored (NFC), or INVALID_ARGUMENT for a text that is blank or too long, or for NUL in either
     argument: Postgres text cannot hold NUL, so the insert would fail as a server error rather than a refusal."""
@@ -772,23 +738,6 @@ def _taken_over(record_id: int) -> RecordOutcome:
 
 def _is_decision_reason(reason: str) -> TypeIs[DecisionReason]:
     return reason in get_args(DecisionReason)
-
-
-def candidate_view(item: ProposalItem, quotes: Mapping[int, str]) -> CandidateView:
-    """item as an answer shows it. quotes holds the quote of each target that still has one to show, read for this
-    answer."""
-    target = item.target_revision_id
-    return CandidateView(
-        claim_id=item.claim_id,
-        claim_text=item.claim_text,
-        quote_text=item.quote_text,
-        conditions=item.conditions,
-        verdict=item.verdict,
-        confidence=item.confidence,
-        inconsistency=item.inconsistency,
-        target_revision_id=target,
-        target_quote_text=None if target is None else quotes.get(target),
-    )
 
 
 def decision_answer(proposal: Proposal, quotes: Mapping[int, str]) -> RecordOutcome:

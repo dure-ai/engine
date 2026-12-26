@@ -4,13 +4,14 @@ answer the same text gets when it is sent again. On the database."""
 import json
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import anyio
 import pytest
 
+from dure_mem.app.candidates import CandidateView
 from dure_mem.app.ingest_service import (
     Admitted,
-    CandidateView,
     GatedCandidate,
     IngestService,
     Judged,
@@ -670,6 +671,7 @@ def test_a_reconfirm_proposal_is_not_answered_as_the_proposal_of_a_recorded_text
         reason="reconfirm_superseded",
         reasons=("reconfirm_superseded",),
         diff_hmac=DIFF_HMAC,
+        created_at=datetime(2026, 12, 21, 9, 0, tzinfo=UTC),
     )
 
     with pytest.raises(ValueError, match="'reconfirm_superseded' is not a reason a recorded text's proposal waits for"):
