@@ -79,9 +79,9 @@ whether the first one took effect.
 `dure-serve` starts the engine: one process, bound to `127.0.0.1` on `DURE_PORT`. Before it serves, it checks
 that `DURE_DB_URL` connects as the restricted `dure_app` role. It stops before serving with:
 
-- exit status 2 when a setting is missing or invalid, the role is not `dure_app`, the role check fails with an
-  error that starting again cannot fix (SQLSTATE class 42, such as a missing privilege or object, or class 28), or
-  the server cannot start, as when `DURE_PORT` is already in use;
+- exit status 2 when its Python is older than 3.14.6, a setting is missing or invalid, the role is not `dure_app`,
+  the role check fails with an error that starting again cannot fix (SQLSTATE class 42, such as a missing privilege
+  or object, or class 28), or the server cannot start, as when `DURE_PORT` is already in use;
 - exit status 5 when the database cannot be reached, or the role check cannot run for another reason. Every failure
   while connecting ends here too, because the driver reports no SQLSTATE for it: a login the server refuses (a wrong
   password, an unknown role or database), a host name that does not resolve, or a connection option with a value
@@ -91,6 +91,12 @@ The `dure` operator commands use the same numbers for the same failures; `dure -
 end with.
 
 Ctrl-C (SIGINT) stops it with exit status 0, after it has closed its database connections.
+
+**Python and updates.** The engine runs on Python 3.14, from 3.14.6: an older one can take quadratic time to
+normalize a text it is sent, long enough to stall every other request. A virtual environment keeps the Python it was
+made with, so after updating the code, for example with `git pull`, run `uv sync` before restarting the service. It
+installs the dependencies the new code names and makes the environment again when its Python is too old. `dure-serve`
+checks its Python before anything else and stops with exit status 2 on an older one, with the same advice.
 
 **Database connections.** The engine holds one connection pool, for the token check and everything else, of up to
 `max_size` connections (10 by default); the server's `max_connections` needs room for it. The startup role check

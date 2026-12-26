@@ -31,8 +31,8 @@ REFUSED = ExitStatus(1, "request refused; nothing was written")
 SETUP = ExitStatus(
     2,
     "usage error, a missing or invalid setting, a database url that cannot be parsed, a database role the program"
-    " may not run as, a database failure that starting again does not fix (sqlstate class 28 or 42), or a server"
-    " that could not start, as when its port is in use",
+    " may not run as, a database failure that starting again does not fix (sqlstate class 28 or 42), a Python"
+    " older than the server runs on, or a server that could not start, as when its port is in use",
 )
 DATABASE = ExitStatus(3, "unexpected database error")
 BUSY = ExitStatus(
