@@ -28,6 +28,9 @@ from tests.db import SQL_DIR, DbUnderTest, temporary_database, with_db
 from tests.recall_db import RecallSeed, open_seed
 from tests.store_db import ONE_CONNECTION, Seeded, open_store, open_test_pool, seed
 
+# Their asserts run outside a test module, which pytest would leave without the values of a failure.
+pytest.register_assert_rewrite("tests.leak_scenarios", "tests.leak_world")
+
 APP_PASSWORD = "dure-app-test-password"
 
 
