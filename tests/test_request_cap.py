@@ -19,12 +19,14 @@ from dure_mem.adapters.mcp import time_limit
 from dure_mem.adapters.mcp.auth import BearerAuthMiddleware, TokenVerifier
 from dure_mem.adapters.mcp.entry import READ, TOOL_RULES, DureMCPServer, tool_caller
 from dure_mem.adapters.mcp.request_cap import REFUSAL_LOG_INTERVAL_S, RequestCapMiddleware
-from dure_mem.adapters.mcp.server import create_app
+from dure_mem.adapters.mcp.request_id import RequestIdMiddleware
+from dure_mem.adapters.mcp.server import configure_logging, create_app
 from dure_mem.adapters.mcp.time_limit import RequestTimeLimitMiddleware
 from dure_mem.config import ServerSettings
 from dure_mem.ports.tokens import TokenMatch
 from tests.auth_world import MemoryAudit, World
 from tests.blocking import WAIT_S, Blocker
+from tests.logging_state import SAMPLE_ID
 from tests.mcp_http_client import BASE_URL, HEADERS, apost, rpc
 
 pytestmark = pytest.mark.anyio
@@ -283,6 +285,55 @@ async def test_the_first_refusal_is_logged_with_the_limit_and_the_path(
     ]
 
 
+# ---- The request id on the lines about a refused, a cut and a failed request, which is not sent back with the answer.
+# Each test configures logging in its own body: the handler takes the standard error of that moment.
+
+
+def line_about(err: str, text: str) -> str:
+    """The one line of the engine's log with this text, from its level on."""
+    (line,) = [line for line in err.splitlines() if text in line]
+    return line.split(" ", 2)[2]
+
+
+def shows_the_id(response: Response) -> bool:
+    return SAMPLE_ID in str(response.headers) + response.text or "request-id" in " ".join(response.headers).lower()
+
+
+async def test_the_caps_refusal_line_carries_the_refused_requests_id_and_the_503_does_not(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure_logging()
+    hold = Hold()
+    token = world.issue()
+    async with capped(world, hold, cap=1) as client, holding(client, token, hold, places=1):
+        response = await call(client, token, "whoami", **{"X-Request-Id": SAMPLE_ID})
+    assert response.status_code == 503
+    assert line_about(capsys.readouterr().err, "request cap reached") == (
+        f"WARNING dure_mem.http [{SAMPLE_ID}]: request cap reached: limit=1 refused=1 path='/mcp'"
+    )
+    assert not shows_the_id(response)
+
+
+async def test_the_time_limits_line_carries_the_cut_requests_id_and_the_504_does_not(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure_logging()
+    async with capped(world, Hold(), cap=1, time_limit_s=SHORT_LIMIT_S) as client:
+        response = await call(client, world.issue(), "hold", **{"X-Request-Id": SAMPLE_ID})
+    assert response.status_code == 504
+    assert line_about(capsys.readouterr().err, "request time limit reached") == (
+        f"WARNING dure_mem.http [{SAMPLE_ID}]: request time limit reached: limit_s={SHORT_LIMIT_S} path='/mcp'"
+    )
+    assert not shows_the_id(response)
+
+
+async def test_the_500_for_a_bug_in_a_route_does_not_show_the_id(world: World) -> None:
+    async with capped(world, Hold(), cap=1) as client:
+        response = await client.get("/broken", headers={"Authorization": f"Bearer {world.issue()}", "X-Request-Id": SAMPLE_ID})
+    assert response.status_code == 500
+    assert not shows_the_id(response)
+
+
 @dataclass
 class Clock:
     now: float = 0.0
@@ -476,9 +527,10 @@ async def test_of_two_requests_sent_together_at_a_cap_of_one_one_is_served_and_t
     assert (sorted(statuses), hold.calls) == ([200, 503], 1)
 
 
-def test_the_middleware_order_is_the_cap_the_time_limit_then_the_bearer_check(world: World) -> None:
+def test_the_middleware_order_is_the_request_id_the_cap_the_time_limit_then_the_bearer_check(world: World) -> None:
     app = create_app(world.verifier, cap_mcp(Hold()), ServerSettings())
     assert [m.cls for m in app.user_middleware] == [
+        RequestIdMiddleware,
         RequestCapMiddleware,
         RequestTimeLimitMiddleware,
         BearerAuthMiddleware,

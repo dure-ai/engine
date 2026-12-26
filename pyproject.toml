@@ -49,9 +49,15 @@ line-length = 120
 
 [tool.ruff.lint]
 # Added to the defaults (E4, E7, E9, F).
-extend-select = ["B", "SIM", "UP", "PL", "C90", "RUF", "PERF", "PIE", "RET", "S", "TID251"]
+extend-select = ["B", "SIM", "UP", "PL", "C90", "RUF", "PERF", "PIE", "RET", "S", "T20", "TID251"]
 
 [tool.ruff.lint.per-file-ignores]
+# T20: the package logs. Only the two commands print: a command's result on standard output, and on standard error
+# the one-line reason before it stops with a documented exit status.
+"src/dure_mem/adapters/cli.py" = ["T20"]
+"src/dure_mem/adapters/mcp/server.py" = ["T20"]
+# Scripts are commands run by hand; what they print is their result.
+"scripts/**" = ["T20"]
 # Tests write their expected values as literals, which is what PLR2004 reports. Of the S rules, only the ones
 # that report what a test has to do are off; the rest apply to tests too, and a line that needs one of them
 # carries a noqa with its reason.

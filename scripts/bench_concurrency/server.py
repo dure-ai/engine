@@ -260,7 +260,8 @@ async def serve(url: str, options: BenchOptions, hooks: LoopHooks) -> None:
     try:
         probes = Probes(out_dir=options.out_dir, db_url=url, pool=pool, hooks=hooks)
         app = ProbeApp(build_app(pool, pool_settings, transport, options, probes), probes)
-        # The same uvicorn options as dure-serve: one process, the app object, no access log or proxy headers.
+        # As dure-serve runs uvicorn: one process, the app object, no access log or proxy headers. Unlike dure-serve it
+        # leaves uvicorn its own logging configuration.
         config = uvicorn.Config(
             app,
             host="127.0.0.1",
