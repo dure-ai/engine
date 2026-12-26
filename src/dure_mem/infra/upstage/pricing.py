@@ -77,7 +77,7 @@ def reported_count(value: object, max_tokens: int) -> int | None:
     """value as a token count the provider reported, or None when it is not an int within 0..max_tokens.
 
     A count past what one request can hold is a bad answer, not a bill: charged as it stands, it would hold the shared
-    budget past its cap and stop every later call until restart, and past 2**31 - 1 it no longer fits the ledger's
+    budget past its cap and stop every later call of the day, and past 2**31 - 1 it no longer fits the ledger's
     int4 column. The call is then charged its estimate. The bound also keeps the count within a float.
     """
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= max_tokens:

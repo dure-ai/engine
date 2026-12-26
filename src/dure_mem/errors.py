@@ -20,8 +20,9 @@ value came from the caller.
 """
 
 from collections.abc import Mapping, Sequence
+from dataclasses import KW_ONLY, dataclass
 from types import MappingProxyType
-from typing import Literal, assert_never
+from typing import Literal, assert_never, override
 
 # ---- Startup refusals: an exit status of dure-serve or a dure command.
 
@@ -111,16 +112,46 @@ class NoTimeForCallError(Exception):
 # ---- Store failures: retryable or a server error, decided by store_failure_error at each request boundary.
 
 
+@dataclass(frozen=True)
+class DriverDiag:
+    """What a store failure keeps of the driver error behind it: the error's class name, the server's error code, and
+    the constraint, table and column the server named, each None when it named none. Codes and schema names only: the
+    driver's own text can quote the values of a row, recorded text and its HMAC included, so none of it is kept."""
+
+    error_class: str
+    sqlstate: str | None = None
+    _: KW_ONLY
+    constraint: str | None = None
+    table: str | None = None
+    column: str | None = None
+
+    @override
+    def __str__(self) -> str:
+        named = {
+            "sqlstate": self.sqlstate,
+            "constraint": self.constraint,
+            "table": self.table,
+            "column": self.column,
+        }
+        return ", ".join([self.error_class, *(f"{what} {name}" for what, name in named.items() if name is not None)])
+
+
 class StoreError(Exception):
     """A storage-layer failure. retryable tells the caller whether running the same request again may
-    succeed. sqlstate is the server's error code when there is one. The message is the engine's own; the
-    driver exception may remain as __cause__ for the server log, so never show the cause to a caller."""
+    succeed. driver says what the database driver reported, when the failure came from it. The message is the engine's
+    own, followed by driver. The store builds it with no driver exception in its chain
+    (session.driver_errors_translated), so a logged traceback names what failed without quoting a row."""
 
     retryable: bool = False
 
-    def __init__(self, message: str, *, sqlstate: str | None = None) -> None:
-        super().__init__(message)
-        self.sqlstate: str | None = sqlstate
+    def __init__(self, message: str, *, driver: DriverDiag | None = None) -> None:
+        super().__init__(message if driver is None else f"{message} ({driver})")
+        self.driver: DriverDiag | None = driver
+
+    @property
+    def sqlstate(self) -> str | None:
+        """The server's error code when there is one."""
+        return None if self.driver is None else self.driver.sqlstate
 
 
 class StoreAccessError(StoreError):
@@ -134,8 +165,8 @@ class StoreUnavailableError(StoreError):
     retryable. Only a loss during COMMIT leaves it unknown whether the write committed, but the store does not
     tell that loss from an earlier one, so it treats every loss in a write transaction alike."""
 
-    def __init__(self, message: str, *, retryable: bool, sqlstate: str | None = None) -> None:
-        super().__init__(message, sqlstate=sqlstate)
+    def __init__(self, message: str, *, retryable: bool, driver: DriverDiag | None = None) -> None:
+        super().__init__(message, driver=driver)
         self.retryable: bool = retryable
 
 

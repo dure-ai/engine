@@ -170,10 +170,9 @@ async def _serve(url: str, pool_settings: PoolSettings, settings: ServerSettings
     except DbConnectError as e:
         return _stop(db_connect_status(e), str(e))
     try:
-        # One process. The LLM adapter keeps the cost budget and the per-key concurrency slots in process memory,
-        # so a second worker would double the budget cap and the per-key call limit, and each process would open
-        # its own pool. Server.serve runs this one process on this loop, which the pool above is bound to, and starts
-        # no workers. Restarts are the host's job (systemd, a container restart policy).
+        # One process. The LLM adapter keeps the per-key concurrency slots in process memory, so a second worker would
+        # double the per-key call limit, and each process would open its own pool. Server.serve runs this one process on
+        # this loop, which the pool above is bound to, and starts no workers. Restarts are the host's job (systemd, a container restart policy).
         # The proxy keeps the access log; uvicorn's would show query strings. No proxy headers are trusted:
         # identity comes from the token, and the proxy sends none.
         config = uvicorn.Config(

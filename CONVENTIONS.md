@@ -173,7 +173,7 @@ When an abstraction stays:
 - **Catch the documented base class** for a failure, not the one subclass you happened to see. For example, a transport failure in `httpx2` is any `httpx2.RequestError`, not only the `ConnectError` a test happened to raise.
 - **Never send raw exception text to a caller.** An unexpected exception becomes a generic message to the caller and a full traceback in the server log.
 - **Keep caller errors and server bugs apart.** A bug in our code must not come back as `INVALID_ARGUMENT`.
-- **No secrets in messages.** When a library's message can contain one, drop it with `raise ... from None` and keep the useful fields (such as `sqlstate`) on our own exception. Do not redact by replacing the secret in the text; it misses copies and garbles the rest.
+- **No secrets in messages.** When a library's message can contain one, drop it with `raise ... from None` and keep the useful fields (such as `sqlstate`) on our own exception. In `infra/postgres/`, let `session.driver_errors_translated` turn a driver error into a store error: `from None` alone keeps the driver error as `__context__`. Do not redact by replacing the secret in the text; it misses copies and garbles the rest.
 - **Do not swallow errors.** Log or re-raise. A failure that cannot be handled reaches the caller as an error, not as a default value.
 - **Bound every wait and retry.** A server-provided delay such as `Retry-After` is clamped to a maximum.
 - **Command-line tools catch expected errors** and exit with a short message and a documented exit code. A traceback is for bugs only.
