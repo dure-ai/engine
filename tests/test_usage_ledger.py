@@ -4,7 +4,8 @@ finished although the request is cancelled meanwhile."""
 import json
 import logging
 import math
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Generator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import fields, is_dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -21,6 +22,7 @@ from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import LockTimeoutError, StoreError, StoreUnavailableError
 from dure_mem.infra.postgres import session, usage_ledger
+from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.pool import AsyncPool, close_pool
 from dure_mem.infra.postgres.usage_ledger import COLUMNS, ledger_params, pg_ledger_sink
 from dure_mem.infra.upstage.llm_client import SolarLlm
@@ -63,8 +65,10 @@ STORED = (
     "org_id, scope_type, owner_id, record_id, model, purpose, input_tokens, output_tokens, cached_tokens,"
     " estimated_usd, usd_is_estimate, price_table_id, prompt_hmac"
 )
-# Long enough that a write waiting on a lock waits until the test releases it.
-PATIENT = replace(TEST_SETTINGS, lock_timeout_s=5.0)
+# A write that waits on a lock until the test releases it. A test that polls for that wait gives up within
+# SEEN_WAITING_WITHIN_S, half of the lock_timeout, so the wait cannot be over before a poll has seen it.
+PATIENT = replace(TEST_SETTINGS, lock_timeout_s=10.0)
+SEEN_WAITING_WITHIN_S = 5.0
 
 
 @pytest.fixture
@@ -257,46 +261,87 @@ async def test_a_row_with_no_record_that_waits_out_lock_timeout_is_not_inserted_
     assert len(inserts) == 1
 
 
-async def write_while(db: DbUnderTest, sink: LedgerSink, row: LedgerRow, *, hold_s: float, commit: bool) -> None:
-    """Delete row's record in a transaction of the migration role, write row while the delete holds the record's
-    lock, and end the delete hold_s after the write started waiting on it."""
+@contextmanager
+def record_being_deleted(db: DbUnderTest, record_id: int) -> Generator[Connection]:
+    """Delete the record in a transaction of the migration role and leave it open, so the record's row lock is held
+    until the yielded connection commits or rolls back; a delete still open when the block ends is rolled back."""
     with psycopg.connect(db.migrator_url) as deleter:
-        _ = deleter.execute("DELETE FROM raw_records WHERE record_id = %s", (row.record_id,))
-        async def write() -> None:
-            await sink(row)
+        _ = deleter.execute("DELETE FROM raw_records WHERE record_id = %s", (record_id,))
+        yield deleter
+        deleter.rollback()
 
+
+@asynccontextmanager
+async def written_while_waiting_on_a_lock(db: DbUnderTest, row: LedgerRow) -> AsyncGenerator[None]:
+    """Start writing row through a PATIENT pool and run the block once the write waits on a lock; leaving the block
+    waits for the write to return."""
+    patient = await open_test_pool(db.app_url, PATIENT)
+
+    async def write() -> None:
+        await pg_ledger_sink(patient, PATIENT)(row)
+
+    try:
         async with anyio.create_task_group() as tg:
             tg.start_soon(write)
-            await wait_for(lambda: app_backends_waiting_on_a_lock(db) == 1)
-            await anyio.sleep(hold_s)
-            if commit:
-                deleter.commit()
-            else:
-                deleter.rollback()
+            await wait_for(lambda: app_backends_waiting_on_a_lock(db) == 1, within_s=SEEN_WAITING_WITHIN_S)
+            yield
+    finally:
+        await close_pool(patient)
 
 
-# TEST_SETTINGS' lock_timeout is 0.2 s: the first delete commits within it (23503), the second outlasts it (55P03).
-@pytest.mark.parametrize("hold_s", [0.0, 0.5], ids=["commits_within_lock_timeout", "outlasts_lock_timeout"])
-async def test_a_row_whose_record_is_being_deleted_is_kept_without_it(
-    pool: AsyncPool, fresh_db: DbUnderTest, hold_s: float
+async def write_outlasted_by_the_delete_of_its_record(db: DbUnderTest, sink: LedgerSink, record_id: int) -> None:
+    """Write a row of the record while a delete of the record is open, and commit the delete once the write returned.
+
+    Nothing is polled: the delete holds the record's lock for the whole write, so the write returns only after its
+    lock wait has timed out."""
+    with record_being_deleted(db, record_id) as deleter:
+        await sink(replace(ROW, record_id=record_id))
+        deleter.commit()
+
+
+def lost_record_warning(caplog: pytest.LogCaptureFixture) -> str:
+    [record] = caplog.records
+    return record.getMessage()
+
+
+async def test_a_row_whose_record_delete_commits_while_it_waits_is_kept_without_it(
+    fresh_db: DbUnderTest, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The delete has not committed when the row is written; the insert waits on it, then writes the row alone."""
+    """The insert waits on the delete, the delete commits within lock_timeout, and the record's foreign key refuses
+    the insert (23503); the row is then written alone."""
+    caplog.set_level(logging.WARNING, logger="dure_mem.infra.postgres.usage_ledger")
     record_id = raw_record(fresh_db)
-    await write_while(fresh_db, pg_ledger_sink(pool, TEST_SETTINGS), replace(ROW, record_id=record_id), hold_s=hold_s, commit=True)
+
+    with record_being_deleted(fresh_db, record_id) as deleter:
+        async with written_while_waiting_on_a_lock(fresh_db, replace(ROW, record_id=record_id)):
+            deleter.commit()
 
     (row,) = stored(fresh_db)
     assert row["record_id"] is None
+    assert lost_record_warning(caplog).endswith("(ForeignKeyViolation, sqlstate 23503)")
+
+
+async def test_a_row_whose_record_delete_outlasts_lock_timeout_is_kept_without_it(
+    pool: AsyncPool, fresh_db: DbUnderTest, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The delete is still open when the insert's lock wait times out (55P03); the row is then written alone."""
+    caplog.set_level(logging.WARNING, logger="dure_mem.infra.postgres.usage_ledger")
+    record_id = raw_record(fresh_db)
+
+    await write_outlasted_by_the_delete_of_its_record(fresh_db, pg_ledger_sink(pool, TEST_SETTINGS), record_id)
+
+    (row,) = stored(fresh_db)
+    assert row["record_id"] is None
+    assert lost_record_warning(caplog).endswith("(LockNotAvailable, sqlstate 55P03)")
 
 
 async def test_a_row_waits_for_a_delete_of_its_record_that_rolls_back(fresh_db: DbUnderTest) -> None:
     """The record stays, so the row keeps it."""
     record_id = raw_record(fresh_db)
-    patient = await open_test_pool(fresh_db.app_url, PATIENT)
-    try:
-        sink = pg_ledger_sink(patient, PATIENT)
-        await write_while(fresh_db, sink, replace(ROW, record_id=record_id), hold_s=0.05, commit=False)
-    finally:
-        await close_pool(patient)
+
+    with record_being_deleted(fresh_db, record_id) as deleter:
+        async with written_while_waiting_on_a_lock(fresh_db, replace(ROW, record_id=record_id)):
+            deleter.rollback()
 
     (row,) = stored(fresh_db)
     assert row["record_id"] == record_id
@@ -384,18 +429,19 @@ EQUAL_TIMEOUTS = PoolSettings(min_size=1, max_size=1, checkout_timeout_s=0.5, lo
 
 
 async def test_with_equal_timeouts_a_row_whose_record_delete_outlasts_lock_timeout_is_kept_without_it(
-    fresh_db: DbUnderTest,
+    fresh_db: DbUnderTest, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.WARNING, logger="dure_mem.infra.postgres.usage_ledger")
     record_id = raw_record(fresh_db)
     pool = await open_test_pool(fresh_db.app_url, EQUAL_TIMEOUTS)
     try:
-        sink = pg_ledger_sink(pool, EQUAL_TIMEOUTS)
-        await write_while(fresh_db, sink, replace(ROW, record_id=record_id), hold_s=1.0, commit=True)
+        await write_outlasted_by_the_delete_of_its_record(fresh_db, pg_ledger_sink(pool, EQUAL_TIMEOUTS), record_id)
     finally:
         await close_pool(pool)
 
     (row,) = stored(fresh_db)
     assert row["record_id"] is None
+    assert lost_record_warning(caplog).endswith("(LockNotAvailable, sqlstate 55P03)")
 
 
 async def test_with_equal_timeouts_no_free_connection_is_still_retryable(fresh_db: DbUnderTest) -> None:
@@ -452,7 +498,7 @@ async def test_a_cancel_while_the_row_is_written_still_stores_it(fresh_db: DbUnd
 
             async with anyio.create_task_group() as tg:
                 tg.start_soon(paid_call)
-                await wait_for(lambda: app_backends_waiting_on_a_lock(fresh_db) == 1)
+                await wait_for(lambda: app_backends_waiting_on_a_lock(fresh_db) == 1, within_s=SEEN_WAITING_WITHIN_S)
                 scope.cancel()
                 with anyio.CancelScope(shield=True):
                     await anyio.sleep(0.1)  # the cancel has reached the waiting write
