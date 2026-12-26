@@ -22,7 +22,7 @@ from pathlib import Path
 
 from psycopg import conninfo, sql
 
-from dure_mem.config import DbUrl
+from dure_mem.db_url import DbUrl
 from dure_mem.domain.principals import OrgSeed, PrincipalRecord
 from dure_mem.infra.postgres.connection import connect
 from dure_mem.infra.postgres.connection_type import Connection

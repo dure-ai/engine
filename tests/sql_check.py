@@ -189,8 +189,25 @@ def _registered_imports(source: _Source, registry: Sequence[Entry]) -> Iterator[
         if entry.path == source.rel:
             continue
         for line, names in _imports(source):
-            if any(name == target or name.startswith(target + ".") for name in names):
+            if _names_module(names, target):
                 yield line, entry
+
+
+def _names_module(names: Sequence[str], target: str) -> bool:
+    return any(name == target or name.startswith(target + ".") for name in names)
+
+
+def stale_callers(root: Path, registry: Sequence[Entry]) -> list[str]:
+    """Every listed caller that does not import its row's module, as 'path lists caller, ...' lines. A caller
+    list is an allowance, so one left behind after its import went away is an exception nobody reviews again."""
+    stale: list[str] = []
+    for entry in registry:
+        target = _module_of(entry.path)
+        for caller in sorted(entry.allowed_callers):
+            path = root / caller
+            if not path.is_file() or not any(_names_module(names, target) for _, names in _imports(_read(root, path))):
+                stale.append(f"{entry.path} lists {caller}, which does not import it")
+    return stale
 
 
 def sql_violations(root: Path, registry: Sequence[Entry]) -> list[str]:

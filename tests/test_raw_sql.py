@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.sql_check import SRC, Entry, sql_violations
+from tests.sql_check import SRC, Entry, sql_violations, stale_callers
 from tests.sql_registry import REGISTRY
 
 REPO = SRC.parents[1]
@@ -55,6 +55,60 @@ PLANTED_REGISTRY = (
         tests=(),
     ),
 )
+
+
+def test_every_listed_caller_imports_its_registered_module() -> None:
+    assert stale_callers(SRC, REGISTRY) == []
+
+
+def test_a_listed_caller_that_does_not_import_the_module_is_reported(tmp_path: Path) -> None:
+    root = _plant(tmp_path, {"infra/postgres/registered.py": "import psycopg\n", "adapters/cli.py": "import sys\n"})
+
+    assert stale_callers(root, PLANTED_REGISTRY) == [
+        "infra/postgres/registered.py lists adapters/cli.py, which does not import it"
+    ]
+
+
+def test_a_listed_caller_that_does_not_exist_is_reported(tmp_path: Path) -> None:
+    root = _plant(tmp_path, {"infra/postgres/registered.py": "import psycopg\n"})
+
+    assert stale_callers(root, PLANTED_REGISTRY) == [
+        "infra/postgres/registered.py lists adapters/cli.py, which does not import it"
+    ]
+
+
+def test_a_listed_caller_that_imports_the_module_is_not_reported(tmp_path: Path) -> None:
+    root = _plant(tmp_path, {"adapters/cli.py": "from dure_mem.infra.postgres.registered import run\n"})
+
+    assert stale_callers(root, PLANTED_REGISTRY) == []
+
+
+def test_the_settings_module_is_not_a_registered_module() -> None:
+    assert [entry.path for entry in REGISTRY if entry.path == "config.py"] == []
+
+
+# Modules the layer table lets import config.
+@pytest.mark.parametrize(
+    "reader", ["infra/upstage/new_client.py", "infra/postgres/new_repo.py", "adapters/mcp/server.py"]
+)
+def test_reading_a_setting_needs_no_registry_row(tmp_path: Path, reader: str) -> None:
+    root = _plant(tmp_path, {reader: "from dure_mem.config import ServerSettings\n"})
+
+    assert sql_violations(root, REGISTRY) == []
+
+
+def test_the_database_url_module_may_be_imported_only_by_its_listed_callers(tmp_path: Path) -> None:
+    root = _plant(tmp_path, {"infra/upstage/llm_client.py": "from dure_mem.db_url import DbUrl\n"})
+
+    assert sql_violations(root, REGISTRY) == [
+        "infra/upstage/llm_client.py:1 imports the registered module db_url.py, which does not list it as a caller"
+    ]
+
+
+def test_the_settings_module_may_import_the_database_url_module(tmp_path: Path) -> None:
+    root = _plant(tmp_path, {"config.py": "from dure_mem.db_url import DbUrl\n"})
+
+    assert sql_violations(root, REGISTRY) == []
 
 VIOLATIONS = {
     "driver-import-in-app": ("app/bad.py", "import psycopg\n", "app/bad.py:1"),
